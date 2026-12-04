@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertTenantPlanQuota,
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveOperationalStoreId,
+  TenantAuthError,
+  UUID_REGEX,
+} from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
 import { z } from 'zod';
 
@@ -38,6 +45,9 @@ const updateProductSchema = z.object({
   min_stock_alert: z.number().nonnegative('El stock mínimo no puede ser negativo').optional(),
   is_active: z.boolean().optional(),
   image_url: z.string().optional().nullable(),
+  store_id: z.string().uuid().optional().nullable(),
+  price_override: z.number().nonnegative('El precio local no puede ser negativo').optional().nullable(),
+  store_is_available: z.boolean().optional(),
   // Campos gastronómicos (Plugin Food Service)
   is_dish: z.boolean().optional(),
   stock_control_mode: z.enum(['UNLIMITED', 'SIMPLE', 'RAW_MATERIAL']).optional(),
@@ -56,16 +66,25 @@ export async function GET(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'inventory');
+    assertValidUuid(id, 'ID de producto');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
+    const activeStoreId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'));
 
     const product = await withTenantDb(schema, null, async (client) => {
       const res = await client.query(
-        `SELECT p.*, p.price_primary as price_usd, c.name as category_name
+        `SELECT p.*, p.price_primary as price_usd, c.name as category_name,
+                COALESCE(i.quantity, p.current_stock)::numeric as current_stock,
+                COALESCE(i.min_quantity, p.min_stock_alert)::numeric as min_stock_alert,
+                spo.price_override,
+                COALESCE(spo.is_available, true) as store_is_available
          FROM products p
          LEFT JOIN categories c ON c.id = p.category_id
+         LEFT JOIN inventory i ON i.product_id = p.id AND i.variant_id IS NULL AND i.store_id = $2
+         LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $2
          WHERE p.id = $1`,
-        [id]
+        [id, activeStoreId]
       );
       return res.rows[0] ?? null;
     });
@@ -77,7 +96,10 @@ export async function GET(
     return NextResponse.json(product);
   } catch (error) {
     if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+      return NextResponse.json(
+        { error: error.message, ...(error.code ? { code: error.code } : {}) },
+        { status: error.statusCode }
+      );
     }
     console.error('Error fetching product:', error);
     return NextResponse.json(
@@ -93,13 +115,19 @@ export async function PATCH(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'inventory');
+    assertValidUuid(id, 'ID de producto');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const body = await request.json();
 
     // Soporte para restaurar producto archivado (soft-deleted)
     if (body.restore === true) {
       await withTenantDb(schema, null, async (client) => {
+        const cur = await client.query(`SELECT deleted_at FROM products WHERE id = $1 LIMIT 1`, [id]);
+        if ((cur.rowCount || 0) > 0 && cur.rows[0].deleted_at) {
+          await assertTenantPlanQuota(client, tenant.id, 'products', 1);
+        }
         await client.query(
           `UPDATE products 
            SET deleted_at = NULL, is_active = true, updated_at = now() 
@@ -128,13 +156,21 @@ export async function PATCH(
       is_dish,
       stock_control_mode,
       price_usd,
+      store_id,
+      price_override,
+      store_is_available,
       ...rawProductFields
     } = data;
+
+    const targetStoreId = await resolveOperationalStoreId(ctx, store_id || null);
 
     const productFields: Record<string, any> = { ...rawProductFields };
     if (productFields.price_primary === undefined && price_usd !== undefined) {
       productFields.price_primary = price_usd;
     }
+
+    const requestedBranchStock = productFields.current_stock;
+    const requestedMinAlert = productFields.min_stock_alert;
 
     const hasVariants = Boolean(variants && variants.length > 0);
     if (hasVariants && variants) {
@@ -143,15 +179,17 @@ export async function PATCH(
       if (is_dish) {
         if (stock_control_mode === 'UNLIMITED') {
           productFields.track_inventory = false;
-          productFields.current_stock = 999;
         } else if (stock_control_mode === 'RAW_MATERIAL') {
           productFields.track_inventory = false;
-          productFields.current_stock = 500;
         } else if (stock_control_mode === 'SIMPLE') {
           productFields.track_inventory = true;
-          productFields.current_stock = variants.reduce((sum, v) => sum + (v.stock || 0), 0);
         }
       }
+    }
+
+    // No pisar el acumulado global products.current_stock con el stock de 1 sola sede: se recalcula desde SUM(inventory) abajo
+    if (targetStoreId && (requestedBranchStock !== undefined || hasVariants)) {
+      delete productFields.current_stock;
     }
 
     const fields: string[] = [];
@@ -176,15 +214,11 @@ export async function PATCH(
         );
       }
 
-      // Obtener sucursal activa para sincronización de inventario
-      const storeRes = await client.query(`SELECT id FROM stores WHERE is_active = true LIMIT 1`);
-      const defaultStoreId = storeRes.rows[0]?.id;
-
-      // 1. Sincronizar Variantes de Plato (Tamaño / Proteína) si se enviaron
+      // 1. Sincronizar Variantes de Plato por UPSERT + desactivación lógica (sin destruir inventario multi-sede ni FKs)
       if (variants !== undefined) {
-        await client.query(`DELETE FROM product_variants WHERE product_id = $1`, [id]);
+        const keptVariantIds: string[] = [];
         if (variants.length > 0) {
-          const effectiveBasePrice = Number(productFields.price_primary || 0);
+          const effectiveBasePrice = Number(productFields.price_primary ?? 0);
           for (let i = 0; i < variants.length; i++) {
             const v = variants[i];
             const priceAdj = Math.max(0, Number((v.price - effectiveBasePrice).toFixed(2)));
@@ -198,26 +232,48 @@ export async function PATCH(
               stock_control_mode: stock_control_mode || 'SIMPLE',
             };
 
-            const vRes = await client.query(
-              `INSERT INTO product_variants (
-                id, product_id, sku, name, attributes, price_adjustment_primary, current_stock, is_active
-              ) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, true) RETURNING id`,
-              [id, vSku, v.name, JSON.stringify(vAttributes), priceAdj, v.stock ?? 100]
-            );
-            const variantId = vRes.rows[0].id;
+            let variantId: string | null = null;
+            if (v.id && UUID_REGEX.test(v.id)) {
+              const upd = await client.query(
+                `UPDATE product_variants
+                 SET sku = $1, name = $2, attributes = $3, price_adjustment_primary = $4, is_active = true
+                 WHERE id = $5 AND product_id = $6
+                 RETURNING id`,
+                [vSku, v.name, JSON.stringify(vAttributes), priceAdj, v.id, id]
+              );
+              variantId = upd.rows[0]?.id || null;
+            }
 
-            // Sincronizar stock de la variante en la tabla inventory
-            if (defaultStoreId) {
+            if (!variantId) {
+              const ins = await client.query(
+                `INSERT INTO product_variants (
+                  id, product_id, sku, name, attributes, price_adjustment_primary, current_stock, is_active
+                ) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, true) RETURNING id`,
+                [id, vSku, v.name, JSON.stringify(vAttributes), priceAdj, v.stock ?? 0]
+              );
+              variantId = ins.rows[0].id as string;
+            }
+            keptVariantIds.push(variantId);
+
+            // Actualizar stock SOLO en la sucursal objetivo, preservando otras sedes intactas
+            if (targetStoreId) {
               await client.query(
                 `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
                  VALUES ($1, $2, $3, $4, 5.000)
                  ON CONFLICT ON CONSTRAINT uq_inventory_store_product_variant
                  DO UPDATE SET quantity = EXCLUDED.quantity, updated_at = now()`,
-                [defaultStoreId, id, variantId, v.stock ?? 100]
+                [targetStoreId, id, variantId, v.stock ?? 0]
+              );
+              await client.query(
+                `UPDATE product_variants
+                 SET current_stock = COALESCE((SELECT SUM(quantity) FROM inventory WHERE product_id = $1 AND variant_id = $2), 0)
+                 WHERE id = $2`,
+                [id, variantId]
               );
             }
 
             if (v.recipe_items && v.recipe_items.length > 0) {
+              await client.query(`DELETE FROM fs_recipes WHERE product_id = $1 AND variant_id = $2`, [id, variantId]);
               const recRes = await client.query(
                 `INSERT INTO fs_recipes (id, product_id, variant_id, name, yield_portions)
                  VALUES (gen_random_uuid(), $1, $2, $3, 1.0) RETURNING id`,
@@ -235,14 +291,78 @@ export async function PATCH(
             }
           }
         }
-      } else if (defaultStoreId && (productFields.current_stock !== undefined || productFields.min_stock_alert !== undefined)) {
-        // Producto simple sin variantes
+
+        // Desactivar lógicamente las variantes removidas en lugar de borrarlas físicamente
+        if (keptVariantIds.length > 0) {
+          await client.query(
+            `UPDATE product_variants SET is_active = false WHERE product_id = $1 AND id != ALL($2::uuid[])`,
+            [id, keptVariantIds]
+          );
+        } else {
+          await client.query(
+            `UPDATE product_variants SET is_active = false WHERE product_id = $1`,
+            [id]
+          );
+        }
+
+        if (targetStoreId) {
+          await client.query(
+            `UPDATE products
+             SET current_stock = COALESCE((
+               SELECT SUM(i.quantity) FROM inventory i
+               JOIN product_variants pv ON pv.id = i.variant_id
+               WHERE i.product_id = $1 AND pv.is_active = true
+             ), 0), updated_at = now()
+             WHERE id = $1`,
+            [id]
+          );
+        }
+      } else if (targetStoreId && (requestedBranchStock !== undefined || requestedMinAlert !== undefined)) {
+        // Producto simple sin variantes: actualizar stock de la sucursal objetivo y recalcular total agregado
         await client.query(
           `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
            VALUES ($1, $2, NULL, $3, $4)
            ON CONFLICT ON CONSTRAINT uq_inventory_store_product_variant
-           DO UPDATE SET quantity = EXCLUDED.quantity, min_quantity = EXCLUDED.min_quantity, updated_at = now()`,
-          [defaultStoreId, id, productFields.current_stock ?? 0, productFields.min_stock_alert ?? 5]
+           DO UPDATE SET
+             quantity = CASE WHEN $5::boolean THEN EXCLUDED.quantity ELSE inventory.quantity END,
+             min_quantity = CASE WHEN $6::boolean THEN EXCLUDED.min_quantity ELSE inventory.min_quantity END,
+             updated_at = now()`,
+          [
+            targetStoreId,
+            id,
+            requestedBranchStock ?? 0,
+            requestedMinAlert ?? 5,
+            requestedBranchStock !== undefined,
+            requestedMinAlert !== undefined,
+          ]
+        );
+        await client.query(
+          `UPDATE products
+           SET current_stock = COALESCE((SELECT SUM(quantity) FROM inventory WHERE product_id = $1 AND variant_id IS NULL), 0),
+               updated_at = now()
+           WHERE id = $1`,
+          [id]
+        );
+      }
+
+      // 1b. Guardar overrides locales por sucursal (precio local / disponibilidad en sede)
+      if (targetStoreId && (price_override !== undefined || store_is_available !== undefined)) {
+        await client.query(
+          `INSERT INTO store_product_overrides (store_id, product_id, is_available, price_override, updated_at)
+           VALUES ($1, $2, COALESCE($3::boolean, true), $4::numeric, now())
+           ON CONFLICT (store_id, product_id)
+           DO UPDATE SET
+             is_available = CASE WHEN $5::boolean THEN EXCLUDED.is_available ELSE store_product_overrides.is_available END,
+             price_override = CASE WHEN $6::boolean THEN EXCLUDED.price_override ELSE store_product_overrides.price_override END,
+             updated_at = now()`,
+          [
+            targetStoreId,
+            id,
+            store_is_available ?? null,
+            price_override ?? null,
+            store_is_available !== undefined,
+            price_override !== undefined,
+          ]
         );
       }
 
@@ -284,7 +404,10 @@ export async function PATCH(
     return NextResponse.json({ success: true });
   } catch (error) {
     if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+      return NextResponse.json(
+        { error: error.message, ...(error.code ? { code: error.code } : {}) },
+        { status: error.statusCode }
+      );
     }
     console.error('Error updating product:', error);
     return NextResponse.json(
@@ -325,7 +448,10 @@ export async function DELETE(
     return NextResponse.json({ success: true, softDeleted: true, deletedProduct: result });
   } catch (error) {
     if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+      return NextResponse.json(
+        { error: error.message, ...(error.code ? { code: error.code } : {}) },
+        { status: error.statusCode }
+      );
     }
     console.error('Error deleting product:', error);
     return NextResponse.json(

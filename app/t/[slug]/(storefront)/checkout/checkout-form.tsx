@@ -156,24 +156,24 @@ export function CheckoutForm({
     }
   });
 
-  const vatAmountUsd = !isTaxActive || activeTaxRate === 0
+  const vatAmountPrimary = !isTaxActive || activeTaxRate === 0
     ? 0
     : isTaxIncluded
       ? Number((taxableSubtotal - taxableSubtotal / (1 + activeTaxRate)).toFixed(2))
       : Number((taxableSubtotal * activeTaxRate).toFixed(2));
 
   const isCashForeignCurrency = paymentMethod === 'CASH_USD' || paymentMethod === 'CASH_EUR';
-  const isIgtfApplicable = Boolean(isLocalVenezuela && igtfEnabled && isCashForeignCurrency);
-  const baseForIgtf = isTaxIncluded ? totalPrice : totalPrice + vatAmountUsd;
-  const igtfAmountUsd = isIgtfApplicable ? Number((baseForIgtf * 0.03).toFixed(2)) : 0;
+  const isIgtfApplicable = Boolean(isTaxActive && isLocalVenezuela && igtfEnabled && isCashForeignCurrency);
+  const baseForIgtf = isTaxIncluded ? totalPrice : totalPrice + vatAmountPrimary;
+  const igtfAmountPrimary = isIgtfApplicable ? Number((baseForIgtf * 0.03).toFixed(2)) : 0;
 
-  const finalTotalUsd = !isTaxActive
+  const finalTotalPrimary = !isTaxActive
     ? Number((totalPrice + deliveryRate).toFixed(2))
     : isTaxIncluded
-      ? Number((totalPrice + deliveryRate + igtfAmountUsd).toFixed(2))
-      : Number((totalPrice + vatAmountUsd + igtfAmountUsd + deliveryRate).toFixed(2));
+      ? Number((totalPrice + deliveryRate + igtfAmountPrimary).toFixed(2))
+      : Number((totalPrice + vatAmountPrimary + igtfAmountPrimary + deliveryRate).toFixed(2));
   const effectiveRate = Number(exchangeRate || 0);
-  const finalTotalVes = effectiveRate > 0 ? Number((finalTotalUsd * effectiveRate).toFixed(2)) : null;
+  const finalTotalSecondary = effectiveRate > 0 ? Number((finalTotalPrimary * effectiveRate).toFixed(2)) : null;
 
   const currencySymbol = primaryCurrency === 'EUR' ? '€' : '$';
 
@@ -311,7 +311,11 @@ export function CheckoutForm({
       return;
     }
 
-    const resolvedFiscalId = idNumber.trim() ? `${idType}-${idNumber.trim()}` : customerIdNumber.trim();
+    const resolvedFiscalId = isLocalVenezuela
+      ? idNumber.trim()
+        ? `${idType}-${idNumber.trim()}`
+        : customerIdNumber.trim()
+      : customerIdNumber.trim();
 
     if (isLocalVenezuela) {
       const cleanPhone = customerPhone.replace(/\D/g, '');
@@ -362,21 +366,20 @@ export function CheckoutForm({
         delivery_accuracy: 10,
         delivery_gps_consent: gpsConsent,
         cash_tendered_primary: isCashForeignCurrency && cashTendered ? parseFloat(cashTendered) : undefined,
-        cash_change_primary: isCashForeignCurrency && cashTendered && parseFloat(cashTendered) > finalTotalUsd
-          ? Number((parseFloat(cashTendered) - finalTotalUsd).toFixed(2))
+        cash_change_primary: isCashForeignCurrency && cashTendered && parseFloat(cashTendered) > finalTotalPrimary
+          ? Number((parseFloat(cashTendered) - finalTotalPrimary).toFixed(2))
           : undefined,
         items: items.map((i) => ({
           product_id: i.product_id,
           product_name: i.variant_name ? `${i.product_name} (${i.variant_name})` : i.product_name,
           quantity: i.quantity,
-          unit_price_usd: i.price_usd,
+          unit_price_primary: i.price_usd,
           variant_id: i.variant_id,
           metadata: {
             variant_id: i.variant_id,
             variant_name: i.variant_name,
             modifiers: i.selected_modifiers,
             prep_notes: i.prep_notes,
-            is_custom_quote: Boolean(i.selected_modifiers && i.selected_modifiers.length > 0),
           },
         })),
       });
@@ -459,7 +462,7 @@ export function CheckoutForm({
                 />
               </div>
 
-              {isLocalVenezuela && (
+              {isLocalVenezuela ? (
                 <div className="space-y-1.5 sm:col-span-2">
                   <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
                     Tipo de Persona & Cédula / RIF (Emisión Fiscal)
@@ -491,6 +494,19 @@ export function CheckoutForm({
                   <p className="text-[11px] text-slate-500 dark:text-zinc-400">
                     Selecciona tu condición fiscal e ingresa tu número sin puntos ni guiones.
                   </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5 sm:col-span-2">
+                  <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+                    Documento de Identidad / NIF (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={customerIdNumber}
+                    onChange={(e) => setCustomerIdNumber(e.target.value)}
+                    placeholder="ID / Tax ID"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-medium text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                  />
                 </div>
               )}
             </div>
@@ -798,16 +814,16 @@ export function CheckoutForm({
                   <input
                     type="number"
                     step="0.01"
-                    min={finalTotalUsd}
+                    min={finalTotalPrimary}
                     value={cashTendered}
                     onChange={(e) => setCashTendered(e.target.value)}
-                    placeholder={`Ej. ${(Math.ceil(finalTotalUsd / 10) * 10 || 20).toFixed(2)}`}
+                    placeholder={`Ej. ${(Math.ceil(finalTotalPrimary / 10) * 10 || 20).toFixed(2)}`}
                     className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-amber-300 dark:border-amber-700/60 text-sm font-mono font-black text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500"
                   />
                 </div>
-                {Number(cashTendered) > finalTotalUsd ? (
+                {Number(cashTendered) > finalTotalPrimary ? (
                   <p className="text-xs font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                    ✓ Vuelto calculado para el chofer: {currencySymbol}{(Number(cashTendered) - finalTotalUsd).toFixed(2)} {primaryCurrency}
+                    ✓ Vuelto calculado para el chofer: {currencySymbol}{(Number(cashTendered) - finalTotalPrimary).toFixed(2)} {primaryCurrency}
                   </p>
                 ) : (
                   <p className="text-[11px] text-slate-600 dark:text-zinc-400">
@@ -822,7 +838,7 @@ export function CheckoutForm({
               <PagoMovilCard
                 data={selectedMethodObj.pago_movil}
                 details={selectedMethodObj.details}
-                amountBs={finalTotalVes || undefined}
+                amountBs={finalTotalSecondary || undefined}
                 exchangeRate={effectiveRate}
               />
             ) : selectedMethodObj?.code === 'BANK_TRANSFER' ? (
@@ -830,8 +846,8 @@ export function CheckoutForm({
                 data={selectedMethodObj.bank_transfer}
                 details={selectedMethodObj.details}
                 currency={selectedMethodObj.currency}
-                amountBs={finalTotalVes}
-                amountUsd={finalTotalUsd}
+                amountBs={finalTotalSecondary}
+                amountUsd={finalTotalPrimary}
                 exchangeRate={effectiveRate}
                 instructions={selectedMethodObj.instructions}
               />
@@ -848,23 +864,23 @@ export function CheckoutForm({
                   </span>
                 </div>
 
-                {/* Si el método opera en Bolívares (VES), destacar el monto en Bs. con tasa BCV */}
-                {selectedMethodObj.currency === 'VES' && finalTotalVes && (
+                {/* Si el método opera en moneda secundaria (ej. VES), destacar el monto secundario */}
+                {selectedMethodObj.currency === 'VES' && finalTotalSecondary && (
                   <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-between gap-3">
                     <div>
                       <span className="text-[10px] uppercase font-black text-amber-300 block">
                         Monto a transferir en Bolívares (Tasa BCV)
                       </span>
                       <span className="text-lg font-black font-mono text-white">
-                        Bs. {finalTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        Bs. {finalTotalSecondary.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </span>
                     </div>
                     <button
                       type="button"
-                      onClick={() => handleCopyValue('monto-ves', finalTotalVes.toFixed(2))}
+                      onClick={() => handleCopyValue('monto-sec', finalTotalSecondary.toFixed(2))}
                       className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold transition cursor-pointer flex items-center gap-1"
                     >
-                      {copiedKey === 'monto-ves' ? (
+                      {copiedKey === 'monto-sec' ? (
                         <>
                           <Check className="w-3.5 h-3.5" />
                           <span>¡Copiado!</span>
@@ -879,23 +895,23 @@ export function CheckoutForm({
                   </div>
                 )}
 
-                {/* Si el método opera en Dólares (USD), destacar el monto en USD */}
-                {selectedMethodObj.currency === 'USD' && (
+                {/* Si el método opera en moneda primaria (USD/EUR), destacar el monto primario */}
+                {selectedMethodObj.currency !== 'VES' && (
                   <div className="p-3 rounded-xl bg-white/10 border border-white/20 flex items-center justify-between gap-3">
                     <div>
                       <span className="text-[10px] uppercase font-black opacity-80 block">
-                        Monto a transferir en Dólares
+                        Monto a transferir ({selectedMethodObj.currency || primaryCurrency})
                       </span>
                       <span className="text-lg font-black font-mono text-white">
-                        ${finalTotalUsd.toFixed(2)} USD
+                        {currencySymbol}{finalTotalPrimary.toFixed(2)} {selectedMethodObj.currency || primaryCurrency}
                       </span>
                     </div>
                     <button
                       type="button"
-                      onClick={() => handleCopyValue('monto-usd', finalTotalUsd.toFixed(2))}
+                      onClick={() => handleCopyValue('monto-pri', finalTotalPrimary.toFixed(2))}
                       className="px-2.5 py-1.5 rounded-lg bg-white/20 hover:bg-white/30 text-white text-xs font-extrabold transition cursor-pointer flex items-center gap-1"
                     >
-                      {copiedKey === 'monto-usd' ? (
+                      {copiedKey === 'monto-pri' ? (
                         <>
                           <Check className="w-3.5 h-3.5" />
                           <span>¡Copiado!</span>
@@ -903,7 +919,7 @@ export function CheckoutForm({
                       ) : (
                         <>
                           <Copy className="w-3.5 h-3.5" />
-                          <span>Copiar $</span>
+                          <span>Copiar {currencySymbol}</span>
                         </>
                       )}
                     </button>
@@ -966,7 +982,11 @@ export function CheckoutForm({
                     </div>
                   )}
 
-                  {isLocalVenezuela && selectedMethodObj?.requires_reference && (
+                  {isLocalVenezuela &&
+                    selectedMethodObj?.requires_reference &&
+                    (isPagoMovil ||
+                      selectedMethodObj.currency === 'VES' ||
+                      selectedMethodObj.currency === 'LOCAL') && (
                     <div className="space-y-1.5">
                       <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
                         Banco Emisor
@@ -1100,11 +1120,11 @@ export function CheckoutForm({
                 </div>
               )}
 
-              {isTaxActive && activeTaxRate > 0 && vatAmountUsd > 0 && (
+              {isTaxActive && activeTaxRate > 0 && vatAmountPrimary > 0 && (
                 <div className="flex justify-between text-stone-800 dark:text-zinc-200 font-bold text-xs">
                   <span>IVA ({taxRate}%){isTaxIncluded ? ' (incluido en precio)' : ''}</span>
                   <span className="font-mono font-bold text-stone-950 dark:text-white">
-                    {isTaxIncluded ? '' : '+'}{currencySymbol}{vatAmountUsd.toFixed(2)} {primaryCurrency}
+                    {isTaxIncluded ? '' : '+'}{currencySymbol}{vatAmountPrimary.toFixed(2)} {primaryCurrency}
                   </span>
                 </div>
               )}
@@ -1112,7 +1132,7 @@ export function CheckoutForm({
               {isIgtfApplicable && (
                 <div className="flex justify-between text-amber-800 dark:text-amber-400 font-bold text-xs">
                   <span>Recargo IGTF 3% (Divisas Efectivo)</span>
-                  <span className="font-mono font-bold">+{currencySymbol}{igtfAmountUsd.toFixed(2)} {primaryCurrency}</span>
+                  <span className="font-mono font-bold">+{currencySymbol}{igtfAmountPrimary.toFixed(2)} {primaryCurrency}</span>
                 </div>
               )}
 
@@ -1137,14 +1157,14 @@ export function CheckoutForm({
               <div className="flex justify-between items-baseline pt-2 border-t border-stone-200 dark:border-zinc-800">
                 <span className="text-base font-black text-stone-950 dark:text-white">Total {primaryCurrency}</span>
                 <span className="text-2xl font-black font-mono text-lime-700 dark:text-lime-400">
-                  {currencySymbol}{finalTotalUsd.toFixed(2)}
+                  {currencySymbol}{finalTotalPrimary.toFixed(2)}
                 </span>
               </div>
-              {finalTotalVes && (
+              {finalTotalSecondary && (
                 <div className="flex justify-between items-baseline pt-1">
                   <span className="text-xs font-black text-stone-800 dark:text-zinc-200">Total Bolívares (BCV)</span>
                   <span className="text-base font-black font-mono text-stone-950 dark:text-white">
-                    Bs. {finalTotalVes.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    Bs. {finalTotalSecondary.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
                 </div>
               )}
@@ -1160,7 +1180,7 @@ export function CheckoutForm({
                 {isPending
                   ? 'Confirmando pedido...'
                   : deliveryType === 'DELIVERY'
-                    ? `Confirmar Pedido a Domicilio (${currencySymbol}${finalTotalUsd.toFixed(2)})`
+                    ? `Confirmar Pedido a Domicilio (${currencySymbol}${finalTotalPrimary.toFixed(2)})`
                     : `Confirmar Pedido (Pick-up)`}
               </span>
             </button>

@@ -16,14 +16,19 @@ const createAccountSchema = z.object({
   document_type: z.enum(['FISCAL_INVOICE', 'COMMERCIAL_NOTE']).default('COMMERCIAL_NOTE'),
   financing_provider: z.string().trim().optional().nullable(),
   external_reference: z.string().trim().optional().nullable(),
-  original_amount_usd: z.number().positive('El monto total debe ser mayor a 0'),
-  down_payment_usd: z.number().min(0, 'La inicial no puede ser negativa').default(0),
+  original_amount_primary: z.number().positive('El monto total debe ser mayor a 0').optional(),
+  original_amount_usd: z.number().positive('El monto total debe ser mayor a 0').optional(),
+  down_payment_primary: z.number().min(0, 'La inicial no puede ser negativa').optional(),
+  down_payment_usd: z.number().min(0, 'La inicial no puede ser negativa').optional(),
   term_days: z.number().int().min(1, 'El plazo debe ser de al menos 1 día').default(15),
   notes: z.string().trim().optional().nullable(),
   down_payment_method: z.string().trim().optional().nullable(),
-  down_payment_currency: z.string().trim().default('USD'),
+  down_payment_currency: z.string().trim().optional(),
   down_payment_exchange_rate: z.number().positive().default(1.0),
   down_payment_reference: z.string().trim().optional().nullable(),
+}).refine((d) => (d.original_amount_primary ?? d.original_amount_usd) !== undefined, {
+  message: 'El monto total es obligatorio',
+  path: ['original_amount_primary'],
 });
 
 export async function GET(
@@ -32,7 +37,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant } = await requireTenantStaffApi(slug, 'cxc', 'credit_cxc');
     const { searchParams } = new URL(request.url);
 
     const status = searchParams.get('status') || 'ALL';
@@ -235,7 +240,9 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const ctx = await requireTenantStaffApi(slug, 'cxc', 'credit_cxc');
+    const { tenant, staff } = ctx;
+    const staffProfileId = ctx.isSuperAdmin ? null : staff.id;
     const body = await request.json();
     const parsed = createAccountSchema.safeParse(body);
 
@@ -248,84 +255,93 @@ export async function POST(
 
     const data = parsed.data;
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      await client.query('BEGIN');
+    return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      const setRes = await client.query(
+        `SELECT COALESCE(primary_currency, 'USD') AS primary_currency FROM settings WHERE key = 'general' LIMIT 1`
+      );
+      const primaryCurrency = String(setRes.rows[0]?.primary_currency || 'USD').toUpperCase();
 
-      try {
-        // 1. Obtener o crear cliente
-        let customerId = data.customer_id;
-        if (!customerId) {
-          // Buscar por teléfono
-          const findCust = await client.query(`
-            SELECT id FROM ${tenant.db_schema_name}.customers WHERE phone = $1 LIMIT 1
-          `, [data.customer_phone]);
+      // 1. Obtener o crear cliente
+      let customerId = data.customer_id;
+      if (!customerId) {
+        const findCust = await client.query(
+          `SELECT id FROM customers WHERE phone = $1 LIMIT 1`,
+          [data.customer_phone]
+        );
 
-          if (findCust.rows.length > 0) {
-            customerId = findCust.rows[0].id;
-          } else {
-            const newCust = await client.query(`
-              INSERT INTO ${tenant.db_schema_name}.customers (name, phone, id_number)
-              VALUES ($1, $2, $3)
-              RETURNING id
-            `, [data.customer_name, data.customer_phone, data.customer_id_number || null]);
-            customerId = newCust.rows[0].id;
-          }
+        if (findCust.rows.length > 0) {
+          customerId = findCust.rows[0].id;
+        } else {
+          const newCust = await client.query(
+            `INSERT INTO customers (name, phone, id_number)
+             VALUES ($1, $2, $3)
+             RETURNING id`,
+            [data.customer_name, data.customer_phone, data.customer_id_number || null]
+          );
+          customerId = newCust.rows[0].id;
         }
+      }
 
-        // 2. Correlativo de cuenta CXC-YYYYMM-XXXXX
-        const seqRes = await client.query(`
-          SELECT nextval('${tenant.db_schema_name}.cxc_account_seq') as seq
-        `);
-        const seqNumber = String(seqRes.rows[0].seq).padStart(5, '0');
-        const now = new Date();
-        const yyyymm = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-        const accountNumber = `CXC-${yyyymm}-${seqNumber}`;
+      // 2. Correlativo de cuenta CXC-YYYYMM-XXXXX
+      const seqRes = await client.query(
+        `SELECT nextval($1) AS seq`,
+        [`"${tenant.db_schema_name}".cxc_account_seq`]
+      );
+      const seqNumber = String(seqRes.rows[0].seq).padStart(5, '0');
+      const now = new Date();
+      const yyyymm = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const accountNumber = `CXC-${yyyymm}-${seqNumber}`;
 
-        // 3. Montos y plazos
-        const originalAmount = Number(data.original_amount_usd.toFixed(2));
-        const downPayment = Number(data.down_payment_usd.toFixed(2));
-        const financedAmount = Number(Math.max(0, originalAmount - downPayment).toFixed(2));
-        const downPercent = originalAmount > 0 ? Number(((downPayment / originalAmount) * 100).toFixed(2)) : 0;
-        const balanceUsd = financedAmount;
-        const initialStatus = balanceUsd <= 0.00 ? 'SETTLED' : 'CURRENT';
-        const custodyStatus = data.account_type === 'LAYAWAY' ? 'IN_CUSTODY' : 'NOT_APPLICABLE';
+      // 3. Montos y plazos en estándar _primary
+      const rawOriginal = data.original_amount_primary ?? data.original_amount_usd ?? 0;
+      const rawDown = data.down_payment_primary ?? data.down_payment_usd ?? 0;
+      const originalAmountPrimary = Number(rawOriginal.toFixed(2));
+      const downPaymentPrimary = Number(rawDown.toFixed(2));
+      const financedAmountPrimary = Number(Math.max(0, originalAmountPrimary - downPaymentPrimary).toFixed(2));
+      const downPercent =
+        originalAmountPrimary > 0
+          ? Number(((downPaymentPrimary / originalAmountPrimary) * 100).toFixed(2))
+          : 0;
+      const balancePrimary = financedAmountPrimary;
+      const initialStatus = balancePrimary <= 0.0 ? 'SETTLED' : 'CURRENT';
+      const custodyStatus = data.account_type === 'LAYAWAY' ? 'IN_CUSTODY' : 'NOT_APPLICABLE';
 
-        // 4. Insertar cuenta CxC (Estándar multimoneda _primary + compatibilidad _usd)
-        const insertAccRes = await client.query(`
-          INSERT INTO ${tenant.db_schema_name}.cxc_accounts (
-            account_number,
-            order_id,
-            customer_id,
-            seller_id,
-            account_type,
-            document_type,
-            financing_provider,
-            external_reference,
-            custody_status,
-            original_amount_primary,
-            original_amount_usd,
-            down_payment_primary,
-            down_payment_usd,
-            down_payment_percent,
-            financed_amount_primary,
-            financed_amount_usd,
-            balance_primary,
-            balance_usd,
-            total_paid_primary,
-            total_paid_usd,
-            term_days,
-            issue_date,
-            due_date,
-            status,
-            notes,
-            opened_by
-          ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-            $10, $11, $11, $12, $13, $13, $14, $14, 0.00, 0.00,
-            $15, CURRENT_DATE, CURRENT_DATE + $15 * INTERVAL '1 day',
-            $16, $17, $18
-          ) RETURNING *
-        `, [
+      // 4. Insertar cuenta CxC (Estándar multimoneda _primary + columnas legadas sincronizadas por trigger/SQL)
+      const insertAccRes = await client.query(
+        `INSERT INTO cxc_accounts (
+          account_number,
+          order_id,
+          customer_id,
+          seller_id,
+          account_type,
+          document_type,
+          financing_provider,
+          external_reference,
+          custody_status,
+          original_amount_primary,
+          original_amount_usd,
+          down_payment_primary,
+          down_payment_usd,
+          down_payment_percent,
+          financed_amount_primary,
+          financed_amount_usd,
+          balance_primary,
+          balance_usd,
+          total_paid_primary,
+          total_paid_usd,
+          term_days,
+          issue_date,
+          due_date,
+          status,
+          notes,
+          opened_by
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+          $10, $11, $11, $12, $13, $13, $14, $14, 0.00, 0.00,
+          $15, CURRENT_DATE, CURRENT_DATE + $15 * INTERVAL '1 day',
+          $16, $17, $18
+        ) RETURNING *`,
+        [
           accountNumber,
           data.order_id || null,
           customerId,
@@ -335,95 +351,97 @@ export async function POST(
           data.financing_provider || (data.account_type === 'BNPL_FINANCING' ? 'Cashea' : null),
           data.external_reference || null,
           custodyStatus,
-          originalAmount,
-          downPayment,
+          originalAmountPrimary,
+          downPaymentPrimary,
           downPercent,
-          financedAmount,
-          balanceUsd,
+          financedAmountPrimary,
+          balancePrimary,
           data.term_days,
           initialStatus,
           data.notes || null,
-          staff.id,
-        ]);
+          staffProfileId,
+        ]
+      );
 
-        const newAccount = insertAccRes.rows[0];
+      const newAccount = insertAccRes.rows[0];
 
-        // 5. Si es BNPL (Cashea / Krece), crear tranches automáticos (Bloque 1 y Bloque 2)
-        if (data.account_type === 'BNPL_FINANCING' && financedAmount > 0) {
-          const tranche1Amount = Number((financedAmount / 2).toFixed(2));
-          const tranche2Amount = Number((financedAmount - tranche1Amount).toFixed(2));
+      // 5. Si es BNPL (Cashea / Krece), crear tranches automáticos (Bloque 1 y Bloque 2)
+      if (data.account_type === 'BNPL_FINANCING' && financedAmountPrimary > 0) {
+        const tranche1Amount = Number((financedAmountPrimary / 2).toFixed(2));
+        const tranche2Amount = Number((financedAmountPrimary - tranche1Amount).toFixed(2));
 
-          await client.query(`
-            INSERT INTO ${tenant.db_schema_name}.cxc_financing_tranches (
-              account_id, tranche_number, tranche_name, expected_amount_primary, expected_amount_usd, expected_date, status
-            ) VALUES 
-            ($1, 1, 'Bloque 1 (14 días)', $2, $2, CURRENT_DATE + INTERVAL '14 days', 'PENDING'),
-            ($1, 2, 'Bloque 2 (30 días)', $3, $3, CURRENT_DATE + INTERVAL '30 days', 'PENDING')
-          `, [newAccount.id, tranche1Amount, tranche2Amount]);
-        }
+        await client.query(
+          `INSERT INTO cxc_financing_tranches (
+            account_id, tranche_number, tranche_name, expected_amount_primary, expected_amount_usd, expected_date, status
+          ) VALUES
+          ($1, 1, 'Bloque 1 (14 días)', $2, $2, CURRENT_DATE + INTERVAL '14 days', 'PENDING'),
+          ($1, 2, 'Bloque 2 (30 días)', $3, $3, CURRENT_DATE + INTERVAL '30 days', 'PENDING')`,
+          [newAccount.id, tranche1Amount, tranche2Amount]
+        );
+      }
 
-        // 6. Si hubo inicial inmediata, registrar el abono
-        if (downPayment > 0 && data.down_payment_method) {
-          const recSeqRes = await client.query(`
-            SELECT nextval('${tenant.db_schema_name}.cxc_receipt_seq') as seq
-          `);
-          const recNumber = `REC-${yyyymm}-${String(recSeqRes.rows[0].seq).padStart(5, '0')}`;
-          const exRate = Number(data.down_payment_exchange_rate || 1.0);
-          const origAmt = data.down_payment_currency === 'USD' ? downPayment : Number((downPayment * exRate).toFixed(2));
+      // 6. Si hubo inicial inmediata, registrar el abono
+      if (downPaymentPrimary > 0 && data.down_payment_method) {
+        const recSeqRes = await client.query(
+          `SELECT nextval($1) AS seq`,
+          [`"${tenant.db_schema_name}".cxc_receipt_seq`]
+        );
+        const recNumber = `REC-${yyyymm}-${String(recSeqRes.rows[0].seq).padStart(5, '0')}`;
+        const exRate = Number(data.down_payment_exchange_rate || 1.0);
+        const downCurrency = String(data.down_payment_currency || primaryCurrency).toUpperCase();
+        const origAmt =
+          downCurrency === primaryCurrency
+            ? downPaymentPrimary
+            : Number((downPaymentPrimary * exRate).toFixed(2));
 
-          await client.query(`
-            INSERT INTO ${tenant.db_schema_name}.cxc_payments (
-              receipt_number,
-              account_id,
-              amount_primary,
-              amount_usd,
-              amount_original,
-              currency,
-              exchange_rate_applied,
-              payment_method,
-              reference,
-              balance_before_primary,
-              balance_before_usd,
-              balance_after_primary,
-              balance_after_usd,
-              received_by,
-              notes
-            ) VALUES (
-              $1, $2, $3, $3, $4, $5, $6, $7, $8, $9, $9, $10, $10, $11, $12
-            )
-          `, [
+        await client.query(
+          `INSERT INTO cxc_payments (
+            receipt_number,
+            account_id,
+            amount_primary,
+            amount_usd,
+            amount_original,
+            currency,
+            exchange_rate_applied,
+            payment_method,
+            reference,
+            balance_before_primary,
+            balance_before_usd,
+            balance_after_primary,
+            balance_after_usd,
+            received_by,
+            notes
+          ) VALUES (
+            $1, $2, $3, $3, $4, $5, $6, $7, $8, $9, $9, $10, $10, $11, $12
+          )`,
+          [
             recNumber,
             newAccount.id,
-            downPayment,
+            downPaymentPrimary,
             origAmt,
-            data.down_payment_currency,
+            downCurrency,
             exRate,
             data.down_payment_method,
             data.down_payment_reference || 'Inicial en apertura',
-            originalAmount,
-            financedAmount,
-            staff.id,
+            originalAmountPrimary,
+            financedAmountPrimary,
+            staffProfileId,
             'Abono inicial en mostrador',
-          ]);
+          ]
+        );
 
-          // Actualizar total_paid_primary / total_paid_usd
-          await client.query(`
-            UPDATE ${tenant.db_schema_name}.cxc_accounts
-            SET total_paid_primary = $1, total_paid_usd = $1
-            WHERE id = $2
-          `, [downPayment, newAccount.id]);
-        }
-
-        await client.query('COMMIT');
-
-        return NextResponse.json({
-          success: true,
-          account: newAccount,
-        });
-      } catch (err) {
-        await client.query('ROLLBACK');
-        throw err;
+        await client.query(
+          `UPDATE cxc_accounts
+           SET total_paid_primary = $1, total_paid_usd = $1
+           WHERE id = $2`,
+          [downPaymentPrimary, newAccount.id]
+        );
       }
+
+      return NextResponse.json({
+        success: true,
+        account: newAccount,
+      });
     });
   } catch (error) {
     if (error instanceof TenantAuthError) {

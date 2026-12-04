@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertTenantPlanQuota, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
 import { z } from 'zod';
 
@@ -38,6 +38,7 @@ const productSchema = z.object({
   min_stock_alert: z.number().nonnegative('El stock mínimo no puede ser negativo').default(5),
   is_active: z.boolean().default(true),
   image_url: z.string().optional().nullable(),
+  store_id: z.string().uuid().optional().nullable(),
   // Campos gastronómicos (Plugin Food Service)
   is_dish: z.boolean().optional().default(false),
   stock_control_mode: z.enum(['UNLIMITED', 'SIMPLE', 'RAW_MATERIAL']).optional().default('SIMPLE'),
@@ -56,13 +57,15 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'inventory');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const { searchParams } = new URL(request.url);
     const deletedOnly = searchParams.get('deleted_only') === 'true';
     const includeDeleted = searchParams.get('include_deleted') === 'true';
+    const activeStoreId = await resolveOperationalStoreId(ctx, searchParams.get('store_id'));
 
-    const { products, settings, plan, foodService } = await withTenantDb(schema, null, async (client) => {
+    const { products, settings, plan, foodService, stores } = await withTenantDb(schema, null, async (client) => {
       let whereClause = 'p.deleted_at IS NULL';
       if (deletedOnly) {
         whereClause = 'p.deleted_at IS NOT NULL';
@@ -70,24 +73,40 @@ export async function GET(
         whereClause = '1=1';
       }
 
-      // 1. Detectar si el comercio tiene el plugin de restaurante activo
-      const pluginRes = await client.query(
-        `SELECT is_active, config FROM platform.tenant_plugins tp
-         JOIN platform.tenants t ON t.id = tp.tenant_id
-         WHERE t.slug = $1 AND tp.plugin_id = 'food_service' AND tp.is_active = true LIMIT 1`,
-        [slug]
+      const storesRes = await client.query(
+        `SELECT id, name, code, is_default FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC`
       );
-      const isFoodServiceActive = (pluginRes.rowCount ?? 0) > 0;
-      const foodServiceConfig = pluginRes.rows[0]?.config || {
+      const activeStores = storesRes.rows;
+      const isMultiStore = activeStores.length > 1;
+
+      // 1. Detectar si el comercio tiene el plugin de restaurante activo
+      const isFoodServiceActive = ctx.activePlugins.includes('food_service');
+      let foodServiceConfig: Record<string, any> = {
         stock_control_mode: 'SIMPLE',
         auto_consume_stock: true,
       };
+      if (isFoodServiceActive) {
+        const pluginRes = await client.query(
+          `SELECT config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'food_service' AND is_active = true LIMIT 1`,
+          [tenant.id]
+        );
+        if (pluginRes.rows[0]?.config) {
+          foodServiceConfig = pluginRes.rows[0].config;
+        }
+      }
 
       const res = await client.query(
         `SELECT p.id, p.name, p.slug, p.description, p.sku, p.barcode, 
                 p.price_primary, p.price_primary as price_usd,
-                p.cost_price, p.current_stock, p.min_stock_alert, p.is_active, 
+                p.cost_price,
+                ${activeStoreId
+                  ? (isMultiStore ? 'COALESCE(i.quantity, 0)' : 'COALESCE(i.quantity, p.current_stock)')
+                  : 'p.current_stock'}::numeric as current_stock,
+                COALESCE(i.min_quantity, p.min_stock_alert)::numeric as min_stock_alert,
+                p.is_active,
                 p.deleted_at, p.image_url, p.is_tax_exempt, p.track_inventory,
+                spo.price_override,
+                COALESCE(spo.is_available, true) as store_is_available,
                 c.name as category_name, c.id as category_id,
                 COALESCE(
                   (SELECT jsonb_agg(jsonb_build_object(
@@ -96,8 +115,13 @@ export async function GET(
                     'sku', pv.sku,
                     'attributes', pv.attributes,
                     'price_adjustment_primary', pv.price_adjustment_primary,
-                    'current_stock', pv.current_stock
-                  )) FROM product_variants pv WHERE pv.product_id = p.id AND pv.is_active = true),
+                    'current_stock', ${activeStoreId
+                      ? (isMultiStore ? 'COALESCE(iv.quantity, 0)' : 'COALESCE(iv.quantity, pv.current_stock)')
+                      : 'pv.current_stock'}
+                  ))
+                   FROM product_variants pv
+                   LEFT JOIN inventory iv ON iv.product_id = p.id AND iv.variant_id = pv.id AND iv.store_id = $1
+                   WHERE pv.product_id = p.id AND pv.is_active = true),
                   '[]'::jsonb
                 ) as variants,
                 ${isFoodServiceActive ? `
@@ -109,8 +133,11 @@ export async function GET(
                 ` : `'[]'::jsonb as modifier_group_ids, false as has_recipe`}
          FROM products p
          LEFT JOIN categories c ON c.id = p.category_id
+         LEFT JOIN inventory i ON i.product_id = p.id AND i.variant_id IS NULL AND i.store_id = $1
+         LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $1
          WHERE ${whereClause}
-         ORDER BY p.name ASC`
+         ORDER BY p.name ASC`,
+        [activeStoreId]
       );
 
       let modifierGroups: any[] = [];
@@ -158,6 +185,7 @@ export async function GET(
 
       return {
         products: res.rows,
+        stores: activeStores,
         settings: settingsRes.rows[0] || { primary_currency: 'USD', secondary_currency: 'VES', exchange_rate: 1 },
         plan: tenantRes.rows[0] || { plan_name: 'PRO COMERCIAL', max_products: 300 },
         foodService: {
@@ -170,10 +198,14 @@ export async function GET(
       };
     });
 
-    return NextResponse.json({ products, settings, plan, foodService });
+    const canSwitchStore = (Boolean(ctx.isSuperAdmin) || ctx.staff.role === 'OWNER' || !ctx.staff.assigned_store_id) && stores.length > 1;
+    return NextResponse.json({ products, settings, plan, foodService, stores, activeStoreId, canSwitchStore });
   } catch (error) {
     if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+      return NextResponse.json(
+        { error: error.message, ...(error.code ? { code: error.code } : {}) },
+        { status: error.statusCode }
+      );
     }
     console.error('Error fetching products:', error);
     return NextResponse.json(
@@ -189,7 +221,8 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'inventory');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const body = await request.json();
     const parsed = productSchema.safeParse(body);
@@ -202,6 +235,7 @@ export async function POST(
     }
 
     const data = parsed.data;
+    const targetStoreId = await resolveOperationalStoreId(ctx, data.store_id || null);
     const hasVariants = Boolean(data.variants && data.variants.length > 0);
     const basePrice = hasVariants 
       ? Math.min(...(data.variants || []).map((v) => v.price))
@@ -232,6 +266,8 @@ export async function POST(
       .replace(/(^-|-$)/g, '');
 
     const newProduct = await withTenantDb(schema, null, async (client) => {
+      await assertTenantPlanQuota(client, tenant.id, 'products', 1);
+
       const pRes = await client.query(
         `INSERT INTO products (
           id, category_id, name, slug, description, sku, barcode,
@@ -265,18 +301,6 @@ export async function POST(
 
       const inserted = pRes.rows[0];
 
-      // Sincronizar en la tabla inventory de la sede principal
-      const storeRes = await client.query(`SELECT id FROM stores WHERE is_active = true LIMIT 1`);
-      if (storeRes.rowCount && storeRes.rowCount > 0) {
-        const storeId = storeRes.rows[0].id;
-        await client.query(
-          `INSERT INTO inventory (id, store_id, product_id, quantity, min_quantity, updated_at)
-           VALUES (gen_random_uuid(), $1, $2, $3, $4, now())
-           ON CONFLICT DO NOTHING`,
-          [storeId, inserted.id, initialStock, data.min_stock_alert]
-        );
-      }
-
       // 1. Guardar Variantes de Plato (Tamaño / Proteína)
       if (hasVariants && data.variants) {
         for (let i = 0; i < data.variants.length; i++) {
@@ -300,16 +324,13 @@ export async function POST(
           );
           const variantId = vRes.rows[0].id;
 
-          // Sincronizar stock inicial de la variante en la tabla inventory
-          const storeRes = await client.query(`SELECT id FROM stores WHERE is_active = true LIMIT 1`);
-          const defaultStoreId = storeRes.rows[0]?.id;
-          if (defaultStoreId) {
+          if (targetStoreId) {
             await client.query(
               `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
                VALUES ($1, $2, $3, $4, 5.000)
                ON CONFLICT ON CONSTRAINT uq_inventory_store_product_variant
                DO UPDATE SET quantity = EXCLUDED.quantity, updated_at = now()`,
-              [defaultStoreId, inserted.id, variantId, v.stock ?? 100]
+              [targetStoreId, inserted.id, variantId, v.stock ?? 100]
             );
           }
 
@@ -362,19 +383,15 @@ export async function POST(
         }
       }
 
-      // Sincronizar inventario inicial para productos sin variantes
-      if (!hasVariants) {
-        const storeRes = await client.query(`SELECT id FROM stores WHERE is_active = true LIMIT 1`);
-        const defaultStoreId = storeRes.rows[0]?.id;
-        if (defaultStoreId) {
-          await client.query(
-            `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
-             VALUES ($1, $2, NULL, $3, $4)
-             ON CONFLICT ON CONSTRAINT uq_inventory_store_product_variant
-             DO UPDATE SET quantity = EXCLUDED.quantity, min_quantity = EXCLUDED.min_quantity, updated_at = now()`,
-            [defaultStoreId, inserted.id, data.current_stock ?? 0, data.min_stock_alert ?? 5]
-          );
-        }
+      // Sincronizar inventario inicial en la sucursal objetivo para productos sin variantes
+      if (!hasVariants && targetStoreId) {
+        await client.query(
+          `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
+           VALUES ($1, $2, NULL, $3, $4)
+           ON CONFLICT ON CONSTRAINT uq_inventory_store_product_variant
+           DO UPDATE SET quantity = EXCLUDED.quantity, min_quantity = EXCLUDED.min_quantity, updated_at = now()`,
+          [targetStoreId, inserted.id, initialStock, data.min_stock_alert ?? 5]
+        );
       }
 
       return inserted;
@@ -384,7 +401,10 @@ export async function POST(
     return NextResponse.json({ success: true, product: newProduct });
   } catch (error) {
     if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+      return NextResponse.json(
+        { error: error.message, ...(error.code ? { code: error.code } : {}) },
+        { status: error.statusCode }
+      );
     }
     console.error('Error creating product:', error);
     return NextResponse.json(

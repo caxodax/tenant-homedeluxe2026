@@ -128,7 +128,8 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'inventory');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    const { tenant, staffProfileId } = ctx;
     const body = await request.json();
     const parsed = createTransferSchema.safeParse(body);
 
@@ -144,11 +145,14 @@ export async function POST(
       return NextResponse.json({ error: 'La sede origen y destino deben ser distintas' }, { status: 400 });
     }
 
-    const staffUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(staff.id)
-      ? staff.id
-      : null;
+    const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
+    if (scopedStoreId && d.origin_store_id !== scopedStoreId) {
+      throw new TenantAuthError('Solo puedes crear traslados desde tu sucursal asignada', 403);
+    }
 
-    const result = await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
+    const staffUuid = staffProfileId;
+
+    const result = await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
       const seqRes = await client.query(`SELECT nextval('stock_transfer_seq') AS seq`);
       const seq = String(seqRes.rows[0]?.seq || '1').padStart(6, '0');
       const now = new Date();
@@ -201,7 +205,8 @@ export async function PATCH(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'inventory');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    const { tenant, staffProfileId } = ctx;
     const body = await request.json();
     const parsed = patchTransferSchema.safeParse(body);
 
@@ -210,11 +215,26 @@ export async function PATCH(
     }
 
     const d = parsed.data;
-    const staffUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(staff.id)
-      ? staff.id
-      : null;
+    const staffUuid = staffProfileId;
+    const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
 
-    const out = await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
+    const out = await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      const trRes = await client.query(
+        `SELECT origin_store_id, destination_store_id FROM stock_transfers WHERE id = $1 LIMIT 1`,
+        [d.transfer_id]
+      );
+      if ((trRes.rowCount || 0) === 0) {
+        throw new TenantAuthError('Traslado no encontrado', 404);
+      }
+      const transfer = trRes.rows[0];
+      if (scopedStoreId) {
+        if ((d.action === 'DISPATCH' || d.action === 'CANCEL') && transfer.origin_store_id !== scopedStoreId) {
+          throw new TenantAuthError('No autorizado para despachar o cancelar traslados de otra sucursal', 403);
+        }
+        if (d.action === 'RECEIVE' && transfer.destination_store_id !== scopedStoreId) {
+          throw new TenantAuthError('No autorizado para recibir traslados destinados a otra sucursal', 403);
+        }
+      }
       if (d.action === 'CANCEL') {
         const res = await client.query(
           `UPDATE stock_transfers SET status = 'CANCELLED', updated_at = now()

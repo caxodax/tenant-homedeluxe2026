@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertCanAccessSalesQuote, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,7 +10,7 @@ export async function GET(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'orders');
+    const { tenant, staff } = await requireTenantStaffApi(slug, 'quotes', 'sales_team');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const qRes = await client.query(`
@@ -18,9 +18,9 @@ export async function GET(
           q.*,
           sp.full_name AS sales_rep_name,
           o.order_number AS converted_order_number
-        FROM ${tenant.db_schema_name}.sales_quotes q
-        LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp ON sp.id = q.sales_rep_id
-        LEFT JOIN ${tenant.db_schema_name}.orders o ON o.id = q.converted_order_id
+        FROM "${tenant.db_schema_name}".sales_quotes q
+        LEFT JOIN "${tenant.db_schema_name}".staff_profiles sp ON sp.id = q.sales_rep_id
+        LEFT JOIN "${tenant.db_schema_name}".orders o ON o.id = q.converted_order_id
         WHERE q.id = $1
       `, [id]);
 
@@ -29,6 +29,7 @@ export async function GET(
       }
 
       const quote = qRes.rows[0];
+      await assertCanAccessSalesQuote(client, staff, quote.sales_rep_id, 'view');
 
       const itemsRes = await client.query(`
         SELECT 

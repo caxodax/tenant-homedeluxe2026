@@ -10,7 +10,7 @@ export default async function PayrollPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'staff');
+  const { tenant, staff } = await requireTenantStaff(slug, 'finance', 'payroll_hr');
 
   const {
     isPluginActive,

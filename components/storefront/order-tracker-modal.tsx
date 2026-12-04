@@ -21,7 +21,6 @@ interface TrackedOrder {
   id: string;
   order_number: string;
   customer_name: string;
-  customer_phone: string;
   status: string;
   delivery_type: string;
   delivery_address: string;
@@ -30,12 +29,11 @@ interface TrackedOrder {
   total_primary: string;
   total_secondary: string | null;
   exchange_rate_applied: string | null;
-  notes: string | null;
   created_at: string;
   items: Array<{
     product_name: string;
     quantity: number;
-    unit_price: number;
+    unit_price_primary: number;
     metadata?: {
       modifiers?: Array<{
         name?: string;
@@ -47,7 +45,6 @@ interface TrackedOrder {
   payment?: {
     status: string;
     method: string;
-    reference: string | null;
   };
 }
 
@@ -121,7 +118,8 @@ export function OrderTrackerModal({
   onClose,
   currencySymbol = '$',
 }: OrderTrackerModalProps) {
-  const [query, setQuery] = useState('');
+  const [orderCode, setOrderCode] = useState('');
+  const [phoneLast4, setPhoneLast4] = useState('');
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
   const [orders, setOrders] = useState<TrackedOrder[]>([]);
@@ -130,24 +128,29 @@ export function OrderTrackerModal({
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim() || query.trim().length < 3) {
-      toast.error('Ingresa al menos 3 caracteres (Cédula o N° de Pedido)');
+    const cleanOrder = orderCode.trim().toUpperCase();
+    const cleanPhone4 = phoneLast4.replace(/\D/g, '');
+    if (!/^ORD-\d{6}-[A-Z0-9]{4,8}$/i.test(cleanOrder) || cleanPhone4.length !== 4) {
+      toast.error('Ingresa el N° de orden completo (ORD-...) y los últimos 4 dígitos de tu teléfono');
       return;
     }
 
     try {
       setLoading(true);
       setSearched(true);
-      const res = await fetch(`/api/tenant/${slug}/track-order?q=${encodeURIComponent(query.trim())}`);
+      const res = await fetch(
+        `/api/tenant/${slug}/track-order?order=${encodeURIComponent(cleanOrder)}&phone4=${encodeURIComponent(cleanPhone4)}`
+      );
       const data = await res.json();
 
-      if (data.success) {
+      if (res.ok && data.success) {
         setOrders(data.orders || []);
         if ((data.orders || []).length === 0) {
-          toast.info('No encontramos pedidos con los datos suministrados');
+          toast.info('No encontramos un pedido que coincida con ese código y teléfono');
         }
       } else {
-        toast.error(data.error || 'Error al buscar órdenes');
+        setOrders([]);
+        toast.error(data.error || 'Error al buscar el pedido');
       }
     } catch {
       toast.error('Error de conexión al rastrear pedido');
@@ -199,38 +202,39 @@ export function OrderTrackerModal({
 
         {/* Buscador */}
         <div className="p-5 border-b border-zinc-100 dark:border-zinc-800">
-          <form onSubmit={handleSearch} className="flex gap-2">
+          <form onSubmit={handleSearch} className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
               <Search className="w-4 h-4 absolute left-3.5 top-3.5 text-zinc-400" />
               <input
                 type="text"
                 autoFocus
-                placeholder="Ingresa tu N° de Orden (ORD-...) o Cédula / Teléfono"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-sm font-medium text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                placeholder="N° de Orden (ej. ORD-202611-000031)"
+                value={orderCode}
+                onChange={(e) => setOrderCode(e.target.value)}
+                className="w-full pl-10 pr-4 py-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-sm font-mono font-medium text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
               />
             </div>
+            <input
+              type="text"
+              inputMode="numeric"
+              maxLength={4}
+              placeholder="Últimos 4 tel."
+              value={phoneLast4}
+              onChange={(e) => setPhoneLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
+              className="w-full sm:w-36 px-3.5 py-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-sm font-mono font-bold text-center text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+            />
             <button
               type="submit"
               disabled={loading}
-              className="px-5 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-sm shadow-sm transition active:scale-95 flex items-center gap-2 cursor-pointer"
+              className="px-5 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-sm shadow-sm transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
             >
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
               <span>Consultar</span>
             </button>
           </form>
-          <div className="flex items-center gap-2 mt-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-            <span>Ejemplos:</span>
-            <button
-              type="button"
-              onClick={() => { setQuery('ORD-202611-000031'); }}
-              className="font-mono text-emerald-600 dark:text-emerald-400 underline hover:opacity-80"
-            >
-              ORD-202611-000031
-            </button>
-            <span>ó ingresa tu número de cédula</span>
-          </div>
+          <p className="mt-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+            Por tu privacidad, ingresa el código exacto de tu orden junto a los últimos 4 dígitos del teléfono registrado.
+          </p>
         </div>
 
         {/* Lista de Resultados */}
@@ -249,7 +253,7 @@ export function OrderTrackerModal({
                 No encontramos órdenes registradas
               </h4>
               <p className="text-xs text-zinc-500 max-w-sm mx-auto">
-                Verifica que el número de orden o tu cédula estén bien escritos. Si acabas de comprar, espera unos segundos y reintenta.
+                Verifica que el código de orden y los últimos 4 dígitos de tu teléfono coincidan. Si acabas de comprar, espera unos segundos y reintenta.
               </p>
             </div>
           ) : !searched ? (
@@ -261,7 +265,7 @@ export function OrderTrackerModal({
                 ¿Dónde está tu pedido?
               </h4>
               <p className="text-xs text-zinc-500 max-w-sm mx-auto">
-                Ingresa el código que te llegó al confirmar tu compra (ej: ORD-202611-000031) o tu número de cédula para conocer el avance de tu entrega en vivo.
+                Ingresa el código que te llegó al confirmar tu compra junto a los últimos 4 dígitos de tu teléfono para ver el avance en vivo.
               </p>
             </div>
           ) : (

@@ -10,7 +10,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'reports');
+    const { tenant } = await requireTenantStaffApi(slug, 'reports', 'sales_team');
     const { searchParams } = new URL(request.url);
 
     const from = searchParams.get('from') || null;

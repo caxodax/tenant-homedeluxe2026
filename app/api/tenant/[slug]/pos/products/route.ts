@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { withTenantDb, pool } from '@/lib/db';
+import { withTenantDb } from '@/lib/db';
 import { fetchTenantPaymentMethods } from '@/lib/payment-methods';
-import { requireTenantStaffApi, resolveOperationalStoreId } from '@/lib/auth/tenant-guard';
+import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 
 export async function GET(
   request: NextRequest,
@@ -10,29 +10,14 @@ export async function GET(
   try {
     const { slug } = await params;
 
-    let resolvedStoreId: string | null = request.nextUrl.searchParams.get('store_id');
-    try {
-      const ctx = await requireTenantStaffApi(slug, 'pos');
-      resolvedStoreId = await resolveOperationalStoreId(ctx, resolvedStoreId);
-    } catch {
-      // Fallback monosede si se invoca fuera de sesión
-    }
-
-    const tenantRes = await pool.query(
-      `SELECT id, db_schema_name, name, status FROM platform.tenants WHERE slug = $1`,
-      [slug]
+    // S-02: Prohibido silenciar el 401 — el catálogo interno POS es exclusivo para personal autenticado
+    const ctx = await requireTenantStaffApi(slug, 'pos');
+    const resolvedStoreId = await resolveOperationalStoreId(
+      ctx,
+      request.nextUrl.searchParams.get('store_id')
     );
-
-    if (tenantRes.rowCount === 0) {
-      return NextResponse.json({ error: 'Tenant not found' }, { status: 404 });
-    }
-
-    const { id: tenantId, db_schema_name, name } = tenantRes.rows[0];
-    const pluginsRes = await pool.query(
-      `SELECT plugin_id FROM platform.tenant_plugins WHERE tenant_id = $1 AND is_active = true`,
-      [tenantId]
-    );
-    const activePlugins = pluginsRes.rows.map((r: { plugin_id: string }) => r.plugin_id);
+    const { db_schema_name, name } = ctx.tenant;
+    const activePlugins = ctx.activePlugins;
 
     const data = await withTenantDb(db_schema_name, null, async (client) => {
       let activeStoreId = resolvedStoreId;
@@ -158,16 +143,20 @@ export async function GET(
       let salesReps: Array<{ id: string; full_name: string }> = [];
 
       if (activePlugins.includes('delivery_fleet')) {
-        const dzRes = await client.query(`
-          SELECT id, name, description, rate_primary, estimated_time
+        const dzRes = await client.query(
+          `
+          SELECT id, name, description, rate_primary, estimated_time, store_id
           FROM df_zones
           WHERE is_active = true
+            ${activeStoreId ? 'AND (store_id IS NULL OR store_id = $1)' : ''}
           ORDER BY sort_order ASC, name ASC
-        `);
+        `,
+          activeStoreId ? [activeStoreId] : []
+        );
         deliveryZones = dzRes.rows;
       }
 
-      if (activePlugins.includes('sales_team') || activePlugins.includes('sales_commission')) {
+      if (activePlugins.includes('sales_team')) {
         const repsRes = await client.query(`
           SELECT id, full_name
           FROM staff_profiles
@@ -185,7 +174,7 @@ export async function GET(
             FROM fs_tables t
             LEFT JOIN fs_zones z ON z.id = t.zone_id
             WHERE t.is_active = true
-              ${activeStoreId ? 'AND z.store_id = $1' : ''}
+              ${activeStoreId ? 'AND COALESCE(t.store_id, z.store_id) = $1' : ''}
             ORDER BY t.label ASC
           `,
             activeStoreId ? [activeStoreId] : []
@@ -216,7 +205,7 @@ export async function GET(
         food_service_tables: fsTables,
         daily_86_ids: daily86Ids,
         sales_reps: salesReps,
-        is_sales_team_active: activePlugins.includes('sales_team') || activePlugins.includes('sales_commission'),
+        is_sales_team_active: activePlugins.includes('sales_team'),
         is_credit_cxc_active: activePlugins.includes('credit_cxc'),
       };
     });
@@ -258,6 +247,9 @@ export async function GET(
       },
     });
   } catch (error: unknown) {
+    if (error instanceof TenantAuthError) {
+      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+    }
     console.error('Error fetching POS products:', error);
     return NextResponse.json(
       { error: 'Failed to fetch products for POS' },

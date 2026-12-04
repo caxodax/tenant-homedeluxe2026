@@ -10,12 +10,12 @@ export async function POST(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const res = await client.query(
         'SELECT platform.rpc_pay_import_sales_commissions($1, $2, $3) as result',
-        [tenant.db_schema_name, id, staff.id]
+        [tenant.db_schema_name, id, staffProfileId]
       );
 
       const result = res.rows[0]?.result;

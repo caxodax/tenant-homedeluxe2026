@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { pool } from '@/lib/db';
+import { assertValidTenantSchema, pool } from '@/lib/db';
 import { createClient } from '@/lib/supabase/server';
 import {
   createSignedSessionToken,
@@ -82,6 +82,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Comercio no encontrado' }, { status: 404 });
       }
       const tenant = tRes.rows[0];
+      tenant.db_schema_name = assertValidTenantSchema(tenant.db_schema_name);
       if (tenant.status !== 'active' && tenant.status !== 'trial') {
         return NextResponse.json({ error: 'Comercio inactivo o suspendido' }, { status: 403 });
       }

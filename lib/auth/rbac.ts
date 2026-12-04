@@ -15,6 +15,8 @@ export type TenantPermission =
   | 'pos'
   | 'customers'
   | 'quotes'
+  | 'cxc'
+  | 'finance'
   | 'reports'
   | 'settings'
   | 'staff';
@@ -42,9 +44,9 @@ export const ROLE_LABELS_ES: Record<StaffRole, string> = {
 };
 
 export const ROLE_PERMISSIONS: Record<StaffRole, TenantPermission[]> = {
-  OWNER: ['dashboard', 'orders', 'inventory', 'pos', 'customers', 'quotes', 'reports', 'settings', 'staff'],
-  MANAGER: ['dashboard', 'orders', 'inventory', 'pos', 'customers', 'quotes', 'reports', 'settings'],
-  CASHIER: ['orders', 'pos', 'customers'],
+  OWNER: ['dashboard', 'orders', 'inventory', 'pos', 'customers', 'quotes', 'cxc', 'finance', 'reports', 'settings', 'staff'],
+  MANAGER: ['dashboard', 'orders', 'inventory', 'pos', 'customers', 'quotes', 'cxc', 'finance', 'reports', 'settings'],
+  CASHIER: ['orders', 'pos', 'customers', 'cxc'],
   INVENTORY: ['dashboard', 'inventory', 'orders'],
   DELIVERY: ['orders'],
   WAITER: ['pos', 'orders'],
@@ -63,6 +65,8 @@ export const ALL_PERMISSIONS: PermissionDefinition[] = [
   { id: 'pos', label: 'Punto de Venta (POS)', description: 'Cobro rápido y caja en mostrador' },
   { id: 'inventory', label: 'Inventario & Catálogo', description: 'Productos, existencias y categorías' },
   { id: 'quotes', label: 'Cotizaciones & Preórdenes', description: 'Presupuestos y preórdenes', requiredPlugin: 'sales_team' },
+  { id: 'cxc', label: 'Crédito & Apartados (CxC)', description: 'Cobranzas, cuotas y apartados de clientes', requiredPlugin: 'credit_cxc' },
+  { id: 'finance', label: 'Finanzas, CxP & Nómina', description: 'Proveedores, cuentas bancarias, tesorería y nómina' },
   { id: 'orders', label: 'Pedidos & Despachos', description: 'Órdenes, envíos y cocina' },
   { id: 'customers', label: 'Clientes', description: 'Directorio y libreta de clientes' },
   { id: 'dashboard', label: 'Dashboard Operativo', description: 'Resumen de ventas y accesos rápidos' },

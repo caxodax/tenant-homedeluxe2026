@@ -43,7 +43,6 @@ const settingsUpdateSchema = z.object({
     tables_enabled: z.boolean().default(true),
     recipes_enabled: z.boolean().default(false),
     banner_style: z.enum(['clean', 'card']).default('clean'),
-    multi_branch_enabled: z.boolean().default(false),
   }).optional(),
 });
 
@@ -134,18 +133,7 @@ export async function PATCH(
     if (data.taxes !== undefined) jsonPatch.taxes = data.taxes;
     if (data.discounts !== undefined) jsonPatch.discounts = data.discounts;
     if (data.features !== undefined) {
-      if (ctx.isSuperAdmin) {
-        jsonPatch.features = data.features;
-      } else {
-        const curFeat = await withTenantDb(schema, null, async (c) => {
-          const r = await c.query(`SELECT value->'features' AS f FROM settings WHERE key = 'general' LIMIT 1`);
-          return r.rows[0]?.f || {};
-        });
-        jsonPatch.features = {
-          ...data.features,
-          multi_branch_enabled: Boolean(curFeat?.multi_branch_enabled),
-        };
-      }
+      jsonPatch.features = data.features;
     }
 
     for (const [key, value] of Object.entries(data)) {
@@ -175,7 +163,7 @@ export async function PATCH(
       // Sincronización condicional con local_venezuela (solo si el plugin está activo en este comercio)
       if (data.primary_currency) {
         try {
-          const pluginRes = await pool.query(
+          const pluginRes = await client.query(
             `SELECT 1 FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela' AND is_active = true LIMIT 1`,
             [tenant.id]
           );

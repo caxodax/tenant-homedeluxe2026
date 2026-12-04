@@ -17,7 +17,7 @@ export async function POST(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     const body = await request.json();
     const validated = disburseSchema.parse(body);
@@ -31,7 +31,7 @@ export async function POST(
           validated.account_id,
           validated.disbursement_method,
           validated.reference || null,
-          staff.id,
+          staffProfileId,
         ]
       );
 

@@ -10,7 +10,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'reports');
+    const { tenant } = await requireTenantStaffApi(slug, 'reports', 'delivery_fleet');
     const schema = tenant.db_schema_name;
 
     const url = new URL(request.url);

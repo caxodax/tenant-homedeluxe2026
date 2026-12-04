@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertTenantPlanQuota, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { hashPassword } from '@/lib/auth/session';
 import { STAFF_ROLES } from '@/lib/auth/rbac';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
@@ -31,7 +31,10 @@ const updateStaffSchema = z.object({
 
 function handleAuthOrError(err: unknown) {
   if (err instanceof TenantAuthError) {
-    return NextResponse.json({ error: err.message }, { status: err.statusCode });
+    return NextResponse.json(
+      { error: err.message, ...(err.code ? { code: err.code } : {}) },
+      { status: err.statusCode }
+    );
   }
   console.error('Staff API error:', err);
   return NextResponse.json(
@@ -111,6 +114,8 @@ export async function POST(
     const passwordHash = hashPassword(d.password);
 
     const created = await withTenantDb(tenant.db_schema_name, actor.id, async (client) => {
+      await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
+
       const exists = await client.query(
         `SELECT id FROM staff_profiles WHERE lower(email) = lower($1) LIMIT 1`,
         [d.email]
@@ -205,6 +210,9 @@ export async function PATCH(
       // Impedir dejar el comercio sin ningún OWNER activo
       const nextRole = d.role ?? prev.role;
       const nextActive = d.is_active ?? prev.is_active;
+      if (!prev.is_active && nextActive) {
+        await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
+      }
       if (prev.role === 'OWNER' && (nextRole !== 'OWNER' || !nextActive)) {
         const ownersRes = await client.query(
           `SELECT COUNT(*)::int AS cnt FROM staff_profiles WHERE role = 'OWNER' AND is_active = true AND id != $1`,

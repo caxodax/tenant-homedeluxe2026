@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { pool } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertValidTenantSchema, pool } from '@/lib/db';
+import { assertValidUuid, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { broadcastTenantOrderEvent } from '@/lib/realtime/tenant-orders-channel';
 import {
   updateKitchenStatus,
@@ -15,7 +15,23 @@ export async function PATCH(
 ) {
   try {
     const { slug, id: kitchenTicketId } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'orders');
+    const ctx = await requireTenantStaffApi(slug, 'orders', 'food_service');
+    const { tenant } = ctx;
+    assertValidUuid(kitchenTicketId, 'ID de comanda');
+    const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
+    const safeSchema = assertValidTenantSchema(tenant.db_schema_name);
+
+    const ticketCheck = await pool.query(
+      `SELECT store_id FROM "${safeSchema}".fs_kitchen_tickets WHERE id = $1 LIMIT 1`,
+      [kitchenTicketId]
+    );
+    if ((ticketCheck.rowCount || 0) === 0) {
+      return NextResponse.json({ error: 'Comanda no encontrada' }, { status: 404 });
+    }
+    if (scopedStoreId && ticketCheck.rows[0].store_id !== scopedStoreId) {
+      throw new TenantAuthError('No autorizado para actualizar comandas de otra sucursal', 403);
+    }
+
     const body = await request.json();
 
     const parsed = FsKitchenUpdateInputSchema.safeParse({
@@ -40,10 +56,11 @@ export async function PATCH(
     // Sincronización milimétrica con el Core de Pedidos
     try {
       if (result?.status === 'READY') {
+        const safeSchema = assertValidTenantSchema(tenant.db_schema_name);
         const orderUp = await pool.query(
-          `UPDATE ${tenant.db_schema_name}.orders
+          `UPDATE "${safeSchema}".orders
            SET status = 'READY_FOR_PICKUP', updated_at = now()
-           WHERE id = (SELECT order_id FROM ${tenant.db_schema_name}.fs_kitchen_tickets WHERE id = $1)
+           WHERE id = (SELECT order_id FROM "${safeSchema}".fs_kitchen_tickets WHERE id = $1)
              AND status IN ('CONFIRMED', 'PREPARING')
            RETURNING id, order_number, total_primary, customer_name`,
           [parsed.data.kitchen_ticket_id]
@@ -55,7 +72,7 @@ export async function PATCH(
             orderId: o.id,
             orderNumber: String(o.order_number),
             status: 'READY_FOR_PICKUP',
-            totalUsd: Number(o.total_primary || 0),
+            totalPrimary: Number(o.total_primary || 0),
             customerName: o.customer_name || undefined,
             source: 'ADMIN',
           });

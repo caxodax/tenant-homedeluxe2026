@@ -22,7 +22,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const query = `
@@ -55,7 +55,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     const body = await request.json();
     const validated = conceptSchema.parse(body);

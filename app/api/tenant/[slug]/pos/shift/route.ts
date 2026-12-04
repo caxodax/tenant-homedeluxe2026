@@ -28,55 +28,121 @@ async function getActivePlugins(tenantId: string): Promise<string[]> {
 
 async function computeShiftExpected(
   client: PoolClient,
-  shift: { id: string; opened_at: string; opening_balance_primary: string | number; store_id?: string | null },
+  shift: { id: string; register_id?: string; opened_at: string; opening_balance_primary: string | number; store_id?: string | null },
   activePlugins: string[]
 ) {
-  const methods = await fetchTenantPaymentMethods(client, {
-    activePlugins,
-    onlyActive: true,
-    channel: 'pos',
-  });
+  const [methods, setRes, otherOpenRes] = await Promise.all([
+    fetchTenantPaymentMethods(client, {
+      activePlugins,
+      onlyActive: true,
+      channel: 'pos',
+    }),
+    client.query(
+      `SELECT COALESCE(NULLIF(primary_currency, ''), 'USD') AS primary_currency,
+              COALESCE(NULLIF(secondary_currency, ''), 'VES') AS secondary_currency,
+              COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate
+       FROM settings WHERE key = 'general' LIMIT 1`
+    ),
+    shift.store_id
+      ? client.query(
+          `SELECT COUNT(*)::int AS cnt
+           FROM cash_shifts cs
+           JOIN cash_registers cr ON cr.id = cs.register_id
+           WHERE cs.status = 'OPEN' AND cr.store_id = $1 AND cs.id != $2`,
+          [shift.store_id, shift.id]
+        )
+      : Promise.resolve({ rows: [{ cnt: 0 }] }),
+  ]);
 
-  const payAggRes = await client.query(
-    `SELECT
-       py.method,
-       COUNT(DISTINCT o.id)::int AS orders_count,
-       COALESCE(SUM(py.amount), 0) AS total_amount
-     FROM payments py
-     JOIN orders o ON o.id = py.order_id
-     WHERE o.created_at >= $1
-       ${shift.store_id ? 'AND o.store_id = $2' : ''}
-       AND o.status != 'CANCELLED'
-       AND py.status != 'REJECTED'
-     GROUP BY py.method`,
-    shift.store_id ? [shift.opened_at, shift.store_id] : [shift.opened_at]
-  );
+  const primaryCurrency = String(setRes.rows[0]?.primary_currency || 'USD').toUpperCase();
+  const secondaryCurrency = String(setRes.rows[0]?.secondary_currency || 'VES').toUpperCase();
+  const fallbackRate = Math.max(Number(setRes.rows[0]?.exchange_rate || 1), 0.0001);
+  const hasConcurrentShiftInStore = Number(otherOpenRes.rows[0]?.cnt || 0) > 0;
 
+  const methodCurrencyMap = new Map<string, string>();
   const expectedByMethod: Record<string, number> = {};
   for (const m of methods) {
     expectedByMethod[m.code] = 0;
+    const rawCur = String(m.currency || primaryCurrency).toUpperCase();
+    methodCurrencyMap.set(m.code, rawCur === 'LOCAL' ? secondaryCurrency : rawCur);
   }
 
-  let salesCount = 0;
-  let totalCollectedUsd = 0;
-  for (const row of payAggRes.rows) {
-    const val = Number(parseFloat(row.total_amount || '0').toFixed(2));
-    expectedByMethod[row.method] = Number(((expectedByMethod[row.method] || 0) + val).toFixed(2));
-    salesCount += Number(row.orders_count || 0);
-    totalCollectedUsd += val;
+  // DB-09: Aislar estrictamente al turno actual (o fallback a ventas POS sin shift_id solo cuando hay 1 sola caja abierta en sede),
+  // excluyendo siempre pedidos web (PICKUP/DELIVERY sin is_offline_sale) y evitando doble conteo entre cajas concurrentes.
+  const params: unknown[] = [shift.id, shift.opened_at];
+  let storeClause = '';
+  if (shift.store_id) {
+    params.push(shift.store_id);
+    storeClause = `AND o.store_id = $${params.length}`;
   }
 
-  const openingUsd = Number(parseFloat(String(shift.opening_balance_primary || '0')).toFixed(2));
-  if (Object.prototype.hasOwnProperty.call(expectedByMethod, 'CASH_USD') || openingUsd > 0) {
-    expectedByMethod.CASH_USD = Number(((expectedByMethod.CASH_USD || 0) + openingUsd).toFixed(2));
+  const unlinkedPosFallback = hasConcurrentShiftInStore
+    ? 'false'
+    : `(o.shift_id IS NULL AND o.created_at >= $2 AND (o.delivery_type = 'POS_DESK' OR o.is_offline_sale = true) ${storeClause})`;
+
+  const payRowsRes = await client.query(
+    `SELECT
+       o.id AS order_id,
+       py.method,
+       py.amount,
+       py.currency,
+       py.exchange_rate,
+       o.exchange_rate_applied
+     FROM payments py
+     JOIN orders o ON o.id = py.order_id
+     WHERE o.status != 'CANCELLED'
+       AND py.status != 'REJECTED'
+       AND (o.shift_id = $1 OR ${unlinkedPosFallback})`,
+    params
+  );
+
+  const distinctOrders = new Set<string>();
+  let totalCollectedPrimary = 0;
+
+  for (const row of payRowsRes.rows) {
+    const method = String(row.method);
+    const amount = Number(parseFloat(row.amount || '0').toFixed(2));
+    if (amount <= 0) continue;
+
+    distinctOrders.add(String(row.order_id));
+    expectedByMethod[method] = Number(((expectedByMethod[method] || 0) + amount).toFixed(2));
+
+    const configuredMethodCur = methodCurrencyMap.get(method);
+    const rowCur = String(row.currency || configuredMethodCur || primaryCurrency).toUpperCase();
+    const isSecondaryTender =
+      rowCur !== primaryCurrency ||
+      configuredMethodCur === secondaryCurrency ||
+      method === 'PAGO_MOVIL' ||
+      method === 'CASH_LOCAL';
+
+    if (isSecondaryTender) {
+      const pyRate = Number(row.exchange_rate || 0);
+      const ordRate = Number(row.exchange_rate_applied || 0);
+      const effectiveRate = pyRate > 1 ? pyRate : ordRate > 1 ? ordRate : pyRate > 0 ? pyRate : fallbackRate;
+      totalCollectedPrimary += effectiveRate > 0 ? amount / effectiveRate : amount;
+    } else {
+      totalCollectedPrimary += amount;
+    }
+  }
+
+  const openingPrimary = Number(parseFloat(String(shift.opening_balance_primary || '0')).toFixed(2));
+  const primaryCashMethod =
+    methods.find((m) => m.code.startsWith('CASH') && methodCurrencyMap.get(m.code) === primaryCurrency)?.code ||
+    'CASH_USD';
+  if (Object.prototype.hasOwnProperty.call(expectedByMethod, primaryCashMethod) || openingPrimary > 0) {
+    expectedByMethod[primaryCashMethod] = Number(
+      ((expectedByMethod[primaryCashMethod] || 0) + openingPrimary).toFixed(2)
+    );
   }
 
   return {
     expectedByMethod,
-    methods: methods.map((m) => ({ code: m.code, name: m.name })),
-    salesCount,
-    totalCollectedUsd: Number(totalCollectedUsd.toFixed(2)),
-    openingUsd,
+    methods: methods.map((m) => ({ code: m.code, name: m.name, currency: m.currency })),
+    salesCount: distinctOrders.size,
+    totalCollectedPrimary: Number(totalCollectedPrimary.toFixed(2)),
+    openingPrimary,
+    primaryCurrency,
+    secondaryCurrency,
   };
 }
 
@@ -222,7 +288,7 @@ export async function POST(
       const newShift = { ...ins.rows[0], register_name: register.name, register_code: register.code, store_id: register.store_id };
 
       await writeTenantAuditLog(client, {
-        actorId: cashierUuid,
+        actorId: ctx.staffProfileId,
         actorName: staff.full_name,
         actorRole: staff.role,
         action: 'POS_SHIFT_OPENED',
@@ -305,7 +371,7 @@ export async function PATCH(
       );
 
       await writeTenantAuditLog(client, {
-        actorId: staff.id,
+        actorId: ctx.staffProfileId,
         actorName: staff.full_name,
         actorRole: staff.role,
         action: 'POS_SHIFT_CLOSED',

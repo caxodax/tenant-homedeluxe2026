@@ -47,9 +47,10 @@ export async function uploadTenantMedia(
   tenantSlug: string,
   folder: string,
   maxDim = 900,
-  quality = 0.82
+  quality = 0.82,
+  alreadyOptimized = false
 ): Promise<{ url: string; filename?: string }> {
-  const file = await toWebpFile(rawFile, maxDim, quality);
+  const file = alreadyOptimized ? rawFile : await toWebpFile(rawFile, maxDim, quality);
   const formData = new FormData();
   formData.append('file', file);
   formData.append('folder', folder);

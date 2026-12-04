@@ -11,7 +11,7 @@ const registerAdvanceSchema = z.object({
   amount_usd: z.number().positive('El monto debe ser mayor a 0').optional(),
   account_id: z.string().uuid('ID de cuenta de pago requerido'),
   currency: z.string().default('USD'),
-  original_amount: z.number().positive('El monto original debe ser mayor a 0'),
+  original_amount: z.number().positive('El monto original debe ser mayor a 0').optional(),
   exchange_rate: z.number().positive('La tasa debe ser mayor a 0').default(1.0),
   purpose: z.string().trim().min(3, 'Indique el propósito o motivo del anticipo (ej. compra de madera)'),
   link_option: z.enum(['LINK_EXISTING', 'UNLINKED']).default('UNLINKED'),
@@ -27,7 +27,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const { searchParams } = new URL(request.url);
 
     const supplierId = searchParams.get('supplier_id');
@@ -125,28 +125,33 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    const { tenant, staff } = ctx;
+    const staffProfileId = ctx.isSuperAdmin ? null : staff.id;
     const body = await request.json();
     const data = registerAdvanceSchema.parse(body);
     const amountPrimary = data.amount_primary ?? data.amount_usd ?? 0;
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const res = await client.query(`
-        SELECT platform.rpc_cxp_register_advance($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) as result;
-      `, [
-        tenant.db_schema_name,
-        data.supplier_id,
-        amountPrimary,
-        data.account_id,
-        data.currency,
-        data.original_amount,
-        data.exchange_rate,
-        data.purpose,
-        staff.id,
-        data.link_option,
-        data.bill_id || null,
-        null, // new_bill_data
-      ]);
+    return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      const res = await client.query(
+        `SELECT platform.rpc_cxp_register_advance(
+          $1::text, $2::uuid, $3::numeric, $4::uuid, $5::text,
+          $6::numeric, $7::text, $8::uuid, $9::text, $10::uuid, $11::jsonb
+        ) AS result;`,
+        [
+          tenant.db_schema_name,
+          data.supplier_id,
+          amountPrimary,
+          data.account_id,
+          data.currency,
+          data.exchange_rate,
+          data.purpose,
+          staffProfileId,
+          data.link_option,
+          data.bill_id || null,
+          null,
+        ]
+      );
 
       const result = res.rows[0]?.result;
       if (!result?.success) {

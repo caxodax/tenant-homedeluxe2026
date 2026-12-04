@@ -36,6 +36,7 @@ yarn-error.log*
 
 # tenant-local uploaded fallback media & agent tooling
 /public/media/
+/.private-media/
 /.agents/
 
 # vercel

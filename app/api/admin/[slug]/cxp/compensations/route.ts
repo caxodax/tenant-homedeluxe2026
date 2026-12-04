@@ -23,7 +23,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const query = `
@@ -81,7 +81,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const body = await request.json();
     const data = recordCompSchema.parse(body);
     const amountPrimary = data.amount_primary ?? data.amount_usd!;
@@ -95,7 +95,7 @@ export async function POST(
         data.to_supplier_id,
         amountPrimary,
         data.reason,
-        staff.id,
+        staffProfileId,
         data.from_bill_id || null,
         data.to_bill_id || null,
       ]);

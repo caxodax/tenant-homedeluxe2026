@@ -4,19 +4,35 @@ import { Pool, PoolClient } from 'pg';
 const isProduction = process.env.NODE_ENV === 'production';
 const isCloudDb = process.env.DATABASE_URL?.includes('supabase') || process.env.DATABASE_URL?.includes('pooler');
 
-// Pool de conexiones PostgreSQL
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  max: (isProduction && !process.env.IS_STANDALONE) ? 2 : 20, // ponytail: 2 en serverless previene saturar pooler y cold starts
-  idleTimeoutMillis: 15000,
-  connectionTimeoutMillis: 8000,
-  keepAlive: true,
-  ssl: (isProduction || isCloudDb) ? { rejectUnauthorized: false } : undefined,
-});
+const globalForPg = globalThis as unknown as { marketosAppPool?: Pool };
 
-pool.on('error', (err) => {
-  console.warn('[MarketOS pg pool] conexión inactiva cerrada:', err.message);
-});
+const pool =
+  globalForPg.marketosAppPool ??
+  new Pool({
+    connectionString: process.env.DATABASE_URL,
+    max: process.env.VERCEL ? 4 : 15,
+    idleTimeoutMillis: 15000,
+    connectionTimeoutMillis: 8000,
+    keepAlive: true,
+    ssl: (isProduction || isCloudDb) ? { rejectUnauthorized: false } : undefined,
+  });
+
+if (!globalForPg.marketosAppPool) {
+  pool.on('error', (err) => {
+    console.warn('[MarketOS pg pool] conexión inactiva cerrada:', err.message);
+  });
+  globalForPg.marketosAppPool = pool;
+}
+
+const TENANT_SCHEMA_REGEX = /^tenant_[a-z0-9_]{3,63}$/;
+
+export function assertValidTenantSchema(schema: string): string {
+  const normalized = String(schema || '').trim();
+  if (!TENANT_SCHEMA_REGEX.test(normalized)) {
+    throw new Error(`Schema name inválido: ${schema}`);
+  }
+  return normalized;
+}
 
 /**
  * Ejecuta una operación de base de datos aislada en el esquema del inquilino.
@@ -29,9 +45,7 @@ export async function withTenantDb<T>(
   callback: (client: PoolClient) => Promise<T>
 ): Promise<T> {
   // Validación estricta del nombre de esquema para evitar inyección SQL
-  if (!/^tenant_[a-z0-9_]{3,63}$/.test(tenantSchema)) {
-    throw new Error(`Schema name inválido: ${tenantSchema}`);
-  }
+  const safeSchema = assertValidTenantSchema(tenantSchema);
 
   const client = await pool.connect();
   try {
@@ -39,7 +53,7 @@ export async function withTenantDb<T>(
     
     // Inyección de variables con SET LOCAL (vida exclusiva durante la transacción)
     await client.query(
-      `SET LOCAL search_path TO "${tenantSchema}", platform, public, pg_temp`
+      `SET LOCAL search_path TO "${safeSchema}", platform, public, pg_temp`
     );
     
     if (userId) {

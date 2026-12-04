@@ -15,7 +15,7 @@ export async function GET(
   try {
     const { slug } = await params;
     // La lista de agotados se puede consultar con cualquier nivel de acceso staff
-    const ctx = await requireTenantStaffApi(slug, 'pos');
+    const ctx = await requireTenantStaffApi(slug, 'pos', 'food_service');
     const storeId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'));
 
     const products86 = await getDaily86Products(ctx.tenant.db_schema_name, storeId);
@@ -40,7 +40,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const ctx = await requireTenantStaffApi(slug, 'pos');
+    const ctx = await requireTenantStaffApi(slug, 'pos', 'food_service');
     const body = await request.json();
 
     const parsed = FsToggle86InputSchema.safeParse(body);

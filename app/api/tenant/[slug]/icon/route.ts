@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getCachedTenantShell } from '@/lib/tenant';
-import { getR2Client, R2_BUCKET_NAME } from '@/lib/r2';
+import { getR2Client, R2_BUCKET_NAME, isSafeExternalAssetUrl, resolveSafeLocalPath } from '@/lib/r2';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
 import fs from 'fs/promises';
@@ -16,19 +16,29 @@ const CACHE_HEADERS = {
 
 async function getLogoBuffer(logoUrl: string): Promise<Buffer | null> {
   try {
-    // 1. URL externa absoluta
+    // 1. URL externa absoluta (S-03: blindaje anti-SSRF estricto HTTPS + sin redirects internos)
     if (logoUrl.startsWith('http://') || logoUrl.startsWith('https://')) {
-      const res = await fetch(logoUrl);
+      if (!isSafeExternalAssetUrl(logoUrl)) {
+        return null;
+      }
+      const res = await fetch(logoUrl, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(4000),
+      });
       if (res.ok) {
+        const len = Number(res.headers.get('content-length') || '0');
+        if (len > 5 * 1024 * 1024) return null;
         const arrayBuf = await res.arrayBuffer();
+        if (arrayBuf.byteLength > 5 * 1024 * 1024) return null;
         return Buffer.from(arrayBuf);
       }
+      return null;
     }
 
     // 2. Ruta interna /api/media/
     const cleanKey = logoUrl.startsWith('/api/media/')
-      ? logoUrl.replace(/^\/api\/media\//, '')
-      : logoUrl.replace(/^\//, '');
+      ? logoUrl.replace(/^\/api\/media\//, '').split('?')[0]
+      : logoUrl.replace(/^\//, '').split('?')[0];
 
     const candidateKeys = [cleanKey];
     if (cleanKey.endsWith('.jpg')) {
@@ -37,16 +47,16 @@ async function getLogoBuffer(logoUrl: string): Promise<Buffer | null> {
       candidateKeys.push(cleanKey.replace(/\.webp$/, '.png'), cleanKey.replace(/\.webp$/, '.jpg'));
     }
 
-    // A. Búsqueda en Filesystem local
+    // A. Búsqueda en Filesystem local confinada con resolveSafeLocalPath
     const fallbackDirs = [
       path.resolve(process.cwd(), 'public/media'),
       path.resolve(process.cwd(), 'public'),
-      '/home/lmontes/Documentos/Telegram/Market/apps/web/public/media',
     ];
 
     for (const dir of fallbackDirs) {
       for (const k of candidateKeys) {
-        const filePath = path.resolve(dir, k);
+        const filePath = resolveSafeLocalPath(dir, k);
+        if (!filePath) continue;
         try {
           const stats = await fs.stat(/*turbopackIgnore: true*/ filePath);
           if (stats.isFile()) {

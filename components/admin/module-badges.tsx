@@ -69,13 +69,19 @@ export function useDeliveryPendingCountBadge(slug: string, isActive = false): nu
 
     async function fetchDeliveryPending() {
       try {
-        const res = await fetch(`/api/tenant/${slug}/delivery/dispatches?status=PENDING&limit=50`, {
+        const res = await fetch(`/api/tenant/${slug}/delivery/dispatches?status=PENDING&limit=1`, {
           cache: 'no-store',
         });
         if (!res.ok) return;
         const data = await res.json();
-        if (data.success && Array.isArray(data.dispatches) && isMounted) {
-          setCount(data.dispatches.length);
+        if (data.success && isMounted) {
+          const total =
+            typeof data.pagination?.total === 'number'
+              ? data.pagination.total
+              : Array.isArray(data.dispatches)
+                ? data.dispatches.length
+                : 0;
+          setCount(total);
         }
       } catch {
         // Silencioso en badge

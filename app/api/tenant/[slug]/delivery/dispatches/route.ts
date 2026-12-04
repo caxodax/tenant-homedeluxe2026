@@ -10,7 +10,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const ctx = await requireTenantStaffApi(slug, 'orders');
+    const ctx = await requireTenantStaffApi(slug, 'orders', 'delivery_fleet');
     const schema = ctx.tenant.db_schema_name;
     const url = new URL(request.url);
     const status = url.searchParams.get('status');
@@ -23,6 +23,7 @@ export async function GET(
       let query = `
         SELECT 
           r.*,
+          COUNT(*) OVER()::int AS _total_count,
           COALESCE(r.customer_name, o.customer_name) AS customer_name,
           COALESCE(r.customer_phone, o.customer_phone) AS customer_phone,
           COALESCE(r.delivery_address, o.delivery_address) AS delivery_address,
@@ -74,12 +75,15 @@ export async function GET(
       values.push(limit);
 
       const res = await client.query(query, values);
-      return res.rows;
+      const total = Number(res.rows[0]?._total_count ?? 0);
+      const rows = res.rows.map(({ _total_count: _ignored, ...rest }) => rest);
+      return { rows, total };
     });
 
     return NextResponse.json({
       success: true,
-      dispatches,
+      dispatches: dispatches.rows,
+      pagination: { total: dispatches.total, limit },
     });
   } catch (error) {
     if (error instanceof TenantAuthError) {
@@ -96,21 +100,26 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const tenantRes = await pool.query(
-      `SELECT db_schema_name FROM platform.tenants WHERE slug = $1`,
-      [slug.toLowerCase().trim()]
-    );
+    const ctx = await requireTenantStaffApi(slug, 'orders', 'delivery_fleet');
+    const schema = ctx.tenant.db_schema_name;
+    const scopedStoreId = await resolveOperationalStoreId(ctx, null, {
+      allowConsolidatedForManagers: true,
+    });
 
-    if (tenantRes.rowCount === 0) {
-      return NextResponse.json({ error: 'Comercio no encontrado' }, { status: 404 });
-    }
-
-    const schema = tenantRes.rows[0].db_schema_name;
     const body = await request.json();
     const { order_id, ...dispatchData } = body;
 
     if (!order_id) {
       return NextResponse.json({ error: 'Se requiere order_id' }, { status: 400 });
+    }
+
+    if (scopedStoreId) {
+      const ordCheck = await withTenantDb(schema, null, async (client) =>
+        client.query(`SELECT store_id FROM orders WHERE id = $1 LIMIT 1`, [order_id])
+      );
+      if (!ordCheck.rows[0] || ordCheck.rows[0].store_id !== scopedStoreId) {
+        return NextResponse.json({ error: 'Pedido fuera del alcance de tu sucursal' }, { status: 403 });
+      }
     }
 
     const res = await pool.query(
@@ -123,10 +132,12 @@ export async function POST(
       dispatch: res.rows[0]?.result,
     });
   } catch (error: unknown) {
+    if (error instanceof TenantAuthError) {
+      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+    }
     console.error('Error creating dispatch:', error);
-    const message = error instanceof Error ? error.message : 'Error al registrar despacho';
     return NextResponse.json(
-      { error: message },
+      { error: 'Error al registrar despacho' },
       { status: 500 }
     );
   }

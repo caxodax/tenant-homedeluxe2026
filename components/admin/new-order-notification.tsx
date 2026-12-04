@@ -182,9 +182,11 @@ export function NewOrderNotification({ slug }: { slug: string }) {
             event.source === 'POS_SYNC'
               ? 'Nueva venta POS sincronizada'
               : 'Nuevo pedido web recibido';
+          const curr = (event.primaryCurrency || 'USD').toUpperCase();
+          const sym = curr === 'EUR' ? '€' : '$';
           const detailParts = [
             event.orderNumber,
-            `$${Number(event.totalUsd || 0).toFixed(2)} USD`,
+            `${sym}${Number(event.totalPrimary || 0).toFixed(2)} ${curr}`,
           ];
           if (event.customerName) detailParts.push(event.customerName);
           if (event.needsVerification) detailParts.push('Verificar pago');

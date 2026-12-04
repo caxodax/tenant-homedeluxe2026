@@ -11,7 +11,7 @@ export default async function EditQuotePage({
   params: Promise<{ slug: string; id: string }>;
 }) {
   const { slug, id } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'orders');
+  const { tenant, staff } = await requireTenantStaff(slug, 'quotes', 'sales_team');
 
   const { quote, items, products, reps, repProfile, generalSettings } = await withTenantDb(
     tenant.db_schema_name,
@@ -80,6 +80,14 @@ export default async function EditQuotePage({
 
   if (!quote) {
     notFound();
+  }
+
+  if (
+    staff.role === 'SALES_REP' &&
+    quote.sales_rep_id !== staff.id &&
+    !repProfile?.can_edit_others_quotes
+  ) {
+    redirect(`/t/${slug}/admin/sales/quotes`);
   }
 
   // Solo se puede editar si está en DRAFT o SENT

@@ -1,3 +1,5 @@
+import { headers } from 'next/headers';
+import { redirect } from 'next/navigation';
 import { requireTenantStaff } from '@/lib/auth/tenant-guard';
 import { pool, withTenantDb } from '@/lib/db';
 import type { Metadata } from 'next';
@@ -6,9 +8,11 @@ import Link from 'next/link';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { SidebarNav } from './components/sidebar-nav';
 import { AdminMobileNav } from './components/admin-mobile-nav';
+import { AdminNavBadgesProvider } from './components/admin-nav-shared';
 import { TenantThemeInjector } from '@/components/tenant-theme-injector';
 import { LogoutButton } from '@/components/auth/logout-button';
-import { hasPermission } from '@/lib/auth/rbac';
+import { getDefaultLandingPath, hasPermission } from '@/lib/auth/rbac';
+import type { PluginId } from '@/lib/plugins/registry';
 import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
 import { NewOrderNotification } from '@/components/admin/new-order-notification';
 import { LowStockNotification } from '@/components/admin/low-stock-notification';
@@ -53,6 +57,17 @@ export async function generateMetadata({
   };
 }
 
+const ADMIN_ROUTE_PLUGIN_GATES: Array<[string, PluginId]> = [
+  ['/admin/delivery', 'delivery_fleet'],
+  ['/admin/food-service', 'food_service'],
+  ['/admin/kds', 'food_service'],
+  ['/admin/rates', 'local_venezuela'],
+  ['/admin/cxc', 'credit_cxc'],
+  ['/admin/cxp', 'payables_cxp'],
+  ['/admin/payroll', 'payroll_hr'],
+  ['/admin/sales', 'sales_team'],
+];
+
 export default async function TenantAdminLayout({ 
   children, 
   params 
@@ -61,32 +76,52 @@ export default async function TenantAdminLayout({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug);
-  
-  const { settings, activePlugins } = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-    const sRes = await client.query(`
-      SELECT business_name, logo_url, primary_color, secondary_color, accent_color, value
-      FROM settings 
-      WHERE key = 'general' 
-      LIMIT 1
-    `);
-    const pRes = await client.query(`
-      SELECT plugin_id FROM platform.tenant_plugins WHERE tenant_id = $1 AND is_active = true
-    `, [tenant.id]);
-    return {
-      settings: sRes.rows[0] ?? null,
-      activePlugins: pRes.rows.map((r: { plugin_id: string }) => r.plugin_id),
-    };
-  });
+  const { tenant, staff, activePlugins } = await requireTenantStaff(slug);
 
+  const reqHeaders = await headers();
+  const pathname = reqHeaders.get('x-pathname') || '';
+  for (const [segment, pluginId] of ADMIN_ROUTE_PLUGIN_GATES) {
+    if ((pathname.endsWith(segment) || pathname.includes(`${segment}/`)) && !activePlugins.includes(pluginId)) {
+      redirect(getDefaultLandingPath(slug, staff.role));
+    }
+  }
+  
+  const [planRes, tenantData] = await Promise.all([
+    pool.query(
+      `SELECT COALESCE(sp.max_stores, 1)::int AS max_stores
+       FROM platform.subscription_plans sp
+       WHERE sp.id = $1
+       LIMIT 1`,
+      [tenant.plan_id]
+    ),
+    withTenantDb(tenant.db_schema_name, null, async (client) => {
+      const [sRes, storesCountRes] = await Promise.all([
+        client.query(`
+          SELECT business_name, logo_url, primary_color, secondary_color, accent_color, value
+          FROM settings 
+          WHERE key = 'general' 
+          LIMIT 1
+        `),
+        client.query(`SELECT COUNT(*)::int AS cnt FROM stores WHERE is_active = true`),
+      ]);
+      return {
+        settings: sRes.rows[0] ?? null,
+        activeStoresCount: Number(storesCountRes.rows[0]?.cnt || 0),
+      };
+    }),
+  ]);
+
+  const settings = tenantData.settings;
+  const maxStores = Number(planRes.rows[0]?.max_stores ?? 1);
   const storeName = settings?.business_name || tenant.name;
   const logoUrl = settings?.logo_url || null;
   const primaryColor = settings?.primary_color || TENANT_DEFAULTS.PRIMARY_COLOR;
   const tablesEnabled = settings?.value?.features?.tables_enabled !== false;
-  const multiBranchEnabled = settings?.value?.features?.multi_branch_enabled === true;
+  const canManageStores = maxStores > 1;
+  const canManageTransfers = tenantData.activeStoresCount >= 2;
   
   return (
-    <>
+    <AdminNavBadgesProvider slug={slug} activePlugins={activePlugins}>
       <TenantThemeInjector
         primaryColor={primaryColor}
         secondaryColor={settings?.secondary_color}
@@ -126,7 +161,7 @@ export default async function TenantAdminLayout({
         </div>
         
         {/* Navegación Reactiva con Secciones estructuradas (Opción A) */}
-        <SidebarNav slug={slug} role={staff.role} activePlugins={activePlugins} customPermissions={staff.custom_permissions} tablesEnabled={tablesEnabled} multiBranchEnabled={multiBranchEnabled} />
+        <SidebarNav slug={slug} role={staff.role} activePlugins={activePlugins} customPermissions={staff.custom_permissions} tablesEnabled={tablesEnabled} canManageStores={canManageStores} canManageTransfers={canManageTransfers} />
         
         {/* Footer del Sidebar */}
         <div className="p-3 border-t border-stone-200/80 dark:border-zinc-800/80 space-y-1 bg-stone-50/50 dark:bg-zinc-900/30">
@@ -197,7 +232,8 @@ export default async function TenantAdminLayout({
               activePlugins={activePlugins}
               customPermissions={staff.custom_permissions}
               tablesEnabled={tablesEnabled}
-              multiBranchEnabled={multiBranchEnabled}
+              canManageStores={canManageStores}
+              canManageTransfers={canManageTransfers}
             />
           </div>
         </header>
@@ -208,6 +244,6 @@ export default async function TenantAdminLayout({
         </main>
       </div>
     </div>
-    </>
+    </AdminNavBadgesProvider>
   );
 }

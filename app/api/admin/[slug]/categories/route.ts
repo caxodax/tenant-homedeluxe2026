@@ -1,20 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
 import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { slugify } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
-
-function slugify(text: string): string {
-  return text
-    .toString()
-    .toLowerCase()
-    .trim()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '') // Eliminar tildes/acentos
-    .replace(/[^a-z0-9 -]/g, '')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-');
-}
 
 export async function GET(
   request: NextRequest,

@@ -1,6 +1,6 @@
 import { cache } from 'react';
 import { revalidatePath, revalidateTag, unstable_cache } from 'next/cache';
-import { pool, withTenantDb } from './db';
+import { assertValidTenantSchema, pool, withTenantDb } from './db';
 import { TENANT_DEFAULTS } from './tenant/defaults';
 
 const POS_HEARTBEAT_TIMEOUT_MS = 15 * 60 * 1000;
@@ -136,7 +136,10 @@ export const getTenantBySlug = cache(async (slug: string): Promise<TenantRecord 
          WHERE slug = $1 AND status IN ('active', 'trial')`,
         [normalizedSlug]
       );
-      return res.rows[0] ?? null;
+      if ((res.rowCount || 0) === 0) return null;
+      const tenant: TenantRecord = res.rows[0];
+      tenant.db_schema_name = assertValidTenantSchema(tenant.db_schema_name);
+      return tenant;
     },
     ['tenant-by-slug', normalizedSlug],
     {
@@ -156,17 +159,9 @@ export const getCachedTenantShell = cache(
 
     return unstable_cache(
       async (): Promise<TenantShellData | null> => {
-        const tRes = await pool.query(
-          `SELECT id, slug, name, db_schema_name, plan_id, status, owner_email,
-                  COALESCE(storefront_enabled, true) AS storefront_enabled,
-                  contingency_offline_mode, safety_buffer_units, last_pos_heartbeat_at
-           FROM platform.tenants
-           WHERE slug = $1 AND status IN ('active', 'trial')`,
-          [normalizedSlug]
-        );
-        if ((tRes.rowCount || 0) === 0) return null;
+        const tenant = await getTenantBySlug(normalizedSlug);
+        if (!tenant) return null;
 
-        const tenant: TenantRecord = tRes.rows[0];
         const rawSettings = await withTenantDb(tenant.db_schema_name, null, async (client) => {
           const sRes = await client.query(`
             SELECT business_name, phone, whatsapp_number, address,
@@ -236,7 +231,7 @@ export const getCachedStorefrontCatalog = cache(
     return unstable_cache(
       async () => {
         const raw = await withTenantDb(dbSchemaName, null, async (client) => {
-          const pluginsRes = await pool.query(
+          const pluginsRes = await client.query(
             `SELECT 1 FROM platform.tenant_plugins tp
              JOIN platform.tenants t ON t.id = tp.tenant_id
              WHERE t.db_schema_name = $1 AND tp.plugin_id = 'food_service' AND tp.is_active = true`,
@@ -296,15 +291,15 @@ export const getCachedStorefrontCatalog = cache(
               ) as variants
               ${modifierGroupsSql}
             FROM products p
-            LEFT JOIN categories c ON p.category_id = c.id
-            WHERE p.is_active = true
+            LEFT JOIN categories c ON p.category_id = c.id AND c.deleted_at IS NULL AND c.is_active = true
+            WHERE p.is_active = true AND p.deleted_at IS NULL
             ORDER BY COALESCE(c.sort_order, 999) ASC, c.name ASC, p.name ASC
           `);
 
           const categoriesRes = await client.query(`
             SELECT id, name, slug
             FROM categories
-            WHERE is_active = true
+            WHERE is_active = true AND deleted_at IS NULL
             ORDER BY sort_order ASC, name ASC
           `);
 

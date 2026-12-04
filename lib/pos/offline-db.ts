@@ -11,6 +11,8 @@ export interface OfflineSale {
     product_id: string;
     product_name: string;
     quantity: number;
+    unit_price_primary?: number;
+    total_price_primary?: number;
     unit_price_usd: number;
     total_price_usd: number;
     metadata?: Record<string, unknown>;
@@ -45,6 +47,7 @@ export interface OfflineSale {
     document_type: 'FISCAL_INVOICE' | 'COMMERCIAL_NOTE';
     financing_provider?: string | null;
     external_reference?: string | null;
+    down_payment_primary?: number;
     down_payment_usd: number;
     down_payment_method?: string;
     term_days: number;
@@ -53,6 +56,8 @@ export interface OfflineSale {
   } | null;
   sales_rep_id?: string | null;
   quote_id?: string | null;
+  shift_id?: string | null;
+  internal_notes?: string | null;
   notes?: string;
   sync_status: 'pending' | 'syncing' | 'synced' | 'failed';
   sync_attempts: number;
@@ -123,6 +128,10 @@ class PosOfflineDatabase extends Dexie {
       catalog_cache: 'slug, updated_at',
     });
   }
+}
+
+export function buildPosCatalogCacheKey(slug: string, storeId?: string | null): string {
+  return `${slug}:${storeId || 'default'}`;
 }
 
 export const posDb = new PosOfflineDatabase();

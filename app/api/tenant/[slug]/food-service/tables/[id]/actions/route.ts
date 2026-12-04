@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertValidUuid, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import {
   openTable,
   payTable,
@@ -21,7 +21,30 @@ export async function POST(
 ) {
   try {
     const { slug, id: tableId } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const ctx = await requireTenantStaffApi(slug, 'pos', 'food_service');
+    const { tenant, staff, staffProfileId } = ctx;
+    assertValidUuid(tableId, 'ID de mesa');
+    const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
+
+    const tableStoreId = await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      const res = await client.query(
+        `SELECT COALESCE(t.store_id, z.store_id) AS store_id
+         FROM fs_tables t
+         LEFT JOIN fs_zones z ON z.id = t.zone_id
+         WHERE t.id = $1
+         LIMIT 1`,
+        [tableId]
+      );
+      if ((res.rowCount || 0) === 0) {
+        throw new TenantAuthError('Mesa no encontrada', 404);
+      }
+      return (res.rows[0].store_id as string | null) ?? null;
+    });
+
+    if (scopedStoreId && tableStoreId !== scopedStoreId) {
+      throw new TenantAuthError('No autorizado para operar mesas de otra sucursal', 403);
+    }
+
     const body = await request.json();
     const action = body.action || 'OPEN';
 
@@ -29,7 +52,7 @@ export async function POST(
       const parsed = FsOpenTableInputSchema.safeParse({
         ...body,
         table_id: tableId,
-        staff_id: staff.id,
+        staff_id: staffProfileId,
       });
 
       if (!parsed.success) {
@@ -48,7 +71,7 @@ export async function POST(
     }
 
     if (action === 'REQUEST_BILL') {
-      await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
+      await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
         await client.query(
           `UPDATE fs_tables SET status = 'BILL_REQUESTED' WHERE id = $1 AND status IN ('OCCUPIED', 'BILL_REQUESTED')`,
           [tableId]
@@ -60,7 +83,7 @@ export async function POST(
     if (action === 'PAY') {
       const parsed = FsPayTableInputSchema.safeParse({
         ...body,
-        staff_id: staff.id,
+        staff_id: staffProfileId,
       });
 
       if (!parsed.success) {
@@ -119,7 +142,7 @@ export async function POST(
         body.ticket_id,
         body.payment_id,
         Boolean(body.approve),
-        staff.id,
+        staffProfileId,
         body.rejection_reason || null
       );
       return NextResponse.json({ success: true, result });
@@ -128,6 +151,24 @@ export async function POST(
     if (action === 'MOVE_TABLE') {
       if (!body.to_table_id) {
         return NextResponse.json({ error: 'Mesa de destino requerida.' }, { status: 400 });
+      }
+      assertValidUuid(body.to_table_id, 'ID de mesa destino');
+      const destStoreId = await withTenantDb(tenant.db_schema_name, null, async (client) => {
+        const res = await client.query(
+          `SELECT COALESCE(t.store_id, z.store_id) AS store_id
+           FROM fs_tables t
+           LEFT JOIN fs_zones z ON z.id = t.zone_id
+           WHERE t.id = $1
+           LIMIT 1`,
+          [body.to_table_id]
+        );
+        if ((res.rowCount || 0) === 0) {
+          throw new TenantAuthError('Mesa de destino no encontrada', 404);
+        }
+        return (res.rows[0].store_id as string | null) ?? null;
+      });
+      if ((scopedStoreId && destStoreId !== scopedStoreId) || (tableStoreId && destStoreId && destStoreId !== tableStoreId)) {
+        throw new TenantAuthError('No puedes mover una cuenta a una mesa de otra sucursal', 403);
       }
       const result = await moveTable(tenant.db_schema_name, tableId, body.to_table_id);
       return NextResponse.json({ success: true, result });
@@ -144,7 +185,7 @@ export async function POST(
         return NextResponse.json({ error: 'Estado de mesa no válido' }, { status: 400 });
       }
 
-      await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
+      await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
         await client.query(`UPDATE fs_tables SET status = $1 WHERE id = $2`, [status, tableId]);
       });
 

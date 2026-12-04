@@ -24,7 +24,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const { searchParams } = new URL(request.url);
 
     const billId = searchParams.get('bill_id');
@@ -112,7 +112,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const body = await request.json();
     const data = payBillSchema.parse(body);
 
@@ -133,7 +133,7 @@ export async function POST(
         data.currency,
         data.exchange_rate,
         data.rate_override_reason || null,
-        staff.id,
+        staffProfileId,
         data.notes || null,
         data.voucher_r2_key || null,
       ]);

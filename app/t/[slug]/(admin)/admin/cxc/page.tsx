@@ -10,7 +10,7 @@ export default async function CxcPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'pos');
+  const { tenant, staff } = await requireTenantStaff(slug, 'cxc', 'credit_cxc');
 
   const { isPluginActive, sellers, primaryCurrency, secondaryCurrency, exchangeRate, pluginConfig } =
     await withTenantDb(tenant.db_schema_name, null, async (client) => {

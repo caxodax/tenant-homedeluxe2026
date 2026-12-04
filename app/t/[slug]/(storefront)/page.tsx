@@ -1,7 +1,7 @@
 import { notFound, redirect } from 'next/navigation';
 import { cookies } from 'next/headers';
 import { getCachedStorefrontCatalog, getCachedTenantShell } from '@/lib/tenant';
-import { withTenantDb } from '@/lib/db';
+import { pool, withTenantDb } from '@/lib/db';
 import { StorefrontCatalog } from './components/storefront-catalog';
 
 export const revalidate = 60;
@@ -29,7 +29,7 @@ export default async function StorefrontPage({
     redirect(`/t/${slug}/login`);
   }
 
-  const [catalog, stores] = await Promise.all([
+  const [catalog, stores, isFoodServiceActive] = await Promise.all([
     getCachedStorefrontCatalog(
       slug,
       shell.tenant.db_schema_name,
@@ -41,6 +41,13 @@ export default async function StorefrontPage({
       );
       return res.rows as Array<{ id: string; name: string; address: string; is_default: boolean }>;
     }),
+    pool
+      .query(
+        `SELECT 1 FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'food_service' AND is_active = true LIMIT 1`,
+        [shell.tenant.id]
+      )
+      .then((r) => (r.rowCount || 0) > 0)
+      .catch(() => false),
   ]);
 
   return (
@@ -49,6 +56,7 @@ export default async function StorefrontPage({
         products={catalog.products}
         categories={catalog.categories}
         stores={stores}
+        isFoodServiceActive={isFoodServiceActive}
         businessName={shell.settings.business_name || shell.tenant.name}
         logoUrl={shell.settings.logo_url}
         bannerUrl={shell.settings.banner_url}

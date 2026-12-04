@@ -1,8 +1,7 @@
 'use client';
 
-import { useCallback, useState } from 'react';
-import { useDropzone } from 'react-dropzone';
-import { Upload, X, Loader2, ImageIcon } from 'lucide-react';
+import { useCallback, useRef, useState } from 'react';
+import { Upload, X, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { toWebpFile, uploadTenantMedia } from '@/lib/media-client';
@@ -25,12 +24,18 @@ export function ImageUploader({
   maxSize = 5,
 }: ImageUploaderProps) {
   const [uploading, setUploading] = useState(false);
+  const [isDragActive, setIsDragActive] = useState(false);
   const [preview, setPreview] = useState<string | null>(value || null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
-  const onDrop = useCallback(
-    async (acceptedFiles: File[]) => {
-      const rawFile = acceptedFiles[0];
-      if (!rawFile) return;
+  const handleFile = useCallback(
+    async (rawFile: File | undefined) => {
+      if (!rawFile || uploading) return;
+
+      if (!rawFile.type.startsWith('image/')) {
+        toast.error('Solo se permiten archivos de imagen (JPG, PNG, WebP o GIF)');
+        return;
+      }
 
       if (rawFile.size > maxSize * 1024 * 1024) {
         toast.error(`La imagen es muy grande. Máximo ${maxSize}MB`);
@@ -53,21 +58,18 @@ export function ImageUploader({
             body: JSON.stringify({
               tenant_slug: tenantSlug,
               filename: file.name,
-              content_type: file.type || 'image/jpeg',
+              content_type: file.type || 'image/webp',
               path,
             }),
           });
 
           if (presignRes.ok) {
             const { presigned_url, public_url } = await presignRes.json();
-
-            // Subida PUT directa al bucket R2
             const uploadRes = await fetch(presigned_url, {
               method: 'PUT',
-              headers: { 'Content-Type': file.type || 'image/jpeg' },
+              headers: { 'Content-Type': file.type || 'image/webp' },
               body: file,
             });
-
             if (uploadRes.ok) {
               uploadedUrl = public_url;
             }
@@ -76,9 +78,9 @@ export function ImageUploader({
           console.warn('Presigned direct upload falló o CORS pendiente, usando streaming API:', r2DirectError);
         }
 
-        // 2. Fallback de streaming si PUT directo falló por CORS en bucket
+        // 2. Fallback de streaming sin recomprimir nuevamente en cliente
         if (!uploadedUrl) {
-          const fallbackData = await uploadTenantMedia(file, tenantSlug, path, maxDim, quality);
+          const fallbackData = await uploadTenantMedia(file, tenantSlug, path, maxDim, quality, true);
           uploadedUrl = fallbackData.url;
         }
 
@@ -90,23 +92,11 @@ export function ImageUploader({
         console.error('Error en ImageUploader:', error);
       } finally {
         setUploading(false);
+        if (inputRef.current) inputRef.current.value = '';
       }
     },
-    [tenantSlug, path, onChange, maxSize]
+    [tenantSlug, path, onChange, maxSize, uploading]
   );
-
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop,
-    accept: {
-      'image/jpeg': ['.jpg', '.jpeg'],
-      'image/png': ['.png'],
-      'image/webp': ['.webp'],
-      'image/gif': ['.gif'],
-      'image/svg+xml': ['.svg'],
-    },
-    maxFiles: 1,
-    disabled: uploading,
-  });
 
   const aspectClasses = {
     square: 'aspect-square',
@@ -117,17 +107,42 @@ export function ImageUploader({
   return (
     <div className="space-y-2">
       <div
-        {...getRootProps()}
+        role="button"
+        tabIndex={0}
+        onClick={() => !uploading && inputRef.current?.click()}
+        onKeyDown={(e) => {
+          if ((e.key === 'Enter' || e.key === ' ') && !uploading) {
+            e.preventDefault();
+            inputRef.current?.click();
+          }
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!uploading) setIsDragActive(true);
+        }}
+        onDragLeave={() => setIsDragActive(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragActive(false);
+          void handleFile(e.dataTransfer.files?.[0]);
+        }}
         className={cn(
           'relative rounded-2xl border-2 border-dashed transition-all cursor-pointer overflow-hidden flex items-center justify-center',
           'hover:border-lime-500/50 hover:bg-slate-50 dark:hover:bg-zinc-800/50',
-          isDragActive 
-            ? 'border-lime-500 bg-lime-500/10' 
+          isDragActive
+            ? 'border-lime-500 bg-lime-500/10'
             : 'border-slate-300 dark:border-zinc-800 bg-slate-100/60 dark:bg-zinc-900/40',
           aspectClasses[aspectRatio]
         )}
       >
-        <input {...getInputProps()} />
+        <input
+          ref={inputRef}
+          type="file"
+          accept="image/jpeg,image/png,image/webp,image/gif"
+          disabled={uploading}
+          className="hidden"
+          onChange={(e) => void handleFile(e.target.files?.[0])}
+        />
 
         {preview ? (
           <>

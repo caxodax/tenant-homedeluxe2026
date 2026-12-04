@@ -8,7 +8,7 @@ import { LogoutButton } from '@/components/auth/logout-button';
 import { TenantThemeInjector } from '@/components/tenant-theme-injector';
 import { enqueueOfflineSale, processSyncQueue } from '@/lib/pos/sync-queue';
 import { generateOfflineTicketRef } from '@/lib/pos/offline-numbering';
-import { posDb } from '@/lib/pos/offline-db';
+import { buildPosCatalogCacheKey, posDb } from '@/lib/pos/offline-db';
 import { toast } from 'sonner';
 import Link from 'next/link';
 import { 
@@ -192,10 +192,12 @@ interface ActiveShift {
 
 interface ShiftSummary {
   expectedByMethod: Record<string, number>;
-  methods: Array<{ code: string; name: string }>;
+  methods: Array<{ code: string; name: string; currency?: string }>;
   salesCount: number;
-  totalCollectedUsd: number;
-  openingUsd: number;
+  totalCollectedPrimary: number;
+  openingPrimary: number;
+  primaryCurrency?: string;
+  secondaryCurrency?: string;
 }
 
 const DEFAULT_POS_METHODS: PosPaymentMethod[] = [
@@ -375,8 +377,9 @@ export default function PosPage({ params }: PosPageProps) {
 
   // Inicializar heartbeat, caché offline de marca/catálogo en Dexie y turno de caja
   useEffect(() => {
+    const cacheKey = buildPosCatalogCacheKey(slug, brandContext?.store_id);
     try {
-      const cached = localStorage.getItem(`marketos_pos_brand_${slug}`);
+      const cached = localStorage.getItem(`marketos_pos_brand_${cacheKey}`);
       if (cached) {
         const parsed = JSON.parse(cached);
         setSettings((prev) => ({ ...prev, ...parsed }));
@@ -386,7 +389,7 @@ export default function PosPage({ params }: PosPageProps) {
     }
 
     posDb.catalog_cache
-      .get(slug)
+      .get(cacheKey)
       .then((cachedCatalog) => {
         if (cachedCatalog) {
           setProducts((prev) => (prev.length === 0 ? cachedCatalog.products : prev));
@@ -569,15 +572,16 @@ export default function PosPage({ params }: PosPageProps) {
             presets: [],
           },
         };
+        const resolvedCacheKey = buildPosCatalogCacheKey(slug, nextSettings.store_id);
         setSettings(nextSettings);
         try {
-          localStorage.setItem(`marketos_pos_brand_${slug}`, JSON.stringify(nextSettings));
+          localStorage.setItem(`marketos_pos_brand_${resolvedCacheKey}`, JSON.stringify(nextSettings));
         } catch {
           // ignore localStorage quota errors
         }
         posDb.catalog_cache
           .put({
-            slug,
+            slug: resolvedCacheKey,
             products: loadedProducts,
             payment_methods: loadedMethods,
             settings: nextSettings,
@@ -1063,7 +1067,7 @@ export default function PosPage({ params }: PosPageProps) {
 
     try {
       setIsProcessing(true);
-      const ticketRef = await generateOfflineTicketRef('POS-01');
+      const ticketRef = await generateOfflineTicketRef(activeShift.register_code || 'POS-01');
 
       const safePhone = customerPhone.trim().length >= 7 ? customerPhone.trim() : '0000000000';
       const discNote = appliedDiscounts.length > 0 
@@ -1082,13 +1086,16 @@ export default function PosPage({ params }: PosPageProps) {
       const paymentAmount = isLocalCurrencyPayment
         ? Number((downPaymentUsd * (effectiveRate > 0 ? effectiveRate : 1.0)).toFixed(2))
         : Number(downPaymentUsd.toFixed(2));
-      const paymentCurrency = isLocalCurrencyPayment ? 'VES' : 'USD';
+      const paymentCurrency = isLocalCurrencyPayment
+        ? (settings.secondary_currency || 'VES')
+        : (settings.primary_currency || 'USD');
 
       const cxcData = isCredit ? {
         account_type: cxcAccountType,
         document_type: cxcDocumentType,
         financing_provider: cxcAccountType === 'BNPL_FINANCING' ? 'CASHEA' : null,
         external_reference: cxcExternalRef.trim() || null,
+        down_payment_primary: Number(downPaymentUsd.toFixed(2)),
         down_payment_usd: Number(downPaymentUsd.toFixed(2)),
         down_payment_method: actualPaymentMethod,
         term_days: parseInt(cxcTermDays) || (cxcAccountType === 'LAYAWAY' ? 30 : 15),
@@ -1160,6 +1167,7 @@ export default function PosPage({ params }: PosPageProps) {
         ].filter(Boolean).join(' · '),
         sales_rep_id: selectedSalesRepId || null,
         quote_id: activeQuoteId || null,
+        shift_id: activeShift.id,
       };
 
       // 1. Guardar localmente en Dexie IndexedDB
@@ -4028,15 +4036,19 @@ export default function PosPage({ params }: PosPageProps) {
                 {shiftSummary && (
                   <div className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-xs space-y-1">
                     <div className="flex justify-between">
-                      <span className="text-slate-600 dark:text-zinc-400">Fondo inicial USD:</span>
+                      <span className="text-slate-600 dark:text-zinc-400">
+                        Fondo inicial ({shiftSummary.primaryCurrency || settings.primary_currency || 'USD'}):
+                      </span>
                       <span className="font-mono font-bold text-slate-950 dark:text-white">
-                        ${shiftSummary.openingUsd.toFixed(2)}
+                        {shiftSummary.openingPrimary.toFixed(2)}
                       </span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-600 dark:text-zinc-400">Cobrado en turno ({shiftSummary.salesCount} ops):</span>
+                      <span className="text-slate-600 dark:text-zinc-400">
+                        Cobrado en turno ({shiftSummary.salesCount} ops · {shiftSummary.primaryCurrency || settings.primary_currency || 'USD'}):
+                      </span>
                       <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                        ${shiftSummary.totalCollectedUsd.toFixed(2)}
+                        {shiftSummary.totalCollectedPrimary.toFixed(2)}
                       </span>
                     </div>
                   </div>

@@ -166,35 +166,41 @@ export async function PATCH(
     }
 
     const d = parsed.data;
+    const setClauses: string[] = [];
+    const values: unknown[] = [];
+    let idx = 1;
+
+    const pushField = (col: string, val: unknown, cast = '') => {
+      setClauses.push(`${col} = $${idx++}${cast}`);
+      values.push(val);
+    };
+
+    if (d.name !== undefined) pushField('name', d.name);
+    if (d.address !== undefined) pushField('address', d.address);
+    if (d.phone !== undefined) pushField('phone', d.phone && d.phone.length > 0 ? d.phone : null);
+    if (d.whatsapp_number !== undefined) pushField('whatsapp_number', d.whatsapp_number && d.whatsapp_number.length > 0 ? d.whatsapp_number : null);
+    if (d.tax_id !== undefined) pushField('tax_id', d.tax_id && d.tax_id.length > 0 ? d.tax_id : null);
+    if (d.schedule !== undefined) pushField('schedule', JSON.stringify(d.schedule), '::jsonb');
+    if (d.is_active !== undefined) pushField('is_active', d.is_active);
+    if (d.is_default !== undefined) pushField('is_default', d.is_default);
+
+    if (setClauses.length === 0) {
+      return NextResponse.json({ error: 'No se enviaron campos para actualizar' }, { status: 400 });
+    }
+
     const updated = await withTenantDb(tenant.db_schema_name, null, async (client) => {
       if (d.is_default === true) {
         await client.query(`UPDATE stores SET is_default = false WHERE is_default = true AND id != $1`, [d.id]);
       }
 
+      values.push(d.id);
       const res = await client.query(
         `UPDATE stores
-         SET name = COALESCE($1, name),
-             address = COALESCE($2, address),
-             phone = COALESCE($3, phone),
-             whatsapp_number = COALESCE($4, whatsapp_number),
-             tax_id = COALESCE($5, tax_id),
-             schedule = COALESCE($6::jsonb, schedule),
-             is_active = COALESCE($7, is_active),
-             is_default = COALESCE($8, is_default),
+         SET ${setClauses.join(', ')},
              updated_at = now()
-         WHERE id = $9
+         WHERE id = $${idx}
          RETURNING *`,
-        [
-          d.name ?? null,
-          d.address ?? null,
-          d.phone !== undefined ? d.phone : null,
-          d.whatsapp_number !== undefined ? d.whatsapp_number : null,
-          d.tax_id !== undefined ? d.tax_id : null,
-          d.schedule ? JSON.stringify(d.schedule) : null,
-          d.is_active !== undefined ? d.is_active : null,
-          d.is_default !== undefined ? d.is_default : null,
-          d.id,
-        ]
+        values
       );
       if ((res.rowCount || 0) === 0) {
         throw new TenantAuthError('Sucursal no encontrada', 404);

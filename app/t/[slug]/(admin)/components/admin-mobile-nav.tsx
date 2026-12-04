@@ -3,41 +3,14 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import {
-  Menu,
-  X,
-  Store,
-  Monitor,
-  ExternalLink,
-  LayoutDashboard,
-  ShoppingCart,
-  Package,
-  Users,
-  BarChart3,
-  Settings,
-  ShieldCheck,
-  ChevronRight,
-  Tag,
-  Coins,
-  Bike,
-  UtensilsCrossed,
-  ChefHat,
-  FileText,
-  Briefcase,
-  Receipt,
-  Truck,
-  Banknote,
-  ArrowLeftRight,
-} from 'lucide-react';
+import { Menu, X, Store, Monitor, ExternalLink, ChevronRight } from 'lucide-react';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { LogoutButton } from '@/components/auth/logout-button';
 import { cn } from '@/lib/utils';
-import { hasPermission, type TenantPermission } from '@/lib/auth/rbac';
-import { usePendingOrdersBadge } from '@/components/admin/new-order-notification';
-import { useLowStockCountBadge } from '@/components/admin/low-stock-notification';
-import { useKdsActiveCountBadge, useDeliveryPendingCountBadge } from '@/components/admin/module-badges';
-import { IconBadge, type IconBadgeColor } from '@/components/ui/icon-badge';
+import { hasPermission } from '@/lib/auth/rbac';
+import { IconBadge } from '@/components/ui/icon-badge';
 import { ModalPortal } from '@/components/ui/modal-portal';
+import { getVisibleNavSections, useAdminNavBadges } from './admin-nav-shared';
 
 interface AdminMobileNavProps {
   slug: string;
@@ -48,58 +21,9 @@ interface AdminMobileNavProps {
   activePlugins?: string[];
   customPermissions?: string[] | null;
   tablesEnabled?: boolean;
-  multiBranchEnabled?: boolean;
+  canManageStores?: boolean;
+  canManageTransfers?: boolean;
 }
-
-interface NavSection {
-  title: string;
-  items: Array<{
-    label: string;
-    href: string;
-    icon: typeof LayoutDashboard;
-    permission: TenantPermission;
-    badgeColor: IconBadgeColor;
-    plugin?: string;
-  }>;
-}
-
-const NAV_SECTIONS: NavSection[] = [
-  {
-    title: 'OPERACIÓN',
-    items: [
-      { label: 'Dashboard', href: '', icon: LayoutDashboard, permission: 'dashboard', badgeColor: 'emerald' },
-      { label: 'Pedidos', href: '/orders', icon: ShoppingCart, permission: 'orders', badgeColor: 'blue' },
-      { label: 'Cotizaciones', href: '/sales/quotes', icon: FileText, permission: 'quotes', badgeColor: 'blue', plugin: 'sales_team' },
-      { label: 'CxC / Crédito', href: '/cxc', icon: Receipt, permission: 'pos', badgeColor: 'blue', plugin: 'credit_cxc' },
-      { label: 'CxP / Proveedores', href: '/cxp', icon: Truck, permission: 'pos', badgeColor: 'purple', plugin: 'payables_cxp' },
-      { label: 'Cocina (KDS)', href: '/kds', icon: ChefHat, permission: 'orders', badgeColor: 'amber', plugin: 'food_service' },
-      { label: 'Salón & Mesas', href: '/food-service', icon: UtensilsCrossed, permission: 'pos', badgeColor: 'amber', plugin: 'food_service' },
-      { label: 'Delivery', href: '/delivery', icon: Bike, permission: 'orders', badgeColor: 'emerald', plugin: 'delivery_fleet' },
-      { label: 'Caja', href: '/pos', icon: Monitor, permission: 'pos', badgeColor: 'amber' },
-    ],
-  },
-  {
-    title: 'CATÁLOGO & CLIENTES',
-    items: [
-      { label: 'Inventario', href: '/inventory', icon: Package, permission: 'inventory', badgeColor: 'purple' },
-      { label: 'Traslados', href: '/transfers', icon: ArrowLeftRight, permission: 'inventory', badgeColor: 'purple' },
-      { label: 'Categorías', href: '/categories', icon: Tag, permission: 'inventory', badgeColor: 'purple' },
-      { label: 'Clientes', href: '/customers', icon: Users, permission: 'customers', badgeColor: 'stone' },
-    ],
-  },
-  {
-    title: 'ADMINISTRACIÓN',
-    items: [
-      { label: 'Tasas (BCV)', href: '/rates', icon: Coins, permission: 'settings', badgeColor: 'emerald' },
-      { label: 'Reportes', href: '/reports', icon: BarChart3, permission: 'reports', badgeColor: 'emerald' },
-      { label: 'Nómina & Personal', href: '/payroll', icon: Banknote, permission: 'staff', badgeColor: 'rose', plugin: 'payroll_hr' },
-      { label: 'Equipo & Roles', href: '/staff', icon: ShieldCheck, permission: 'staff', badgeColor: 'rose' },
-      { label: 'Vendedores', href: '/sales/reps', icon: Briefcase, permission: 'staff', badgeColor: 'purple', plugin: 'sales_team' },
-      { label: 'Sucursales', href: '/stores', icon: Store, permission: 'settings', badgeColor: 'stone' },
-      { label: 'Configuración', href: '/settings', icon: Settings, permission: 'settings', badgeColor: 'stone' },
-    ],
-  },
-];
 
 export function AdminMobileNav({
   slug,
@@ -110,15 +34,20 @@ export function AdminMobileNav({
   activePlugins,
   customPermissions,
   tablesEnabled = true,
-  multiBranchEnabled = false,
+  canManageStores = false,
+  canManageTransfers = false,
 }: AdminMobileNavProps) {
   const [isOpen, setIsOpen] = useState(false);
-  const pendingOrders = usePendingOrdersBadge(slug);
-  const lowStockCount = useLowStockCountBadge(slug);
-  const isFoodServiceActive = Boolean(activePlugins && activePlugins.includes('food_service'));
-  const isDeliveryActive = Boolean(activePlugins && activePlugins.includes('delivery_fleet'));
-  const kdsCount = useKdsActiveCountBadge(slug, isFoodServiceActive);
-  const deliveryCount = useDeliveryPendingCountBadge(slug, isDeliveryActive);
+  const { pendingOrders, lowStockCount, kdsCount, deliveryCount, isFoodServiceActive, isDeliveryActive } =
+    useAdminNavBadges();
+  const sections = getVisibleNavSections({
+    role,
+    customPermissions,
+    activePlugins,
+    tablesEnabled,
+    canManageStores,
+    canManageTransfers,
+  });
   const pathname = usePathname() || '';
   const cleanPath =
     pathname.endsWith('/') && pathname.length > 1 ? pathname.slice(0, -1) : pathname;
@@ -188,18 +117,8 @@ export function AdminMobileNav({
 
             {/* Lista de Navegación por Secciones */}
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
-              {NAV_SECTIONS.map((section) => {
-                const visibleItems = section.items.filter((item) =>
-                  hasPermission(role, item.permission, customPermissions) &&
-                  (!item.plugin || (activePlugins && (
-                    activePlugins.includes(item.plugin) ||
-                    (item.plugin === 'payables_cxp' && activePlugins.includes('supplier_cxp')) ||
-                    (item.plugin === 'payroll_hr' && activePlugins.includes('payroll_personal'))
-                  ))) &&
-                  !(item.href === '/food-service' && tablesEnabled === false) &&
-                  !((item.href === '/stores' || item.href === '/transfers') && !multiBranchEnabled)
-                );
-                if (visibleItems.length === 0) return null;
+              {sections.map((section) => {
+                const visibleItems = section.items;
 
                 return (
                   <div key={section.title} className="space-y-1">

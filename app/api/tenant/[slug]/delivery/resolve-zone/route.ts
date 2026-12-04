@@ -54,12 +54,25 @@ async function handleResolveZone(
     }
 
     const tenantRes = await pool.query(
-      `SELECT db_schema_name FROM platform.tenants WHERE slug = $1`,
+      `SELECT t.db_schema_name,
+              EXISTS (
+                SELECT 1 FROM platform.tenant_plugins tp
+                WHERE tp.tenant_id = t.id AND tp.plugin_id = 'delivery_fleet' AND tp.is_active = true
+              ) AS plugin_active
+       FROM platform.tenants t
+       WHERE t.slug = $1 AND t.status IN ('active', 'trial')`,
       [slug.toLowerCase().trim()]
     );
 
     if (tenantRes.rowCount === 0) {
       return NextResponse.json({ error: 'Comercio no encontrado' }, { status: 404 });
+    }
+
+    if (!tenantRes.rows[0].plugin_active) {
+      return NextResponse.json(
+        { error: 'El módulo "Delivery & Flota" (delivery_fleet) no está activo en este comercio.' },
+        { status: 403 }
+      );
     }
 
     const schema = tenantRes.rows[0].db_schema_name;

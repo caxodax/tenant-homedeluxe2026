@@ -11,7 +11,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'orders');
+    const { tenant } = await requireTenantStaffApi(slug, 'orders', 'delivery_fleet');
     const schema = tenant.db_schema_name;
 
     const drivers = await withTenantDb(schema, null, async (client) => {
@@ -43,7 +43,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'orders');
+    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
     const schema = tenant.db_schema_name;
     const body = await request.json();
 

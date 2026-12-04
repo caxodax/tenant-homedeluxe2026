@@ -353,9 +353,13 @@ export default function KitchenDisplayPage() {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
           {filteredTickets.map((ticket) => {
-            const timeStatus = getKdsTimeStatus(ticket.fired_at || ticket.created_at, 12);
             const isReady = ticket.status === 'READY';
             const isServed = ticket.status === 'SERVED';
+            const timeStatus = getKdsTimeStatus(
+              ticket.fired_at || ticket.created_at,
+              12,
+              isReady || isServed ? ticket.ready_at || ticket.served_at : null
+            );
 
             const badgeColorClass = isReady
               ? 'bg-emerald-500 text-white'

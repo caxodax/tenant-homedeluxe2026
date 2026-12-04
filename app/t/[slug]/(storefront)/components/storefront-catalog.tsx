@@ -5,6 +5,7 @@ import { ProductCard, StorefrontProduct } from './product-card';
 import { CategorySelectionModal } from './category-selection-modal';
 import { FloatingCartBar } from './floating-cart-bar';
 import { useFavorites } from '@/lib/favorites/favorites-store';
+import { useCart } from '@/lib/cart/cart-store';
 import {
   Search,
   PackageX,
@@ -47,6 +48,7 @@ interface StorefrontCatalogProps {
   products: StorefrontProduct[];
   categories: Category[];
   stores?: StoreOption[];
+  isFoodServiceActive?: boolean;
   businessName: string;
   logoUrl?: string | null;
   bannerUrl?: string | null;
@@ -60,6 +62,7 @@ export function StorefrontCatalog({
   products,
   categories,
   stores = [],
+  isFoodServiceActive = false,
   businessName,
   logoUrl,
   bannerUrl,
@@ -72,9 +75,18 @@ export function StorefrontCatalog({
   const [searchQuery, setSearchQuery] = useState('');
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
 
-  // Selector de sucursal y Overlay ligero (solo activo cuando stores.length > 1)
+  // Selector de sucursal y Overlay ligero (activo en multisede Y en monosede con food_service para fs_daily_86)
   const [selectedStoreId, setSelectedStoreId] = useState<string>(() => stores[0]?.id || '');
   const [storeOverlay, setStoreOverlay] = useState<StoreOverlayData | null>(null);
+  const syncStoreOverlay = useCart((s) => s.syncStoreOverlay);
+
+  const basePriceByProduct = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const p of products) {
+      map[p.id] = Number(p.price_usd || 0);
+    }
+    return map;
+  }, [products]);
 
   useEffect(() => {
     if (stores.length <= 1 || typeof window === 'undefined') return;
@@ -85,11 +97,12 @@ export function StorefrontCatalog({
   }, [slug, stores]);
 
   useEffect(() => {
-    if (stores.length <= 1 || !selectedStoreId) {
+    const shouldFetchOverlay = Boolean(selectedStoreId) && (stores.length > 1 || isFoodServiceActive);
+    if (!shouldFetchOverlay) {
       setStoreOverlay(null);
       return;
     }
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && stores.length > 1) {
       window.localStorage.setItem(`marketos_store_${slug}`, selectedStoreId);
     }
     let cancelled = false;
@@ -98,25 +111,27 @@ export function StorefrontCatalog({
       .then((data) => {
         if (!cancelled && data && !data.error) {
           setStoreOverlay(data);
+          syncStoreOverlay(slug, selectedStoreId, data, basePriceByProduct, stores.length > 1);
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [slug, stores.length, selectedStoreId]);
+  }, [slug, stores.length, isFoodServiceActive, selectedStoreId, syncStoreOverlay, basePriceByProduct]);
 
   const scopedProducts = useMemo(() => {
-    if (stores.length <= 1 || !storeOverlay) return products;
+    if (!storeOverlay) return products;
     const excluded = new Set(storeOverlay.excluded_product_ids || []);
     const unavailable = new Set(storeOverlay.unavailable_product_ids || []);
     const daily86 = new Set(storeOverlay.daily_86_product_ids || []);
+    const isMultiStore = stores.length > 1;
 
     return products
       .filter((p) => !excluded.has(p.id) && !unavailable.has(p.id))
       .map((p) => {
         const overridePrice = storeOverlay.price_overrides?.[p.id];
-        const hasStockEntry = storeOverlay.stock_by_product && p.id in storeOverlay.stock_by_product;
+        const hasStockEntry = isMultiStore && storeOverlay.stock_by_product && p.id in storeOverlay.stock_by_product;
         const localStock = daily86.has(p.id)
           ? '0'
           : hasStockEntry

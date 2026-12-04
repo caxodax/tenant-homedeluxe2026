@@ -9,6 +9,7 @@ import {
   Bike, Navigation
 } from 'lucide-react';
 import { OrderItemsModal } from './OrderItemsModal';
+import { signPrivateMediaUrl } from '@/lib/r2';
 import { CopyOrderButton } from './CopyOrderButton';
 
 export const dynamic = 'force-dynamic';
@@ -25,25 +26,32 @@ async function getOrderDetails(slug: string, orderId: string) {
   return withTenantDb(db_schema_name, null, async (client) => {
     const [orderRes, itemsRes, settingsRes, paymentRes, dispatchRes] = await Promise.all([
       client.query(`
-        SELECT id, order_number, customer_name, customer_phone, status, 
-               delivery_type, delivery_address,
-               shipping_primary, shipping_primary as shipping_usd,
-               subtotal_primary, subtotal_primary as subtotal_usd, 
-               total_primary, total_primary as total_usd, 
-               total_secondary, exchange_rate_applied, notes, created_at
-        FROM orders 
-        WHERE id = $1
+        SELECT o.id, o.order_number, o.customer_name, o.customer_phone, o.status, 
+               o.delivery_type, o.delivery_address,
+               o.shipping_primary,
+               o.subtotal_primary, 
+               o.total_primary, 
+               o.total_secondary, o.exchange_rate_applied, o.notes, o.created_at,
+               s.name AS store_name,
+               s.address AS store_address,
+               s.phone AS store_phone,
+               s.whatsapp_number AS store_whatsapp,
+               s.schedule AS store_schedule
+        FROM orders o
+        LEFT JOIN stores s ON s.id = o.store_id
+        WHERE o.id = $1
       `, [orderId]),
       client.query(`
         SELECT product_name, quantity, 
-               unit_price_primary, unit_price_primary as unit_price_usd, 
-               total_price_primary, total_price_primary as total_price_usd,
+               unit_price_primary, 
+               total_price_primary,
                metadata
         FROM order_items
         WHERE order_id = $1
       `, [orderId]),
       client.query(`
-        SELECT business_name, whatsapp_number, address, phone, exchange_rate
+        SELECT business_name, whatsapp_number, address, phone,
+               primary_currency, secondary_currency, exchange_rate
         FROM settings 
         WHERE key = 'general' 
         LIMIT 1
@@ -80,6 +88,8 @@ async function getOrderDetails(slug: string, orderId: string) {
         whatsapp_number: TENANT_DEFAULTS.SUPPORT_WHATSAPP || null,
         address: 'Dirección del comercio',
         phone: null,
+        primary_currency: 'USD',
+        secondary_currency: 'VES',
         exchange_rate: '0',
       },
     };
@@ -97,16 +107,22 @@ export default async function OrderSuccessPage({
   if (!data) notFound();
 
   const { order, items, payment, dispatch, settings } = data;
-  const totalUsd = parseFloat(order.total_usd);
+  const primaryCurrency: string = settings.primary_currency || 'USD';
+  const secondaryCurrency: string = settings.secondary_currency || 'VES';
+  const primarySymbol = primaryCurrency === 'EUR' ? '€' : '$';
+  const secondaryLabel = secondaryCurrency === 'VES' ? 'Bs.' : secondaryCurrency;
+
+  const totalPrimary = parseFloat(order.total_primary || '0');
+  const subtotalPrimary = parseFloat(order.subtotal_primary || '0');
   const rawRate = parseFloat(order.exchange_rate_applied || '0');
   const storeRate = parseFloat(settings.exchange_rate || '0');
   const rate = rawRate > 1.01 ? rawRate : (storeRate > 1.01 ? storeRate : 0);
   const secondaryTotal = order.total_secondary && parseFloat(order.total_secondary) > 0
     ? parseFloat(order.total_secondary)
-    : rate > 0 ? totalUsd * rate : null;
+    : rate > 0 ? totalPrimary * rate : null;
 
   const isDelivery = order.delivery_type === 'DELIVERY';
-  const shippingAmount = parseFloat(order.shipping_usd || '0');
+  const shippingPrimary = parseFloat(order.shipping_primary || '0');
   const refMatch = (order.notes || '').match(/\[Ref:\s*([^\]]+)\]/i);
   const deliveryReferencePoint = refMatch ? refMatch[1] : null;
 
@@ -116,14 +132,28 @@ export default async function OrderSuccessPage({
   const isPaymentRejected = payment?.payment_status === 'REJECTED';
   const isPaymentVerified = payment?.payment_status === 'VERIFIED';
 
-  // Mensaje preformateado para WhatsApp dinámico (Delivery vs Pick-up)
-  const cleanPhone = (settings.whatsapp_number || '').replace(/[^0-9]/g, '');
+  // Mensaje preformateado para WhatsApp dinámico (prioriza sede del pedido sobre settings globales)
+  const effectiveWhatsapp = order.store_whatsapp || settings.whatsapp_number || '';
+  const effectiveStoreAddress = order.store_address || settings.address;
+  const effectiveStorePhone = order.store_phone || settings.phone;
+  const storeScheduleSummary = (() => {
+    if (!order.store_schedule) return null;
+    if (typeof order.store_schedule === 'string') return order.store_schedule;
+    if (typeof order.store_schedule === 'object') {
+      const entries = Object.entries(order.store_schedule as Record<string, unknown>)
+        .filter(([, v]) => Boolean(v))
+        .map(([k, v]) => `${k}: ${String(v)}`);
+      return entries.length > 0 ? entries.join(' · ') : null;
+    }
+    return null;
+  })();
+  const cleanPhone = effectiveWhatsapp.replace(/[^0-9]/g, '');
   const paymentSummaryLine = payment
     ? `\nMétodo de pago: *${payment.method_name}*${payment.reference_number ? ` (Ref: ${payment.reference_number})` : ''}`
     : '';
 
   const modalityLine = isDelivery
-    ? `Modalidad: *🛵 Despacho a Domicilio (Delivery)*\nDirección de Entrega: *${order.delivery_address || 'Dirección indicada'}*${deliveryReferencePoint ? `\nPunto de Ref: ${deliveryReferencePoint}` : ''}${shippingAmount > 0 ? `\nFlete Delivery: $${shippingAmount.toFixed(2)} USD` : ''}`
+    ? `Modalidad: *🛵 Despacho a Domicilio (Delivery)*\nDirección de Entrega: *${order.delivery_address || 'Dirección indicada'}*${deliveryReferencePoint ? `\nPunto de Ref: ${deliveryReferencePoint}` : ''}${shippingPrimary > 0 ? `\nFlete Delivery: ${primarySymbol}${shippingPrimary.toFixed(2)} ${primaryCurrency}` : ''}`
     : `Modalidad: *🏪 Retiro en Mostrador (Pick-up)*`;
 
   const waClosingLine = isDelivery
@@ -131,7 +161,7 @@ export default async function OrderSuccessPage({
     : `¿Me confirman cuando esté listo para retirar en mostrador? ¡Muchas gracias!`;
 
   const waMessage = encodeURIComponent(
-    `¡Hola ${settings.business_name}! Acabo de generar el pedido *${order.order_number}* en su vitrina digital por un monto de *$${totalUsd.toFixed(2)} USD*.\n\nCliente: *${order.customer_name}*\nTeléfono: *${order.customer_phone}*\n${modalityLine}.${paymentSummaryLine}\n\n${waClosingLine}`
+    `¡Hola ${settings.business_name}! Acabo de generar el pedido *${order.order_number}* en su vitrina digital por un monto de *${primarySymbol}${totalPrimary.toFixed(2)} ${primaryCurrency}*.\n\nCliente: *${order.customer_name}*\nTeléfono: *${order.customer_phone}*\n${modalityLine}.${paymentSummaryLine}\n\n${waClosingLine}`
   );
   const waUrl = cleanPhone ? `https://wa.me/${cleanPhone}?text=${waMessage}` : null;
 
@@ -224,11 +254,11 @@ export default async function OrderSuccessPage({
             <div className="sm:text-right">
               <p className="text-xs uppercase tracking-wider text-slate-600 dark:text-zinc-400 font-bold">Monto Total</p>
               <p className="text-xl sm:text-2xl font-black font-mono text-slate-950 dark:text-white">
-                ${totalUsd.toFixed(2)} USD
+                {primarySymbol}{totalPrimary.toFixed(2)} {primaryCurrency}
               </p>
               {secondaryTotal && (
                 <p className="text-xs font-mono font-bold text-slate-600 dark:text-zinc-400">
-                  Bs. {secondaryTotal.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {secondaryLabel} {secondaryTotal.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   {rate > 0 && <span className="text-[10px] text-slate-500 font-normal"> (Tasa: {rate.toFixed(2)})</span>}
                 </p>
               )}
@@ -236,14 +266,14 @@ export default async function OrderSuccessPage({
           </div>
 
           {/* Desglose resumido de envío si aplica */}
-          {isDelivery && shippingAmount > 0 && (
+          {isDelivery && shippingPrimary > 0 && (
             <div className="flex items-center justify-between pt-2 border-t border-slate-200/60 dark:border-zinc-800 text-xs">
               <span className="text-slate-500 dark:text-zinc-400 flex items-center gap-1.5">
                 <Bike className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 Incluye flete de delivery a domicilio:
               </span>
               <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                +${shippingAmount.toFixed(2)} USD
+                +{primarySymbol}{shippingPrimary.toFixed(2)} {primaryCurrency}
               </span>
             </div>
           )}
@@ -252,12 +282,14 @@ export default async function OrderSuccessPage({
           <OrderItemsModal
             orderNumber={order.order_number}
             items={items}
-            totalUsd={totalUsd}
-            subtotalUsd={parseFloat(order.subtotal_usd || '0')}
-            shippingUsd={shippingAmount}
+            totalPrimary={totalPrimary}
+            subtotalPrimary={subtotalPrimary}
+            shippingPrimary={shippingPrimary}
             deliveryType={order.delivery_type}
             totalSecondary={secondaryTotal}
             exchangeRate={rate}
+            primaryCurrency={primaryCurrency}
+            secondaryCurrency={secondaryCurrency}
           />
         </div>
 
@@ -295,7 +327,7 @@ export default async function OrderSuccessPage({
             {payment.proof_image_url && (
               <div className="pt-2 border-t border-slate-200/60 dark:border-zinc-800/80">
                 <a
-                  href={payment.proof_image_url}
+                  href={signPrivateMediaUrl(payment.proof_image_url)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 text-xs text-[var(--tenant-primary)] hover:underline font-semibold"
@@ -421,18 +453,24 @@ export default async function OrderSuccessPage({
         <div className="p-6 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200/80 dark:border-zinc-800 space-y-4 shadow-xs">
           <h2 className="text-sm font-extrabold uppercase tracking-wider text-slate-900 dark:text-white flex items-center gap-2">
             <Store className="w-4 h-4 text-lime-600 dark:text-lime-400" />
-            Punto de Retiro en Tienda
+            Punto de Retiro{order.store_name ? ` — ${order.store_name}` : ' en Tienda'}
           </h2>
 
           <div className="space-y-2 text-xs">
             <div className="flex items-start gap-2 text-slate-600 dark:text-zinc-300">
               <MapPin className="w-4 h-4 shrink-0 text-lime-600 dark:text-lime-400 mt-0.5" />
-              <span><strong>Dirección:</strong> {settings.address}</span>
+              <span><strong>Dirección:</strong> {effectiveStoreAddress}</span>
             </div>
-            {settings.phone && (
+            {effectiveStorePhone && (
               <div className="flex items-center gap-2 text-slate-600 dark:text-zinc-300">
                 <Phone className="w-4 h-4 text-slate-400" />
-                <span><strong>Teléfono:</strong> {settings.phone}</span>
+                <span><strong>Teléfono:</strong> {effectiveStorePhone}</span>
+              </div>
+            )}
+            {storeScheduleSummary && (
+              <div className="flex items-start gap-2 text-slate-600 dark:text-zinc-300">
+                <Clock className="w-4 h-4 shrink-0 text-slate-400 mt-0.5" />
+                <span><strong>Horario:</strong> {storeScheduleSummary}</span>
               </div>
             )}
             <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">

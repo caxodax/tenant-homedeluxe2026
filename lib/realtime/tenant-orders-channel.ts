@@ -1,5 +1,23 @@
-import { createClient as createSupabaseJsClient } from '@supabase/supabase-js';
+import { createClient as createSupabaseJsClient, type SupabaseClient } from '@supabase/supabase-js';
 import { createClient as createBrowserSupabaseClient } from '@/lib/supabase/client';
+
+let cachedServerRealtimeClient: { key: string; client: SupabaseClient } | null = null;
+
+function getServerRealtimeClient(url: string, key: string): SupabaseClient {
+  const cacheKey = `${url}::${key}`;
+  if (!cachedServerRealtimeClient || cachedServerRealtimeClient.key !== cacheKey) {
+    cachedServerRealtimeClient = {
+      key: cacheKey,
+      client: createSupabaseJsClient(url, key, {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+        },
+      }),
+    };
+  }
+  return cachedServerRealtimeClient.client;
+}
 
 export const TENANT_ORDERS_EVENT = 'order_event';
 export const TENANT_ORDERS_DOM_EVENT = 'marketos:order-realtime';
@@ -13,7 +31,8 @@ export interface TenantOrderRealtimeEvent {
   orderId?: string;
   orderNumber: string;
   status: string;
-  totalUsd: number;
+  totalPrimary: number;
+  primaryCurrency?: string;
   customerName?: string;
   paymentMethodName?: string;
   source?: 'STOREFRONT' | 'POS_SYNC' | 'ADMIN';
@@ -43,12 +62,7 @@ export async function broadcastTenantOrderEvent(
     return false;
   }
 
-  const client = createSupabaseJsClient(supabaseUrl, supabaseKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-  });
+  const client = getServerRealtimeClient(supabaseUrl, supabaseKey);
 
   const channel = client.channel(getTenantOrdersChannelName(slug));
   const payload: TenantOrderRealtimeEvent = {

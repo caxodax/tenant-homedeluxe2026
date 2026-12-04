@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -31,11 +31,15 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    const { tenant } = ctx;
     const { searchParams } = new URL(request.url);
 
     const status = searchParams.get('status') || 'ALL';
     const supplierId = searchParams.get('supplier_id');
+    const scopedStoreId = await resolveOperationalStoreId(ctx, searchParams.get('store_id'), {
+      allowConsolidatedForManagers: true,
+    });
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const conditions: string[] = ['1=1'];
@@ -49,6 +53,10 @@ export async function GET(
       if (supplierId) {
         conditions.push(`r.supplier_id = $${paramIdx++}`);
         values.push(supplierId);
+      }
+      if (scopedStoreId) {
+        conditions.push(`r.store_id = $${paramIdx++}`);
+        values.push(scopedStoreId);
       }
 
       const query = `
@@ -130,22 +138,16 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    const { tenant, staff, staffProfileId } = ctx;
     const body = await request.json();
     const data = createReceiptSchema.parse(body);
+    const storeId = await resolveOperationalStoreId(ctx, data.store_id || null);
+    if (!storeId) {
+      return NextResponse.json({ error: 'No hay sucursales activas en el tenant.' }, { status: 400 });
+    }
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      // 1. Resolver sucursal por defecto si no se especificó
-      let storeId = data.store_id;
-      if (!storeId) {
-        const storeRes = await client.query(
-          `SELECT id FROM ${tenant.db_schema_name}.stores WHERE is_active = true ORDER BY created_at ASC LIMIT 1;`
-        );
-        if (storeRes.rows.length === 0) {
-          throw new Error('No hay sucursales activas en el tenant.');
-        }
-        storeId = storeRes.rows[0].id;
-      }
+    return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
 
       // 2. Generar correlativo REC-YYYYMM-######
       const seqRes = await client.query(
@@ -164,7 +166,7 @@ export async function POST(
         receiptNumber,
         data.supplier_id,
         storeId,
-        staff.id,
+        staffProfileId,
         data.with_stock_entry,
         data.supplier_bill_number || null,
         data.notes || null,
@@ -196,7 +198,7 @@ export async function POST(
         `, [
           tenant.db_schema_name,
           receiptId,
-          staff.id,
+          staffProfileId,
           staff.role,
           data.supplier_bill_number || null,
         ]);

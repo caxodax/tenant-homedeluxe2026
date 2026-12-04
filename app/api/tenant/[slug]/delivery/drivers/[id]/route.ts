@@ -11,7 +11,7 @@ export async function PATCH(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'orders');
+    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
     const schema = tenant.db_schema_name;
     const body = await request.json();
 
@@ -81,7 +81,7 @@ export async function DELETE(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'orders');
+    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
     const schema = tenant.db_schema_name;
 
     await withTenantDb(schema, null, async (client) => {

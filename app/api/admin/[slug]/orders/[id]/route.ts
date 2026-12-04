@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { pool, withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertValidTenantSchema, pool, withTenantDb } from '@/lib/db';
+import { hasPermission } from '@/lib/auth/rbac';
+import { assertValidUuid, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
@@ -67,14 +68,15 @@ async function syncPluginsOnOrderProgression(
       [tenantId]
     );
     if (fsPlugin.rows[0]?.is_active) {
+      const safeSchema = assertValidTenantSchema(schema);
       const ktCheck = await pool.query(
-        `SELECT id FROM ${schema}.fs_kitchen_tickets WHERE order_id = $1 LIMIT 1`,
+        `SELECT id FROM "${safeSchema}".fs_kitchen_tickets WHERE order_id = $1 LIMIT 1`,
         [orderId]
       );
       if ((ktCheck.rowCount || 0) === 0) {
         await pool.query(
           `SELECT platform.rpc_fs_send_to_kitchen($1, $2, NULL, '{}'::jsonb)`,
-          [schema, orderId]
+          [safeSchema, orderId]
         );
       }
     }
@@ -86,14 +88,15 @@ async function syncPluginsOnOrderProgression(
         [tenantId]
       );
       if (dfPlugin.rows[0]?.is_active) {
+        const safeSchema = assertValidTenantSchema(schema);
         const dfCheck = await pool.query(
-          `SELECT id FROM ${schema}.df_dispatch_routes WHERE order_id = $1 LIMIT 1`,
+          `SELECT id FROM "${safeSchema}".df_dispatch_routes WHERE order_id = $1 LIMIT 1`,
           [orderId]
         );
         if ((dfCheck.rowCount || 0) === 0) {
           await pool.query(
             `SELECT platform.rpc_df_create_dispatch($1, $2, $3::jsonb)`,
-            [schema, orderId, JSON.stringify({ notes: 'Despacho auto-generado al confirmar orden' })]
+            [safeSchema, orderId, JSON.stringify({ notes: 'Despacho auto-generado al confirmar orden' })]
           );
         }
       }
@@ -180,7 +183,7 @@ async function loadFullOrderDetail(schema: string, orderId: string) {
       order.exchange_rate_applied = effectiveRate.toString();
     }
     if (effectiveRate && (!order.total_secondary || parseFloat(order.total_secondary) <= 0)) {
-      order.total_secondary = (parseFloat(order.total_usd) * effectiveRate).toFixed(2);
+      order.total_secondary = (parseFloat(order.total_primary) * effectiveRate).toFixed(2);
     }
 
     return {
@@ -201,11 +204,16 @@ export async function GET(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'orders');
+    assertValidUuid(id, 'ID de pedido');
+    const ctx = await requireTenantStaffApi(slug, 'orders');
+    const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
 
-    const detail = await loadFullOrderDetail(tenant.db_schema_name, id);
+    const detail = await loadFullOrderDetail(ctx.tenant.db_schema_name, id);
     if (!detail) {
       return NextResponse.json({ error: 'Pedido no encontrado' }, { status: 404 });
+    }
+    if (scopedStoreId && detail.order?.store_id !== scopedStoreId) {
+      return NextResponse.json({ error: 'No autorizado para consultar pedidos de otra sucursal' }, { status: 403 });
     }
 
     return NextResponse.json(detail);
@@ -224,6 +232,7 @@ export async function PATCH(
 ) {
   try {
     const { slug, id } = await params;
+    assertValidUuid(id, 'ID de pedido');
     const ctx = await requireTenantStaffApi(slug, 'orders');
     const { tenant, staff } = ctx;
     const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
@@ -238,16 +247,14 @@ export async function PATCH(
     }
 
     const payload = parsed.data;
-    const staffUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(staff.id)
-      ? staff.id
-      : null;
+    const staffUuid = ctx.staffProfileId;
 
     let resultingOrderStatus: string | null = null;
     let orderDeliveryType: string | null = null;
 
-    await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
+    await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const orderRes = await client.query(
-        `SELECT id, order_number, store_id, status, total_primary, total_primary as total_usd, delivery_type FROM orders WHERE id = $1 FOR UPDATE`,
+        `SELECT id, order_number, store_id, status, total_primary, delivery_type FROM orders WHERE id = $1 FOR UPDATE`,
         [id]
       );
       if ((orderRes.rowCount || 0) === 0) {
@@ -294,6 +301,15 @@ export async function PATCH(
           newData: { status: payload.status, note: payload.note || null },
         });
       } else if (payload.action === 'VERIFY_PAYMENT' || payload.action === 'REJECT_PAYMENT') {
+        const canVerifyPayment =
+          hasPermission(staff.role, 'finance', staff.custom_permissions) ||
+          staff.role === 'CASHIER';
+        if (!canVerifyPayment) {
+          throw new TenantAuthError(
+            'Solo Caja, Gerencia o Propietario puede aprobar o rechazar comprobantes de pago.',
+            403
+          );
+        }
         const payRes = payload.payment_id
           ? await client.query(`SELECT * FROM payments WHERE id = $1 AND order_id = $2 FOR UPDATE`, [
               payload.payment_id,
@@ -389,14 +405,14 @@ export async function PATCH(
         // Si adjunta comprobante con hash SHA-256, validar en el muro antifraude global
         if (payload.proof_file_hash && payload.proof_file_hash.trim().length > 0) {
           const refToCheck = payload.reference_number?.trim() || order.order_number;
-          const fraudRes = await pool.query(
+          const fraudRes = await client.query(
             `SELECT platform.rpc_check_payment_fraud($1, $2, $3, $4, $5) AS res`,
             [
               payload.proof_file_hash.trim(),
               tenant.id,
               refToCheck,
               payload.bank_source || null,
-              parseFloat(order.total_usd),
+              parseFloat(order.total_primary),
             ]
           );
           const fraud = fraudRes.rows[0]?.res;
@@ -457,12 +473,16 @@ export async function PATCH(
           const ins = await client.query(
             `INSERT INTO payments (
                order_id, method, amount, currency, reference_number, proof_image_url, proof_file_hash, status
-             ) VALUES ($1, $2, $3, 'USD', $4, $5, $6, 'PENDING')
+             ) VALUES (
+               $1, $2, $3,
+               COALESCE((SELECT primary_currency FROM settings WHERE key = 'general' LIMIT 1), 'USD'),
+               $4, $5, $6, 'PENDING'
+             )
              RETURNING id`,
             [
               id,
               payload.method || 'BANK_TRANSFER',
-              order.total_usd,
+              order.total_primary,
               payload.reference_number || null,
               payload.proof_image_url || null,
               payload.proof_file_hash || null,
@@ -545,7 +565,8 @@ export async function PATCH(
         orderId: id,
         orderNumber: String(updatedDetail.order.order_number || ''),
         status: String(updatedDetail.order.status || ''),
-        totalUsd: Number(updatedDetail.order.total_usd || 0),
+        totalPrimary: Number(updatedDetail.order.total_primary || 0),
+        primaryCurrency: updatedDetail.settings?.primary_currency || 'USD',
         customerName: updatedDetail.order.customer_name || undefined,
         source: 'ADMIN',
       });

@@ -16,7 +16,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const ctx = await requireTenantStaffApi(slug, 'pos');
+    const ctx = await requireTenantStaffApi(slug, 'pos', 'food_service');
     const { tenant, staff } = ctx;
     const storeId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'));
 
@@ -93,8 +93,12 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings');
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'food_service');
+    const { tenant } = ctx;
     const body = await request.json();
+    const rawRequestedStoreId =
+      body?.store_id || body?.data?.store_id || request.nextUrl.searchParams.get('store_id') || null;
+    const resolvedStoreId = await resolveOperationalStoreId(ctx, rawRequestedStoreId);
 
     if (body.type === 'zone') {
       const parsed = FsZoneInputSchema.safeParse(body.data);
@@ -102,10 +106,20 @@ export async function POST(
         return NextResponse.json({ error: 'Datos de zona inválidos', details: parsed.error.flatten() }, { status: 400 });
       }
 
-      const zone = await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      const zone = await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
+        let storeId = resolvedStoreId;
+        if (!storeId) {
+          const defRes = await client.query(
+            `SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+          );
+          storeId = defRes.rows[0]?.id || null;
+        }
+        if (!storeId) {
+          throw new TenantAuthError('No existe una sucursal activa para crear la zona.', 400);
+        }
         const res = await client.query(
-          `INSERT INTO fs_zones (name, sort_order, is_active) VALUES ($1, $2, $3) RETURNING *`,
-          [parsed.data.name, parsed.data.sort_order, parsed.data.is_active]
+          `INSERT INTO fs_zones (store_id, name, sort_order, is_active) VALUES ($1, $2, $3, $4) RETURNING *`,
+          [storeId, parsed.data.name, parsed.data.sort_order, parsed.data.is_active]
         );
         return res.rows[0];
       });
@@ -113,19 +127,42 @@ export async function POST(
       return NextResponse.json({ success: true, zone });
     }
 
-    // Creación de Mesa
+    // Creación de Mesa (P-05: hereda store_id de su zona o de la sucursal operativa)
     const parsedTable = FsTableInputSchema.safeParse(body.data || body);
     if (!parsedTable.success) {
       return NextResponse.json({ error: 'Datos de mesa inválidos', details: parsedTable.error.flatten() }, { status: 400 });
     }
 
-    const table = await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    const table = await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
+      let storeId = resolvedStoreId;
+      if (parsedTable.data.zone_id) {
+        const zRes = await client.query(`SELECT store_id FROM fs_zones WHERE id = $1 LIMIT 1`, [
+          parsedTable.data.zone_id,
+        ]);
+        if ((zRes.rowCount || 0) === 0) {
+          throw new TenantAuthError('La zona seleccionada no existe.', 404);
+        }
+        if (zRes.rows[0].store_id) {
+          storeId = zRes.rows[0].store_id;
+        }
+      }
+      if (!storeId) {
+        const defRes = await client.query(
+          `SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+        );
+        storeId = defRes.rows[0]?.id || null;
+      }
+      if (!storeId) {
+        throw new TenantAuthError('No existe una sucursal activa para crear la mesa.', 400);
+      }
+
       const res = await client.query(
-        `INSERT INTO fs_tables (zone_id, label, seats, status, is_active)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO fs_tables (store_id, zone_id, label, seats, status, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING *`,
         [
-          parsedTable.data.zone_id,
+          storeId,
+          parsedTable.data.zone_id || null,
           parsedTable.data.label,
           parsedTable.data.seats,
           parsedTable.data.status,
@@ -151,7 +188,7 @@ export async function DELETE(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings');
+    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'food_service');
     const { searchParams } = new URL(request.url);
     const type = searchParams.get('type') || 'table';
     const id = searchParams.get('id');

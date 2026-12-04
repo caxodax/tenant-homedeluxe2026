@@ -14,17 +14,36 @@ export async function GET(
     const url = new URL(request.url);
     const showAll = url.searchParams.get('all') === 'true';
 
-    // Resolver tenant
-    const tenantRes = await pool.query(
-      `SELECT id, db_schema_name FROM platform.tenants WHERE slug = $1`,
-      [slug.toLowerCase().trim()]
-    );
+    let schema: string;
+    if (showAll) {
+      const { tenant } = await requireTenantStaffApi(slug, 'orders', 'delivery_fleet');
+      schema = tenant.db_schema_name;
+    } else {
+      // Resolver tenant público y verificar licencia activa de delivery_fleet (solo zonas activas)
+      const tenantRes = await pool.query(
+        `SELECT t.id, t.db_schema_name,
+                EXISTS (
+                  SELECT 1 FROM platform.tenant_plugins tp
+                  WHERE tp.tenant_id = t.id AND tp.plugin_id = 'delivery_fleet' AND tp.is_active = true
+                ) AS plugin_active
+         FROM platform.tenants t
+         WHERE t.slug = $1 AND t.status IN ('active', 'trial')`,
+        [slug.toLowerCase().trim()]
+      );
 
-    if (tenantRes.rowCount === 0) {
-      return NextResponse.json({ error: 'Comercio no encontrado' }, { status: 404 });
+      if (tenantRes.rowCount === 0) {
+        return NextResponse.json({ error: 'Comercio no encontrado' }, { status: 404 });
+      }
+
+      if (!tenantRes.rows[0].plugin_active) {
+        return NextResponse.json(
+          { error: 'El módulo "Delivery & Flota" (delivery_fleet) no está activo en este comercio.', zones: [] },
+          { status: 403 }
+        );
+      }
+
+      schema = tenantRes.rows[0].db_schema_name;
     }
-
-    const schema = tenantRes.rows[0].db_schema_name;
 
     const zones = await withTenantDb(schema, null, async (client) => {
       const query = showAll
@@ -39,6 +58,9 @@ export async function GET(
       zones,
     });
   } catch (error) {
+    if (error instanceof TenantAuthError) {
+      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+    }
     console.error('Error fetching delivery zones:', error);
     return NextResponse.json({ error: 'Error al consultar zonas de delivery' }, { status: 500 });
   }
@@ -50,7 +72,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'orders');
+    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
     const schema = tenant.db_schema_name;
     const body = await request.json();
 

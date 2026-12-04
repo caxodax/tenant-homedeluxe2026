@@ -83,7 +83,6 @@ const settingsSchema = z.object({
     tables_enabled: z.boolean(),
     recipes_enabled: z.boolean(),
     banner_style: z.enum(['clean', 'card']),
-    multi_branch_enabled: z.boolean().optional(),
   }),
 });
 
@@ -177,7 +176,6 @@ export default function SettingsPage() {
         tables_enabled: true,
         recipes_enabled: false,
         banner_style: 'clean',
-        multi_branch_enabled: false,
       },
     },
   });
@@ -236,7 +234,6 @@ export default function SettingsPage() {
             tables_enabled: s.features?.tables_enabled !== false,
             recipes_enabled: s.features?.recipes_enabled === true,
             banner_style: s.features?.banner_style || 'clean',
-            multi_branch_enabled: s.features?.multi_branch_enabled === true,
           },
         });
       }
@@ -725,37 +722,6 @@ export default function SettingsPage() {
               </Card>
             )}
 
-            {/* GOBERNANZA MULTI-SUCURSAL (SOLO SUPER ADMIN) */}
-            {isSuperAdmin && (
-              <Card className="bg-white dark:bg-[#121214] border-amber-300 dark:border-amber-800/60 shadow-xs">
-                <CardHeader className="pb-3">
-                  <CardTitle className="text-base font-extrabold uppercase tracking-wider text-slate-950 dark:text-white flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-amber-600" />
-                    Control Super Admin: Red de Tiendas
-                  </CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <label className="flex items-start gap-3 cursor-pointer p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/50">
-                    <input
-                      type="checkbox"
-                      checked={form.watch('features.multi_branch_enabled') === true}
-                      onChange={(e) => {
-                        form.setValue('features.multi_branch_enabled', e.target.checked, { shouldDirty: true });
-                      }}
-                      className="w-4 h-4 mt-0.5 rounded text-amber-600 cursor-pointer"
-                    />
-                    <div className="flex flex-col">
-                      <span className="text-xs font-bold text-slate-900 dark:text-white">
-                        Habilitar Módulos de Sucursales y Traslados en el Menú
-                      </span>
-                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                        Visible únicamente para Super Admin. Al desmarcarlo, el comercio monosede no ve las rutas de Sucursales ni Traslados.
-                      </span>
-                    </div>
-                  </label>
-                </CardContent>
-              </Card>
-            )}
           </TabsContent>
 
           {/* TAB 2: BRANDING (LOGO Y PALETA) */}

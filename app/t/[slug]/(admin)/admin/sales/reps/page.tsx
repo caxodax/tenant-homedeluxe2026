@@ -10,7 +10,7 @@ export default async function SalesRepsPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'staff');
+  const { tenant, staff } = await requireTenantStaff(slug, 'staff', 'sales_team');
 
   const { reps, isPluginActive } = await withTenantDb(
     tenant.db_schema_name,

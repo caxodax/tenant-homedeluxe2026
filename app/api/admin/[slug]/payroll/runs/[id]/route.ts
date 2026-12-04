@@ -11,7 +11,7 @@ export async function GET(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       // 1. Obtener cabecera de la corrida
@@ -107,7 +107,7 @@ export async function PATCH(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     const body = await request.json();
     const validated = updateLineSchema.parse(body);
@@ -140,30 +140,32 @@ export async function PATCH(
       const newComm = validated.commissions_primary ?? parseFloat(cur.commissions_primary);
       const newAllow = validated.allowances_primary ?? parseFloat(cur.allowances_primary);
       const newDed = validated.deductions_primary ?? parseFloat(cur.deductions_primary);
-      const newNet = Math.max(0, (newBase + newComm + newAllow) - newDed);
+      const newNetPrimary = Number(Math.max(0, newBase + newComm + newAllow - newDed).toFixed(2));
+      const lineRate = Number(cur.exchange_rate_snapshot) > 0 ? Number(cur.exchange_rate_snapshot) : 1.0;
+      const newNetSecondary = Number((newNetPrimary * lineRate).toFixed(2));
 
       await client.query(
-        `UPDATE ${tenant.db_schema_name}.pay_run_lines
+        `UPDATE "${tenant.db_schema_name}".pay_run_lines
          SET days_worked = $1,
              base_salary_primary = $2,
              commissions_primary = $3,
              allowances_primary = $4,
              deductions_primary = $5,
              net_salary_primary = $6,
-             net_salary_secondary = $6
-         WHERE id = $7`,
-        [newDays, newBase, newComm, newAllow, newDed, newNet, validated.line_id]
+             net_salary_secondary = $7
+         WHERE id = $8`,
+        [newDays, newBase, newComm, newAllow, newDed, newNetPrimary, newNetSecondary, validated.line_id]
       );
 
-      // Recalcular cabecera
+      // Recalcular cabecera (DB-07: total_net_secondary suma net_salary_secondary real)
       await client.query(`
-        UPDATE ${tenant.db_schema_name}.pay_runs
-        SET total_base_primary = (SELECT COALESCE(SUM(base_salary_primary), 0) FROM ${tenant.db_schema_name}.pay_run_lines WHERE run_id = $1),
-            total_commissions_primary = (SELECT COALESCE(SUM(commissions_primary), 0) FROM ${tenant.db_schema_name}.pay_run_lines WHERE run_id = $1),
-            total_allowances_primary = (SELECT COALESCE(SUM(allowances_primary), 0) FROM ${tenant.db_schema_name}.pay_run_lines WHERE run_id = $1),
-            total_deductions_primary = (SELECT COALESCE(SUM(deductions_primary), 0) FROM ${tenant.db_schema_name}.pay_run_lines WHERE run_id = $1),
-            total_net_primary = (SELECT COALESCE(SUM(net_salary_primary), 0) FROM ${tenant.db_schema_name}.pay_run_lines WHERE run_id = $1),
-            total_net_secondary = (SELECT COALESCE(SUM(net_salary_primary), 0) FROM ${tenant.db_schema_name}.pay_run_lines WHERE run_id = $1),
+        UPDATE "${tenant.db_schema_name}".pay_runs
+        SET total_base_primary = (SELECT COALESCE(SUM(base_salary_primary), 0) FROM "${tenant.db_schema_name}".pay_run_lines WHERE run_id = $1),
+            total_commissions_primary = (SELECT COALESCE(SUM(commissions_primary), 0) FROM "${tenant.db_schema_name}".pay_run_lines WHERE run_id = $1),
+            total_allowances_primary = (SELECT COALESCE(SUM(allowances_primary), 0) FROM "${tenant.db_schema_name}".pay_run_lines WHERE run_id = $1),
+            total_deductions_primary = (SELECT COALESCE(SUM(deductions_primary), 0) FROM "${tenant.db_schema_name}".pay_run_lines WHERE run_id = $1),
+            total_net_primary = (SELECT COALESCE(SUM(net_salary_primary), 0) FROM "${tenant.db_schema_name}".pay_run_lines WHERE run_id = $1),
+            total_net_secondary = (SELECT COALESCE(SUM(net_salary_secondary), 0) FROM "${tenant.db_schema_name}".pay_run_lines WHERE run_id = $1),
             updated_at = now()
         WHERE id = $1;
       `, [id]);

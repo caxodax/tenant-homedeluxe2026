@@ -1,4 +1,4 @@
-import { requireTenantStaff } from '@/lib/auth/tenant-guard';
+import { requireTenantStaff, resolveOperationalStoreId } from '@/lib/auth/tenant-guard';
 import { withTenantDb } from '@/lib/db';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -14,43 +14,72 @@ import { cn } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
 
-async function getTenantMetrics(schema: string) {
+async function getDashboardData(schema: string, scopedStoreId: string | null) {
   return withTenantDb(schema, null, async (client) => {
-    const todaySales = await client.query(`
-      SELECT 
-        COALESCE(SUM(total_primary), 0) as total,
-        COALESCE(SUM(total_secondary), 0) as total_sec,
-        COUNT(*) as count
-      FROM orders 
-      WHERE status != 'CANCELLED' 
-        AND created_at >= CURRENT_DATE
-    `);
-    const pendingOrders = await client.query(`
-      SELECT COUNT(*) as count 
-      FROM orders 
-      WHERE status IN ('CREATED', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'EN_ROUTE')
-    `);
-    const lowStock = await client.query(`
-      SELECT COUNT(*) as count 
-      FROM products 
-      WHERE is_active = true AND current_stock <= min_stock_alert
-    `);
-    const totalProducts = await client.query(`SELECT COUNT(*) as count FROM products WHERE is_active = true`);
-    const totalCustomers = await client.query(`SELECT COUNT(*) as count FROM customers`);
-    const settingsRes = await client.query(`SELECT primary_currency, secondary_currency, exchange_rate FROM settings WHERE key = 'general' LIMIT 1`);
-    
+    const storeParams = scopedStoreId ? [scopedStoreId] : [];
+    const storeFilter = scopedStoreId ? ` AND store_id = $1` : '';
+
+    const [todaySales, pendingOrders, lowStock, totalProducts, totalCustomers, settingsRes, trendRes] =
+      await Promise.all([
+        client.query(
+          `SELECT 
+             COALESCE(SUM(total_primary), 0) as total,
+             COALESCE(SUM(total_secondary), 0) as total_sec,
+             COUNT(*) as count
+           FROM orders 
+           WHERE status != 'CANCELLED' 
+             AND created_at >= CURRENT_DATE${storeFilter}`,
+          storeParams
+        ),
+        client.query(
+          `SELECT COUNT(*) as count 
+           FROM orders 
+           WHERE status IN ('CREATED', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'EN_ROUTE')${storeFilter}`,
+          storeParams
+        ),
+        scopedStoreId
+          ? client.query(
+              `SELECT COUNT(*) as count
+               FROM products p
+               LEFT JOIN inventory i ON i.product_id = p.id AND i.store_id = $1 AND i.variant_id IS NULL
+               WHERE p.is_active = true AND p.deleted_at IS NULL AND p.track_inventory = true
+                 AND COALESCE(i.quantity, 0) <= p.min_stock_alert`,
+              [scopedStoreId]
+            )
+          : client.query(
+              `SELECT COUNT(*) as count 
+               FROM products 
+               WHERE is_active = true AND deleted_at IS NULL AND track_inventory = true AND current_stock <= min_stock_alert`
+            ),
+        client.query(`SELECT COUNT(*) as count FROM products WHERE is_active = true AND deleted_at IS NULL`),
+        client.query(`SELECT COUNT(*) as count FROM customers`),
+        client.query(`SELECT primary_currency, secondary_currency, exchange_rate FROM settings WHERE key = 'general' LIMIT 1`),
+        client.query(
+          `SELECT 
+             DATE_TRUNC('day', created_at)::date as day,
+             SUM(total_primary) as revenue,
+             COUNT(*) as orders
+           FROM orders
+           WHERE status != 'CANCELLED'
+             AND created_at >= now() - interval '7 days'${storeFilter}
+           GROUP BY 1
+           ORDER BY 1`,
+          storeParams
+        ),
+      ]);
+
     const primaryCurrency = settingsRes.rows[0]?.primary_currency || 'USD';
     const secondaryCurrency = settingsRes.rows[0]?.secondary_currency || 'VES';
     const exchangeRate = parseFloat(settingsRes.rows[0]?.exchange_rate || '1.0');
-    
-    const todayUsd = parseFloat(todaySales.rows[0]?.total || '0');
+
+    const todayPrimary = parseFloat(todaySales.rows[0]?.total || '0');
     let todaySec = parseFloat(todaySales.rows[0]?.total_sec || '0');
-    if (todaySec <= 0 && todayUsd > 0 && exchangeRate > 1) {
-      todaySec = todayUsd * exchangeRate;
+    if (todaySec <= 0 && todayPrimary > 0 && exchangeRate > 1) {
+      todaySec = todayPrimary * exchangeRate;
     }
 
-    return {
-      todaySales: todayUsd,
+    const metrics = {
+      todaySales: todayPrimary,
       todaySecondary: todaySec,
       primaryCurrency,
       secondaryCurrency,
@@ -61,27 +90,14 @@ async function getTenantMetrics(schema: string) {
       totalProducts: parseInt(totalProducts.rows[0]?.count || '0', 10),
       totalCustomers: parseInt(totalCustomers.rows[0]?.count || '0', 10),
     };
-  });
-}
 
-async function getSalesTrend(schema: string): Promise<TrendItem[]> {
-  return withTenantDb(schema, null, async (client) => {
-    const res = await client.query(`
-      SELECT 
-        DATE_TRUNC('day', created_at)::date as day,
-        SUM(total_primary) as revenue,
-        COUNT(*) as orders
-      FROM orders
-      WHERE status != 'CANCELLED'
-        AND created_at >= now() - interval '7 days'
-      GROUP BY 1
-      ORDER BY 1
-    `);
-    return res.rows.map(r => ({
+    const trend: TrendItem[] = trendRes.rows.map((r) => ({
       day: new Date(r.day).toLocaleDateString('es', { weekday: 'short' }),
       revenue: parseFloat(r.revenue || 0),
       orders: parseInt(r.orders || 0, 10),
     }));
+
+    return { metrics, trend };
   });
 }
 
@@ -91,9 +107,10 @@ function getGreeting(name: string) {
 
 export default async function TenantAdminDashboard({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'dashboard');
-  const metrics = await getTenantMetrics(tenant.db_schema_name);
-  const trend = await getSalesTrend(tenant.db_schema_name);
+  const ctx = await requireTenantStaff(slug, 'dashboard');
+  const { tenant, staff } = ctx;
+  const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
+  const { metrics, trend } = await getDashboardData(tenant.db_schema_name, scopedStoreId);
 
   const greeting = getGreeting(staff.full_name?.split(' ')[0] || 'Administrador');
   

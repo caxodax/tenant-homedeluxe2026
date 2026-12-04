@@ -10,7 +10,7 @@ export default async function CxpPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'pos');
+  const { tenant, staff } = await requireTenantStaff(slug, 'finance', 'payables_cxp');
 
   const {
     isPluginActive,

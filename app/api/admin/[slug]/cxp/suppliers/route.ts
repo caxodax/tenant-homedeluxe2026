@@ -25,9 +25,10 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      // DB-07: Subconsultas LATERAL independientes para evitar producto cartesiano cxp_bills × cxp_advances
       const query = `
         SELECT 
           s.id,
@@ -44,14 +45,24 @@ export async function GET(
           s.notes,
           s.is_active,
           s.created_at,
-          COALESCE(SUM(b.balance_primary) FILTER (WHERE b.status IN ('OPEN', 'PARTIAL')), 0.00) as total_debt_primary,
-          COALESCE(SUM(a.amount_primary - a.applied_primary) FILTER (WHERE a.status = 'OPEN'), 0.00) as open_advances_primary,
-          COUNT(b.id) FILTER (WHERE b.status IN ('OPEN', 'PARTIAL')) as open_bills_count
-        FROM ${tenant.db_schema_name}.cxp_suppliers s
-        LEFT JOIN ${tenant.db_schema_name}.cxp_bills b ON b.supplier_id = s.id
-        LEFT JOIN ${tenant.db_schema_name}.cxp_advances a ON a.supplier_id = s.id
+          COALESCE(b_agg.total_debt_primary, 0.00) AS total_debt_primary,
+          COALESCE(a_agg.open_advances_primary, 0.00) AS open_advances_primary,
+          COALESCE(b_agg.open_bills_count, 0) AS open_bills_count
+        FROM "${tenant.db_schema_name}".cxp_suppliers s
+        LEFT JOIN LATERAL (
+          SELECT
+            COALESCE(SUM(b.balance_primary), 0.00) AS total_debt_primary,
+            COUNT(b.id)::int AS open_bills_count
+          FROM "${tenant.db_schema_name}".cxp_bills b
+          WHERE b.supplier_id = s.id AND b.status IN ('OPEN', 'PARTIAL')
+        ) b_agg ON true
+        LEFT JOIN LATERAL (
+          SELECT
+            COALESCE(SUM(a.amount_primary - a.applied_primary), 0.00) AS open_advances_primary
+          FROM "${tenant.db_schema_name}".cxp_advances a
+          WHERE a.supplier_id = s.id AND a.status = 'OPEN'
+        ) a_agg ON true
         WHERE s.is_active = true
-        GROUP BY s.id
         ORDER BY s.name ASC;
       `;
       const res = await client.query(query);
@@ -87,7 +98,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant, staff } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const body = await request.json();
     const data = supplierSchema.parse(body);
 

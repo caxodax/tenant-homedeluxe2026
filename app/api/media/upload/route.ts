@@ -1,88 +1,146 @@
-import { NextRequest, NextResponse } from "next/server";
-import { PutObjectCommand } from "@aws-sdk/client-s3";
-import { getR2Client, R2_BUCKET_NAME } from "@/lib/r2";
-import fs from "fs/promises";
-import path from "path";
-import sharp from "sharp";
+import { NextRequest, NextResponse } from 'next/server';
+import { PutObjectCommand } from '@aws-sdk/client-s3';
+import { getR2Client, R2_BUCKET_NAME, resolveSafeLocalPath } from '@/lib/r2';
+import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { pool } from '@/lib/db';
+import fs from 'fs/promises';
+import path from 'path';
+import sharp from 'sharp';
 
-export const dynamic = "force-dynamic";
+export const dynamic = 'force-dynamic';
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB estricto anti-OOM
 
 const ALLOWED_FOLDERS = new Set([
-  "products",
-  "categories",
-  "logos",
-  "banners",
-  "proofs",
-  "payment-proofs",
-  "branding",
-  "general",
+  'products',
+  'categories',
+  'logos',
+  'banners',
+  'proofs',
+  'payment-proofs',
+  'branding',
+  'general',
 ]);
+
+function detectImageFormat(buf: Buffer): 'jpeg' | 'png' | 'webp' | 'gif' | null {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'webp';
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'gif';
+  return null;
+}
 
 export async function POST(request: NextRequest) {
   try {
+    // S-03: Límite temprano por Content-Length antes de parsear multipart en RAM
+    const declaredLen = Number(request.headers.get('content-length') || '0');
+    if (declaredLen > MAX_UPLOAD_BYTES + 256 * 1024) {
+      return NextResponse.json(
+        { error: 'El archivo excede el tamaño máximo permitido de 5 MB.' },
+        { status: 413 }
+      );
+    }
+
     const formData = await request.formData();
-    const file = formData.get("file") as File | null;
-    const rawFolder = ((formData.get("folder") as string) || "products").trim().toLowerCase();
-    const normalizedFolder = rawFolder === "payment-proofs" ? "proofs" : rawFolder;
-    const folder = ALLOWED_FOLDERS.has(normalizedFolder) ? normalizedFolder : "general";
+    const file = formData.get('file') as File | null;
+    const rawFolder = ((formData.get('folder') as string) || 'products').trim().toLowerCase();
+    const normalizedFolder = rawFolder === 'payment-proofs' ? 'proofs' : rawFolder;
+    const folder = ALLOWED_FOLDERS.has(normalizedFolder) ? normalizedFolder : 'general';
     const rawTenantSlug =
-      (formData.get("tenantSlug") as string) || (formData.get("tenantId") as string) || "";
+      (formData.get('tenantSlug') as string) || (formData.get('tenantId') as string) || '';
     const tenantSlug = rawTenantSlug
       .trim()
       .toLowerCase()
-      .replace(/[^a-z0-9-_]/g, "");
+      .replace(/[^a-z0-9-_]/g, '');
 
     if (!tenantSlug) {
       return NextResponse.json(
-        { error: "tenantSlug es requerido para aislar el almacenamiento multimedia" },
+        { error: 'tenantSlug es requerido para aislar el almacenamiento multimedia' },
         { status: 400 }
       );
     }
 
     if (!file) {
-      return NextResponse.json({ error: "No se proporcionó ningún archivo" }, { status: 400 });
+      return NextResponse.json({ error: 'No se proporcionó ningún archivo' }, { status: 400 });
+    }
+
+    if (file.size <= 0 || file.size > MAX_UPLOAD_BYTES) {
+      return NextResponse.json(
+        { error: 'El archivo excede el tamaño máximo permitido de 5 MB.' },
+        { status: 413 }
+      );
+    }
+
+    const isProof = folder === 'proofs';
+
+    // S-03: Carpetas administrativas exigen sesión Staff; comprobantes de pago verifican comercio activo
+    if (!isProof) {
+      await requireTenantStaffApi(tenantSlug);
+    } else {
+      const tRes = await pool.query(
+        `SELECT id FROM platform.tenants WHERE slug = $1 AND status IN ('active', 'trial') LIMIT 1`,
+        [tenantSlug]
+      );
+      if (tRes.rowCount === 0) {
+        return NextResponse.json({ error: 'Comercio no encontrado o inactivo' }, { status: 404 });
+      }
     }
 
     const bytes = await file.arrayBuffer();
     const rawBuffer = Buffer.from(bytes);
 
-    // Normalizar nombre base
-    const sanitizedName = file.name.toLowerCase().replace(/[^a-z0-9.-]/g, "_");
+    // S-03: Validación criptográfica por magic bytes (prohibido SVG/HTML/ejecutables)
+    const detectedFormat = detectImageFormat(rawBuffer);
+    if (!detectedFormat || (isProof && detectedFormat === 'gif')) {
+      return NextResponse.json(
+        { error: 'Formato de imagen inválido. Solo se aceptan imágenes reales JPG, PNG o WebP.' },
+        { status: 415 }
+      );
+    }
+
+    const sanitizedName = file.name.toLowerCase().replace(/[^a-z0-9.-]/g, '_');
+    const baseName = sanitizedName.replace(/\.[^.]+$/, '') || 'asset';
     let finalBuffer: Buffer = rawBuffer;
-    let finalContentType = file.type || "application/octet-stream";
-    let filename = `${Date.now()}-${sanitizedName}`;
+    let finalContentType = `image/${detectedFormat}`;
+    let filename = `${Date.now()}-${baseName}.${detectedFormat === 'jpeg' ? 'jpg' : detectedFormat}`;
 
-    // OPTIMIZACIÓN PONITAIL ULTRA: Transcodificar y comprimir a WebP de alta eficiencia
-    if (file.type?.startsWith("image/") && !file.type.includes("svg") && !file.type.includes("gif")) {
-      try {
-        const isProof = folder === "proofs";
-        const isBanner = folder === "banners";
-        const maxDimension = isProof ? 1280 : isBanner ? 2048 : 1600;
-        const quality = isProof ? 80 : isBanner ? 92 : 85;
+    // Evitar doble/triple compresión WebP cuando el cliente ya envió un WebP optimizado (<= 512 KB)
+    const alreadyCompactWebp = detectedFormat === 'webp' && rawBuffer.length <= 512 * 1024;
+    if (detectedFormat !== 'gif' && !alreadyCompactWebp) {
+      const isBanner = folder === 'banners';
+      const maxDimension = isProof ? 1280 : isBanner ? 2048 : 1600;
+      const quality = isProof ? 80 : isBanner ? 92 : 85;
 
-        finalBuffer = await sharp(rawBuffer)
-          .rotate() // Respeta orientación EXIF de fotos móviles
-          .resize({
-            width: maxDimension,
-            height: maxDimension,
-            fit: "inside",
-            withoutEnlargement: true,
-          })
-          .webp({ quality })
-          .toBuffer();
+      finalBuffer = await sharp(rawBuffer)
+        .rotate()
+        .resize({
+          width: maxDimension,
+          height: maxDimension,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        .webp({ quality })
+        .toBuffer();
 
-        finalContentType = "image/webp";
-        const baseName = sanitizedName.replace(/\.[^.]+$/, "");
-        filename = `${Date.now()}-${baseName}.webp`;
-      } catch (sharpError) {
-        console.warn("Compresión sharp omitida, usando original:", sharpError);
-      }
+      finalContentType = 'image/webp';
+      filename = `${Date.now()}-${baseName}.webp`;
     }
 
     const storageKey = `${tenantSlug}/${folder}/${filename}`;
     const relativeUrl = `/api/media/${storageKey}`;
 
-    // 1. Subir a Cloudflare R2 con tamaño optimizado
     const s3 = getR2Client();
     let uploadedToR2 = false;
 
@@ -93,23 +151,25 @@ export async function POST(request: NextRequest) {
           Key: storageKey,
           Body: finalBuffer,
           ContentType: finalContentType,
-          CacheControl: "public, max-age=31536000, immutable",
+          CacheControl: isProof ? 'private, no-store' : 'public, max-age=31536000, immutable',
         });
 
         await s3.send(command);
         uploadedToR2 = true;
       } catch (r2Error) {
-        console.error("Error subiendo a Cloudflare R2, usando fallback local:", r2Error);
+        console.error('Error subiendo a Cloudflare R2, usando fallback local:', r2Error);
       }
     }
 
-    // 2. Fallback de persistencia local
-    try {
-      const localDir = path.resolve(process.cwd(), "public/media", tenantSlug, folder);
-      await fs.mkdir(localDir, { recursive: true });
-      await fs.writeFile(path.join(localDir, filename), finalBuffer);
-    } catch (localError) {
-      console.warn("Advertencia guardando copia local:", localError);
+    // S-03 / G-04: Solo escribir en disco local si R2 NO está disponible (y comprobantes fuera de public/)
+    if (!uploadedToR2) {
+      const localRoot = path.resolve(process.cwd(), isProof ? '.private-media' : 'public/media');
+      const targetPath = resolveSafeLocalPath(localRoot, storageKey);
+      if (!targetPath) {
+        return NextResponse.json({ error: 'Ruta de destino inválida' }, { status: 400 });
+      }
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.writeFile(targetPath, finalBuffer);
     }
 
     return NextResponse.json({
@@ -119,12 +179,15 @@ export async function POST(request: NextRequest) {
       size_bytes: finalBuffer.length,
       optimized: finalBuffer.length < rawBuffer.length,
       original_bytes: rawBuffer.length,
-      storage: uploadedToR2 ? "cloudflare_r2" : "local_filesystem",
+      storage: uploadedToR2 ? 'cloudflare_r2' : 'local_filesystem',
     });
-  } catch (error: any) {
-    console.error("Error en /api/media/upload:", error);
+  } catch (error: unknown) {
+    if (error instanceof TenantAuthError) {
+      return NextResponse.json({ error: error.message }, { status: error.statusCode });
+    }
+    console.error('Error en /api/media/upload:', error);
     return NextResponse.json(
-      { error: error.message || "Error procesando el archivo multimedia" },
+      { error: 'Error procesando el archivo multimedia' },
       { status: 500 }
     );
   }

@@ -15,7 +15,7 @@ export async function GET(
   try {
     const { slug } = await params;
     // Permiso orders para personal de cocina y meseros
-    const ctx = await requireTenantStaffApi(slug, 'orders');
+    const ctx = await requireTenantStaffApi(slug, 'orders', 'food_service');
     const storeId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'));
 
     const tickets = await getActiveKitchenTickets(ctx.tenant.db_schema_name, storeId);
@@ -40,7 +40,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant } = await requireTenantStaffApi(slug, 'pos', 'food_service');
     const body = await request.json();
 
     const parsed = FsSendToKitchenInputSchema.safeParse(body);

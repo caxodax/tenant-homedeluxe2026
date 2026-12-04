@@ -27,7 +27,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant } = await requireTenantStaffApi(slug, 'staff', 'sales_team');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const res = await client.query(`
@@ -77,7 +77,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant, staff, staffProfileId } = await requireTenantStaffApi(slug, 'staff', 'sales_team');
     const json = await request.json();
     const data = saveRepProfileSchema.parse(json);
 
@@ -121,18 +121,11 @@ export async function POST(
         data.is_active,
       ]);
 
-      // Auditoría
-      let actorUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(staff.id) ? staff.id : null;
-      if (!actorUuid) {
-        const ownerRes = await client.query(
-          `SELECT id FROM ${tenant.db_schema_name}.staff_profiles WHERE role = 'OWNER' LIMIT 1`
-        );
-        actorUuid = ownerRes.rows[0]?.id || null;
-      }
+      // Auditoría (DB-08: actor_id nullable cuando opera Super Admin, preservando actor_name)
       await client.query(`
-        INSERT INTO ${tenant.db_schema_name}.audit_logs (actor_id, actor_role, action, entity, entity_id, new_data)
-        VALUES ($1, $2, 'SALES_REP_PROFILE_UPDATE', 'sales_rep_profiles', $3, $4)
-      `, [actorUuid, staff.role, data.staff_id, JSON.stringify(data)]);
+        INSERT INTO ${tenant.db_schema_name}.audit_logs (actor_id, actor_name, actor_role, action, entity, entity_id, new_data)
+        VALUES ($1, $2, $3, 'SALES_REP_PROFILE_UPDATE', 'sales_rep_profiles', $4, $5)
+      `, [staffProfileId, staff.full_name, staff.role, data.staff_id, JSON.stringify(data)]);
 
       return NextResponse.json({ success: true });
     });

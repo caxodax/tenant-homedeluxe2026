@@ -27,6 +27,7 @@ import {
   Tag,
   DollarSign,
   Barcode as BarcodeIcon,
+  Store,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -64,6 +65,15 @@ export interface Product {
   variants?: any[];
   modifier_group_ids?: string[];
   has_recipe?: boolean;
+  price_override?: number | string | null;
+  store_is_available?: boolean;
+}
+
+interface BranchStoreItem {
+  id: string;
+  name: string;
+  code: string;
+  is_default: boolean;
 }
 
 interface TenantPlanInfo {
@@ -82,6 +92,11 @@ export default function InventoryPage() {
   const [exchangeRate, setExchangeRate] = useState<number>(0);
   const [primaryCurrency, setPrimaryCurrency] = useState<string>('USD');
   const [secondaryCurrency, setSecondaryCurrency] = useState<string>('VES');
+  const [stores, setStores] = useState<BranchStoreItem[]>([]);
+  const [selectedStoreId, setSelectedStoreId] = useState<string>('');
+  const [canSwitchStore, setCanSwitchStore] = useState<boolean>(false);
+  const [formPriceOverride, setFormPriceOverride] = useState<string>('');
+  const [formStoreIsAvailable, setFormStoreIsAvailable] = useState<boolean>(true);
   const [planInfo, setPlanInfo] = useState<TenantPlanInfo>({
     plan_name: 'PRO COMERCIAL',
     max_products: 300,
@@ -152,10 +167,12 @@ export default function InventoryPage() {
     }
   }, [slug]);
 
-  async function loadInventoryData() {
+  async function loadInventoryData(overrideStoreId?: string) {
     try {
       setLoading(true);
-      const res = await fetch(`/api/admin/${slug}/products?include_deleted=true`);
+      const targetStore = overrideStoreId ?? selectedStoreId;
+      const storeQuery = targetStore ? `&store_id=${encodeURIComponent(targetStore)}` : '';
+      const res = await fetch(`/api/admin/${slug}/products?include_deleted=true${storeQuery}`);
       const data = await res.json();
 
       if (!res.ok) {
@@ -163,6 +180,15 @@ export default function InventoryPage() {
       }
 
       setProducts(data.products || []);
+      if (Array.isArray(data.stores)) {
+        setStores(data.stores);
+      }
+      if (data.activeStoreId) {
+        setSelectedStoreId(data.activeStoreId);
+      }
+      if (typeof data.canSwitchStore === 'boolean') {
+        setCanSwitchStore(data.canSwitchStore);
+      }
 
       if (data.settings?.primary_currency) {
         setPrimaryCurrency(data.settings.primary_currency);
@@ -421,7 +447,7 @@ export default function InventoryPage() {
       const res = await fetch(`/api/admin/${slug}/products/bulk`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ products: importRows }),
+        body: JSON.stringify({ products: importRows, store_id: selectedStoreId || null }),
       });
       const data = await res.json();
 
@@ -457,6 +483,8 @@ export default function InventoryPage() {
     setFormDescription('');
     setFormIsTaxExempt(false);
     setFormImageUrl('');
+    setFormPriceOverride('');
+    setFormStoreIsAvailable(true);
     setIsDishMode(false);
     setFormStockControlMode(foodServiceData.config?.stock_control_mode || 'SIMPLE');
     setFormVariants([]);
@@ -478,6 +506,12 @@ export default function InventoryPage() {
     setFormDescription(prod.description || '');
     setFormIsTaxExempt(Boolean(prod.is_tax_exempt));
     setFormImageUrl(prod.image_url || '');
+    setFormPriceOverride(
+      prod.price_override !== null && prod.price_override !== undefined
+        ? Number(prod.price_override).toFixed(2)
+        : ''
+    );
+    setFormStoreIsAvailable(prod.store_is_available !== false);
 
     const hasVars = Boolean(prod.variants && prod.variants.length > 0);
     setIsDishMode(hasVars);
@@ -586,7 +620,16 @@ export default function InventoryPage() {
         description: formDescription.trim() || null,
         is_tax_exempt: formIsTaxExempt,
         image_url: formImageUrl || null,
+        store_id: selectedStoreId || null,
       };
+
+      if (editingProduct && stores.length > 1 && selectedStoreId) {
+        const parsedOverride = formPriceOverride.trim()
+          ? parseFloat(formPriceOverride.replace(',', '.'))
+          : null;
+        payload.price_override = parsedOverride !== null && !isNaN(parsedOverride) ? parsedOverride : null;
+        payload.store_is_available = formStoreIsAvailable;
+      }
 
       if (isDishMode) {
         payload.is_dish = true;
@@ -756,6 +799,29 @@ export default function InventoryPage() {
         </div>
 
         <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
+          {stores.length > 1 && (
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xs">
+              <Store className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <select
+                aria-label="Seleccionar sucursal"
+                value={selectedStoreId}
+                disabled={!canSwitchStore}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedStoreId(nextId);
+                  loadInventoryData(nextId);
+                }}
+                className="bg-transparent text-xs font-bold text-stone-800 dark:text-zinc-100 focus:outline-none disabled:opacity-70 cursor-pointer"
+              >
+                {stores.map((s) => (
+                  <option key={s.id} value={s.id} className="bg-white dark:bg-zinc-900">
+                    {s.name} ({s.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {exchangeRate > 0 && (
             <Link
               href={`/t/${slug}/admin/rates`}
@@ -1768,6 +1834,36 @@ export default function InventoryPage() {
                         />
                       </div>
                     </div>
+
+                    {editingProduct && stores.length > 1 && selectedStoreId && (
+                      <div className="sm:col-span-2 p-3.5 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200/70 dark:border-emerald-800/40 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-xs font-bold text-stone-700 dark:text-zinc-200 block mb-1">
+                            Precio local en {stores.find((s) => s.id === selectedStoreId)?.name || 'esta sede'} (opcional)
+                          </label>
+                          <Input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={formPriceOverride}
+                            onChange={(e) => setFormPriceOverride(e.target.value)}
+                            placeholder="Vacío = usar precio base"
+                            className="h-9 text-xs rounded-xl font-mono"
+                            disabled={isSavingProduct}
+                          />
+                        </div>
+                        <label className="flex items-center gap-2.5 self-end pb-2 cursor-pointer text-xs font-bold text-stone-700 dark:text-zinc-200">
+                          <input
+                            type="checkbox"
+                            checked={formStoreIsAvailable}
+                            onChange={(e) => setFormStoreIsAvailable(e.target.checked)}
+                            disabled={isSavingProduct}
+                            className="w-4 h-4 rounded border-stone-300 accent-emerald-600"
+                          />
+                          <span>Disponible en esta sede</span>
+                        </label>
+                      </div>
+                    )}
                   </>
                 )}
 

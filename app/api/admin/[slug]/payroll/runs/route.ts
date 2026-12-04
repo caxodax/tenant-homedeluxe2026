@@ -15,7 +15,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const query = `
@@ -66,7 +66,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     const body = await request.json();
     const { period_id } = generateRunSchema.parse(body);
@@ -74,7 +74,7 @@ export async function POST(
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const res = await client.query(
         'SELECT platform.rpc_pay_generate_run($1, $2, $3) as result',
-        [tenant.db_schema_name, period_id, staff.id]
+        [tenant.db_schema_name, period_id, staffProfileId]
       );
 
       const result = res.rows[0]?.result;

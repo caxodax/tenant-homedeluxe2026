@@ -15,7 +15,7 @@ export async function POST(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'staff');
+    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
 
     const body = await request.json();
     const { exchange_rate } = approveSchema.parse(body);
@@ -23,7 +23,7 @@ export async function POST(
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const res = await client.query(
         'SELECT platform.rpc_pay_approve_run($1, $2, $3, $4) as result',
-        [tenant.db_schema_name, id, exchange_rate, staff.id]
+        [tenant.db_schema_name, id, exchange_rate, staffProfileId]
       );
 
       const result = res.rows[0]?.result;

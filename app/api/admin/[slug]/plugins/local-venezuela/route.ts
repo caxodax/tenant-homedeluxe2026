@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertCanManageTenantPlugin,
+  requireTenantStaffApi,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
 import {
   fetchOfficialBcvRate,
@@ -19,7 +23,8 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings');
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'local_venezuela');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const format = request.nextUrl.searchParams.get('format');
 
@@ -62,32 +67,33 @@ export async function GET(
       });
     }
 
-    // 2. Información bimonetaria completa para la UI de Administración
-    const [settingsRow, historyRows, pluginConfigRes] = await Promise.all([
-      withTenantDb(schema, null, async (client) => {
-        const s = await client.query(
+    // 2. Información bimonetaria completa en una única conexión transaccional (DB-06)
+    const { settingsRow, historyRows, pluginConfigRow } = await withTenantDb(schema, null, async (client) => {
+      const [s, h, p] = await Promise.all([
+        client.query(
           `SELECT exchange_rate, secondary_currency, primary_currency, value FROM settings WHERE key = 'general' LIMIT 1`
-        );
-        return s.rows[0];
-      }),
-      withTenantDb(schema, null, async (client) => {
-        const h = await client.query(`
+        ),
+        client.query(`
           SELECT id, date_rate, rate_ves_usd, rate_eur_usd, rate_usdt, source, created_at
           FROM exchange_rate_history
           ORDER BY date_rate DESC
           LIMIT 50
-        `);
-        return h.rows;
-      }),
-      pool.query(
-        `SELECT is_active, config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela'`,
-        [tenant.id]
-      ),
-    ]);
+        `),
+        client.query(
+          `SELECT is_active, config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela'`,
+          [tenant.id]
+        ),
+      ]);
+      return {
+        settingsRow: s.rows[0],
+        historyRows: h.rows,
+        pluginConfigRow: p.rows[0] || null,
+      };
+    });
 
     const liveBcv = await fetchOfficialBcvRate();
-    const isPluginActive = Boolean(pluginConfigRes.rows[0]?.is_active);
-    const pluginConfig = pluginConfigRes.rows[0]?.config || {};
+    const isPluginActive = Boolean(pluginConfigRow?.is_active);
+    const pluginConfig = pluginConfigRow?.config || {};
     const primaryCurrency = settingsRow?.primary_currency || 'USD';
     const fallbackRate = primaryCurrency === 'EUR' ? (liveBcv.eurRate || liveBcv.usdRate) : liveBcv.usdRate;
 
@@ -168,7 +174,8 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings');
+    const ctx = await requireTenantStaffApi(slug, 'settings');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
 
     const body = await request.json();
@@ -181,6 +188,13 @@ export async function POST(
     }
 
     const payload = parsed.data;
+    if (payload.action !== 'toggle_plugin' && !ctx.activePlugins.includes('local_venezuela')) {
+      throw new TenantAuthError(
+        'El módulo "Localización Venezuela" (local_venezuela) no está activo en este comercio.',
+        403,
+        'PLUGIN_INACTIVE'
+      );
+    }
     const today = new Date().toISOString().split('T')[0];
 
     if (payload.action === 'set_base_currency') {
@@ -261,9 +275,16 @@ export async function POST(
     }
 
     if (payload.action === 'toggle_plugin') {
+      const gate = await assertCanManageTenantPlugin(ctx, 'local_venezuela', payload.active);
       await pool.query(
-        `SELECT platform.rpc_toggle_tenant_plugin($1, 'local_venezuela', $2, $3)`,
-        [tenant.id, payload.active, JSON.stringify({ igtf_enabled: true, auto_bcv_sync: true })]
+        `SELECT platform.rpc_toggle_tenant_plugin($1, 'local_venezuela', $2, $3::jsonb, $4, $5)`,
+        [
+          tenant.id,
+          gate.targetActive,
+          JSON.stringify({ igtf_enabled: true, auto_bcv_sync: true }),
+          gate.adminActorId,
+          `${ctx.staff.role}: ${ctx.staff.full_name}`,
+        ]
       );
 
       await withTenantDb(schema, null, async (client) => {
@@ -422,45 +443,5 @@ export async function POST(
     }
     console.error('[plugins/local-venezuela] POST error:', error);
     return NextResponse.json({ error: 'Error al procesar acción' }, { status: 500 });
-  }
-}
-
-export async function PATCH(
-  request: NextRequest,
-  { params }: { params: Promise<{ slug: string }> }
-) {
-  try {
-    const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'settings');
-    const body = await request.json();
-
-    const is_active = body.is_active !== undefined ? Boolean(body.is_active) : true;
-
-    // Actualizar configuración e invocar RPC canónico de plataforma
-    const res = await pool.query(
-      `SELECT platform.rpc_toggle_tenant_plugin($1, $2, $3, $4::jsonb, $5, $6) AS result`,
-      [
-        tenant.id,
-        'local_venezuela',
-        is_active,
-        JSON.stringify(body.config || {}),
-        staff.id,
-        `${staff.role}: ${staff.full_name}`,
-      ]
-    );
-
-    await invalidateTenantCache(slug);
-
-    return NextResponse.json({
-      success: true,
-      result: res.rows[0]?.result,
-      is_active,
-    });
-  } catch (error) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('[plugins/local-venezuela] PATCH error:', error);
-    return NextResponse.json({ error: 'Error interno del servidor' }, { status: 500 });
   }
 }

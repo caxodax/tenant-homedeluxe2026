@@ -6,10 +6,10 @@ import { revalidateTag } from 'next/cache';
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  // Validación de seguridad opcional si CRON_SECRET está definido en env
+  // S-02: Fail-closed obligatorio en todo entorno — requiere Bearer CRON_SECRET válido
   const authHeader = request.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET;
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}` && process.env.NODE_ENV === 'production') {
+  if (!cronSecret || cronSecret.length < 16 || authHeader !== `Bearer ${cronSecret}`) {
     return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
   }
 

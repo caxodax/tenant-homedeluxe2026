@@ -25,6 +25,7 @@ export const FoodServiceConfigSchema = z.object({
 export type FoodServiceConfig = z.infer<typeof FoodServiceConfigSchema>;
 
 export const FsZoneInputSchema = z.object({
+  store_id: z.string().uuid().nullable().optional(),
   name: z.string().min(2, 'El nombre de la zona debe tener al menos 2 caracteres').max(60),
   sort_order: z.number().int().default(0),
   is_active: z.boolean().default(true),
@@ -32,6 +33,7 @@ export const FsZoneInputSchema = z.object({
 export type FsZoneInput = z.infer<typeof FsZoneInputSchema>;
 
 export const FsTableInputSchema = z.object({
+  store_id: z.string().uuid().nullable().optional(),
   zone_id: z.string().uuid().nullable().optional(),
   label: z.string().min(1, 'El identificador de mesa es requerido').max(30),
   seats: z.number().int().min(1, 'Mínimo 1 comensal').default(4),
@@ -312,12 +314,13 @@ export function calculateTipOrServiceCharge(
  */
 export function getKdsTimeStatus(
   firedAt: string | Date | null,
-  warnMinutes = 12
+  warnMinutes = 12,
+  endedAt: string | Date | null = null
 ): { elapsedMinutes: number; level: 'NORMAL' | 'WARN' | 'DANGER' } {
   if (!firedAt) return { elapsedMinutes: 0, level: 'NORMAL' };
   const firedTime = new Date(firedAt).getTime();
-  const now = Date.now();
-  const elapsedMinutes = Math.max(0, Math.floor((now - firedTime) / 60000));
+  const endTime = endedAt ? new Date(endedAt).getTime() : Date.now();
+  const elapsedMinutes = Math.max(0, Math.floor((endTime - firedTime) / 60000));
 
   if (elapsedMinutes >= warnMinutes * 1.5) {
     return { elapsedMinutes, level: 'DANGER' };

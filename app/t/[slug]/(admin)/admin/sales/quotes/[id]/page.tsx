@@ -1,5 +1,5 @@
-import { notFound } from 'next/navigation';
-import { requireTenantStaff } from '@/lib/auth/tenant-guard';
+import { notFound, redirect } from 'next/navigation';
+import { assertCanAccessSalesQuote, requireTenantStaff, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { withTenantDb } from '@/lib/db';
 import { QuoteDetailView } from './quote-detail-view';
 
@@ -11,9 +11,9 @@ export default async function QuoteDetailPage({
   params: Promise<{ slug: string; id: string }>;
 }) {
   const { slug, id } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'orders');
+  const { tenant, staff } = await requireTenantStaff(slug, 'quotes', 'sales_team');
 
-  const { quote, items, settings } = await withTenantDb(
+  const { quote, items, settings, forbidden } = await withTenantDb(
     tenant.db_schema_name,
     null,
     async (client) => {
@@ -24,13 +24,22 @@ export default async function QuoteDetailPage({
           sp.email AS sales_rep_email,
           sp.phone AS sales_rep_phone,
           o.order_number AS converted_order_number
-        FROM ${tenant.db_schema_name}.sales_quotes q
-        LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp ON sp.id = q.sales_rep_id
-        LEFT JOIN ${tenant.db_schema_name}.orders o ON o.id = q.converted_order_id
+        FROM "${tenant.db_schema_name}".sales_quotes q
+        LEFT JOIN "${tenant.db_schema_name}".staff_profiles sp ON sp.id = q.sales_rep_id
+        LEFT JOIN "${tenant.db_schema_name}".orders o ON o.id = q.converted_order_id
         WHERE q.id = $1
       `, [id]);
 
-      if (qRes.rows.length === 0) return { quote: null, items: [], settings: null };
+      if (qRes.rows.length === 0) return { quote: null, items: [], settings: null, forbidden: false };
+
+      try {
+        await assertCanAccessSalesQuote(client, staff, qRes.rows[0].sales_rep_id, 'view');
+      } catch (err) {
+        if (err instanceof TenantAuthError) {
+          return { quote: null, items: [], settings: null, forbidden: true };
+        }
+        throw err;
+      }
 
       const itemsRes = await client.query(`
         SELECT 
@@ -53,9 +62,14 @@ export default async function QuoteDetailPage({
         quote: qRes.rows[0],
         items: itemsRes.rows,
         settings: sRes.rows[0] || null,
+        forbidden: false,
       };
     }
   );
+
+  if (forbidden) {
+    redirect(`/t/${slug}/admin/sales/quotes`);
+  }
 
   if (!quote) {
     notFound();

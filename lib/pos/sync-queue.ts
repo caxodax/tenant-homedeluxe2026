@@ -139,23 +139,43 @@ function serializeSaleForApi(sale: OfflineSale) {
     store_id: sale.store_id,
     customer_name: sale.customer_name,
     customer_phone: sale.customer_phone,
-    items: sale.items,
+    items: sale.items.map((item) => {
+      const unitPricePrimary = item.unit_price_primary ?? item.unit_price_usd ?? 0;
+      const totalPricePrimary =
+        item.total_price_primary ??
+        item.total_price_usd ??
+        Number((unitPricePrimary * item.quantity).toFixed(2));
+      return {
+        product_id: item.product_id,
+        product_name: item.product_name,
+        quantity: item.quantity,
+        unit_price_primary: unitPricePrimary,
+        total_price_primary: totalPricePrimary,
+        metadata: item.metadata,
+      };
+    }),
     subtotal_primary: subtotalPrimary,
-    subtotal_usd: subtotalPrimary,
     discount_primary: discountPrimary,
-    discount_usd: discountPrimary,
+    discounts_applied: sale.discounts_applied || [],
     tax_primary: taxPrimary,
-    tax_usd: taxPrimary,
     shipping_primary: shippingPrimary,
-    shipping_usd: shippingPrimary,
     total_primary: totalPrimary,
-    total_usd: totalPrimary,
     total_secondary: sale.total_secondary || null,
     exchange_rate_applied: sale.exchange_rate_applied,
     offline_ticket_ref: sale.offline_ticket_ref,
     is_offline_sale: true,
+    sales_rep_id: sale.sales_rep_id || null,
+    quote_id: sale.quote_id || null,
+    shift_id: sale.shift_id || null,
+    internal_notes: sale.internal_notes || null,
     payment: sale.payment,
-    cxc_data: sale.cxc_data || null,
+    cxc_data: sale.cxc_data
+      ? {
+          ...sale.cxc_data,
+          down_payment_primary:
+            sale.cxc_data.down_payment_primary ?? sale.cxc_data.down_payment_usd ?? 0,
+        }
+      : null,
     notes: sale.notes,
   };
 }

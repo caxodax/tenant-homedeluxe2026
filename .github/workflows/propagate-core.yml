@@ -36,11 +36,14 @@ jobs:
           import json, os
           manifest = json.load(open('tenants-manifest.json'))
           inp = os.environ['INPUT_TARGETS'].strip()
-          tenants = [t for t in manifest['tenants'] if t.get('enabled', True)]
-          if inp in ('manifest', 'all'):
-            repos = [t['repo'] for t in tenants]
+          all_tenants = manifest['tenants']
+          enabled_tenants = [t for t in all_tenants if t.get('enabled', True)]
+          if inp == 'all':
+            repos = [t['repo'] for t in all_tenants]
+          elif inp == 'manifest':
+            repos = [t['repo'] for t in enabled_tenants]
           else:
-            allowed = {t['repo'] for t in tenants}
+            allowed = {t['repo'] for t in all_tenants}
             repos = [r.strip() for r in inp.split(',') if r.strip()]
             unknown = [r for r in repos if r not in allowed]
             if unknown:

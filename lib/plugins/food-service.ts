@@ -76,7 +76,7 @@ export async function getZonesAndTables(tenantSchema: string, storeId?: string |
       LEFT JOIN fs_ticket_orders tko ON tko.ticket_id = tk.id
       LEFT JOIN orders o ON o.id = tko.order_id AND o.status != 'CANCELLED'
       WHERE t.is_active = true
-        ${storeId ? 'AND z.store_id = $1' : ''}
+        ${storeId ? 'AND COALESCE(t.store_id, z.store_id) = $1' : ''}
       GROUP BY t.id, z.name, tk.id, tk.covers, tk.opened_at, tk.notes, sp.full_name
       ORDER BY t.label ASC
     `,

@@ -50,7 +50,7 @@ BEGIN
     -- 3. Categorías (Comida y Adicionales Ocultos)
     INSERT INTO tenant_shopmarket.categories (name, slug, is_active, is_hidden)
     VALUES ('Gastronomía & Platos', 'gastronomia', true, false)
-    ON CONFLICT (slug) DO UPDATE SET is_active = true, is_hidden = false
+    ON CONFLICT (slug) WHERE deleted_at IS NULL DO UPDATE SET is_active = true, is_hidden = false
     RETURNING id INTO v_cat_food;
 
     IF v_cat_food IS NULL THEN
@@ -59,7 +59,7 @@ BEGIN
 
     INSERT INTO tenant_shopmarket.categories (name, slug, is_active, is_hidden)
     VALUES ('Adicionales & Toppings', 'adicionales', true, true)
-    ON CONFLICT (slug) DO UPDATE SET is_active = true, is_hidden = true
+    ON CONFLICT (slug) WHERE deleted_at IS NULL DO UPDATE SET is_active = true, is_hidden = true
     RETURNING id INTO v_cat_modifiers;
 
     IF v_cat_modifiers IS NULL THEN
@@ -72,7 +72,7 @@ BEGIN
     ) VALUES (
         'Hamburguesa Gourmet Angus MarketOS', 'hamburguesa-gourmet-angus-marketos', 'FOOD-HMB-01', v_cat_food, 8.50, 3.20, 100, true
     )
-    ON CONFLICT (sku) DO UPDATE SET is_active = true
+    ON CONFLICT (sku) WHERE deleted_at IS NULL AND sku IS NOT NULL DO UPDATE SET is_active = true
     RETURNING id INTO v_prod_burger;
 
     IF v_prod_burger IS NULL THEN
@@ -84,7 +84,7 @@ BEGIN
     ) VALUES (
         'Papas Rústicas con Queso & Tocineta', 'papas-rusticas-con-queso-tocineta', 'FOOD-PAP-01', v_cat_food, 4.00, 1.20, 100, true
     )
-    ON CONFLICT (sku) DO UPDATE SET is_active = true
+    ON CONFLICT (sku) WHERE deleted_at IS NULL AND sku IS NOT NULL DO UPDATE SET is_active = true
     RETURNING id INTO v_prod_fries;
 
     IF v_prod_fries IS NULL THEN

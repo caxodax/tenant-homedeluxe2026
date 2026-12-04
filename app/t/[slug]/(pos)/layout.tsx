@@ -1,7 +1,7 @@
 import { pool, withTenantDb } from '@/lib/db';
 import { notFound } from 'next/navigation';
 import type { Metadata } from 'next';
-import { requireTenantStaff } from '@/lib/auth/tenant-guard';
+import { requireTenantStaff, resolveOperationalStoreId } from '@/lib/auth/tenant-guard';
 import { TenantThemeInjector } from '@/components/tenant-theme-injector';
 import { PosBrandProvider } from './components/pos-brand-provider';
 import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
@@ -55,7 +55,7 @@ async function getTenantPosLayoutData(slug: string) {
         LIMIT 1
       `),
       client.query(`
-        SELECT id FROM stores WHERE is_active = true ORDER BY created_at ASC LIMIT 1
+        SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1
       `),
     ]);
     return {
@@ -85,14 +85,18 @@ export default async function PosLayout({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { staff } = await requireTenantStaff(slug, 'pos');
-  const data = await getTenantPosLayoutData(slug);
+  const ctx = await requireTenantStaff(slug, 'pos');
+  const { staff } = ctx;
+  const [data, operationalStoreId] = await Promise.all([
+    getTenantPosLayoutData(slug),
+    resolveOperationalStoreId(ctx),
+  ]);
 
   if (!data) notFound();
 
   const brandInfo = {
     business_name: data.settings?.business_name || data.tenant.name || 'Comercio',
-    store_id: data.storeId,
+    store_id: operationalStoreId || data.storeId,
     logo_url: data.settings?.logo_url || null,
     primary_color: data.settings?.primary_color || null,
     secondary_color: data.settings?.secondary_color || null,

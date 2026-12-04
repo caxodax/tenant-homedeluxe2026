@@ -10,7 +10,7 @@ export async function POST(
 ) {
   try {
     const { slug, id: receiptId } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant, staff, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const body = await request.json().catch(() => ({}));
     const supplierBillNumber = body?.supplier_bill_number || null;
 
@@ -20,7 +20,7 @@ export async function POST(
       `, [
         tenant.db_schema_name,
         receiptId,
-        staff.id,
+        staffProfileId,
         staff.role,
         supplierBillNumber,
       ]);

@@ -10,7 +10,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const { searchParams } = new URL(request.url);
 
     const yearMonth = searchParams.get('month') || new Date().toISOString().substring(0, 7); // 'YYYY-MM'

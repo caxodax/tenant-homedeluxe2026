@@ -1,19 +1,25 @@
 'use server';
 
 import { pool, withTenantDb } from '@/lib/db';
-import { fetchTenantPaymentMethods, writeTenantAuditLog } from '@/lib/payment-methods';
+import { fetchTenantPaymentMethods } from '@/lib/payment-methods';
 import { z } from 'zod';
 import { revalidatePath } from 'next/cache';
 import { invalidateTenantCache } from '@/lib/tenant';
 import { broadcastTenantOrderEvent } from '@/lib/realtime/tenant-orders-channel';
 
+const ModifierInputSchema = z.object({
+  id: z.string().uuid('ID de modificador inválido'),
+  name: z.string().optional(),
+});
+
 const CartItemSchema = z.object({
-  product_id: z.string().min(1, 'ID de producto inválido'),
+  product_id: z.string().uuid('ID de producto inválido'),
   product_name: z.string(),
   quantity: z.number().int().positive(),
-  unit_price_usd: z.number().positive(),
+  // Informativo únicamente: el servidor calcula siempre el precio autoritativo desde la BD (S-01)
+  unit_price_primary: z.number().nonnegative().optional(),
   variant_id: z.string().uuid().optional().nullable(),
-  metadata: z.record(z.string(), z.any()).optional().nullable(),
+  metadata: z.record(z.string(), z.unknown()).optional().nullable(),
 });
 
 const CheckoutSchema = z.object({
@@ -53,17 +59,17 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
       };
     }
 
-    const { 
-      slug, 
-      customer_name, 
-      customer_phone, 
-      customer_id_number, 
-      payment_method, 
+    const {
+      slug,
+      customer_name,
+      customer_phone,
+      customer_id_number,
+      payment_method,
       payment_reference,
       bank_source,
       proof_image_url,
       proof_file_hash,
-      notes, 
+      notes,
       items,
       delivery_type,
       store_id: requestedStoreId,
@@ -78,11 +84,17 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
       cash_change_primary,
     } = validated.data;
 
-    // 1. Obtener datos del tenant y plugins activos
+    // 1. Obtener datos del tenant y plugins activos (1 sola consulta plataforma)
     const tRes = await pool.query(
-      `SELECT id, name, db_schema_name, status, COALESCE(storefront_enabled, true) AS storefront_enabled
-       FROM platform.tenants WHERE slug = $1 AND status IN ('active', 'trial')`,
-      [slug]
+      `SELECT t.id, t.name, t.db_schema_name, t.status,
+              COALESCE(t.storefront_enabled, true) AS storefront_enabled,
+              COALESCE(
+                (SELECT array_agg(tp.plugin_id) FROM platform.tenant_plugins tp WHERE tp.tenant_id = t.id AND tp.is_active = true),
+                '{}'::text[]
+              ) AS active_plugins
+       FROM platform.tenants t
+       WHERE t.slug = $1 AND t.status IN ('active', 'trial')`,
+      [slug.toLowerCase().trim()]
     );
 
     if (tRes.rowCount === 0) {
@@ -96,326 +108,467 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
         error: 'La vitrina digital pública de este comercio está deshabilitada.',
       };
     }
-    const pluginsRes = await pool.query(
-      `SELECT plugin_id FROM platform.tenant_plugins WHERE tenant_id = $1 AND is_active = true`,
-      [tenant.id]
-    );
-    const activePlugins = pluginsRes.rows.map((r: { plugin_id: string }) => r.plugin_id);
 
-    // 2. Validar sucursal y método de pago habilitado en el esquema del tenant
-    const { storeId, storeAddress, selectedMethod, exchangeRate, isLocalVenezuela, igtfEnabled, taxSettings, exemptMap } = await withTenantDb(
-      tenant.db_schema_name,
-      null,
-      async (client) => {
-        const productIds = items.map((i) => i.product_id);
-        const [sRes, storeRes, methods, pluginConfigRes, pRes] = await Promise.all([
-          client.query(`SELECT address, exchange_rate, secondary_currency, value FROM settings WHERE key = 'general' LIMIT 1`),
-          requestedStoreId
-            ? client.query(`SELECT id, address FROM stores WHERE id = $1 AND is_active = true LIMIT 1`, [requestedStoreId])
-            : client.query(`SELECT id, address FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`),
-          fetchTenantPaymentMethods(client, {
-            activePlugins,
-            onlyActive: true,
-            channel: 'storefront',
-          }),
-          pool.query(
-            `SELECT config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela' AND is_active = true`,
-            [tenant.id]
-          ),
-          client.query(`SELECT id, is_tax_exempt FROM products WHERE id = ANY($1)`, [productIds]),
-        ]);
+    const activePlugins: string[] = Array.isArray(tenant.active_plugins) ? tenant.active_plugins : [];
+    const isDeliveryFleet = activePlugins.includes('delivery_fleet');
+    const isFoodService = activePlugins.includes('food_service');
+    const isLocalVenezuela = activePlugins.includes('local_venezuela');
 
-        const matched = methods.find((m) => m.code === payment_method) || null;
-        const rate = sRes.rows[0]?.exchange_rate ? Number(sRes.rows[0].exchange_rate) : 1.0;
-        const hasPlugin = activePlugins.includes('local_venezuela');
-        const igtf = Boolean(pluginConfigRes.rows[0]?.config?.igtf_enabled ?? true);
-        const taxes = sRes.rows[0]?.value?.taxes || {};
-        const exemptLookup = new Map<string, boolean>(
-          pRes.rows.map((r: { id: string; is_tax_exempt: boolean }) => [r.id, Boolean(r.is_tax_exempt)])
+    // 2. Resolver sucursal, catálogo autoritativo y crear orden en UNA sola transacción atómica
+    const txOutcome = await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      // 2.1 Resolver zona de delivery primero (incluyendo store_id asignado a la zona si aplica)
+      let shippingPrimary = 0.0;
+      let resolvedZoneId: string | null = delivery_zone_id || null;
+      let zoneStoreId: string | null = null;
+
+      if (delivery_type === 'DELIVERY' && isDeliveryFleet) {
+        if (delivery_zone_id) {
+          const zRes = await client.query(
+            `SELECT id, rate_primary, store_id FROM df_zones WHERE id = $1 AND is_active = true LIMIT 1`,
+            [delivery_zone_id]
+          );
+          if (zRes.rows[0]) {
+            shippingPrimary = Number(zRes.rows[0].rate_primary) || 0.0;
+            zoneStoreId = zRes.rows[0].store_id || null;
+          }
+        } else if (delivery_latitude != null && delivery_longitude != null) {
+          const resolved = await client.query(
+            `SELECT platform.rpc_df_resolve_zone($1, $2, $3) AS zone`,
+            [tenant.db_schema_name, delivery_latitude, delivery_longitude]
+          );
+          const z = resolved.rows[0]?.zone;
+          if (z) {
+            shippingPrimary = Number(z.rate_primary) || 0.0;
+            resolvedZoneId = z.id || null;
+            if (resolvedZoneId) {
+              const zsRes = await client.query(`SELECT store_id FROM df_zones WHERE id = $1 LIMIT 1`, [resolvedZoneId]);
+              zoneStoreId = zsRes.rows[0]?.store_id || null;
+            }
+          }
+        }
+      }
+
+      // 2.2 Resolver sede operativa efectiva (DELIVERY prioriza df_zones.store_id -> requestedStoreId -> default)
+      const candidateStoreId = (delivery_type === 'DELIVERY' && zoneStoreId) ? zoneStoreId : requestedStoreId;
+      let storeRow: { id: string; address: string | null } | null = null;
+      if (candidateStoreId) {
+        const stRes = await client.query(
+          `SELECT id, address FROM stores WHERE id = $1 AND is_active = true LIMIT 1`,
+          [candidateStoreId]
         );
+        storeRow = stRes.rows[0] || null;
+      }
+      if (!storeRow) {
+        const defRes = await client.query(
+          `SELECT id, address FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+        );
+        storeRow = defRes.rows[0] || null;
+      }
+      if (!storeRow) {
+        return { ok: false as const, error: 'No se encontró una sucursal activa para despachar el pedido' };
+      }
 
+      const storeId = storeRow.id;
+      const productIds = Array.from(new Set(items.map((i) => i.product_id)));
+      const variantIds = Array.from(
+        new Set(
+          items
+            .map((i) => i.variant_id || (typeof i.metadata?.variant_id === 'string' ? i.metadata.variant_id : null))
+            .filter((v): v is string => Boolean(v))
+        )
+      );
+      const hasRequestedModifiers = items.some(
+        (i) => Array.isArray(i.metadata?.modifiers) && (i.metadata!.modifiers as unknown[]).length > 0
+      );
+
+      if (hasRequestedModifiers && !isFoodService) {
+        return { ok: false as const, error: 'Los modificadores de producto no están habilitados en este comercio' };
+      }
+
+      // 2.3 Consultas autoritativas en la misma conexión client (cero pool.query anidados)
+      const [sRes, methods, lvPluginRes, prodRes, varRes, modRes, daily86Res] = await Promise.all([
+        client.query(
+          `SELECT address, primary_currency, secondary_currency, exchange_rate, value
+           FROM settings WHERE key = 'general' LIMIT 1`
+        ),
+        fetchTenantPaymentMethods(client, {
+          activePlugins,
+          onlyActive: true,
+          channel: 'storefront',
+        }),
+        isLocalVenezuela
+          ? client.query(
+              `SELECT config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela' AND is_active = true`,
+              [tenant.id]
+            )
+          : Promise.resolve({ rows: [] as Array<{ config?: { igtf_enabled?: boolean } }> }),
+        client.query(
+          `SELECT p.id, p.name, p.price_primary, p.is_tax_exempt, p.is_active, p.deleted_at,
+                  spo.price_override, spo.is_available AS override_available
+           FROM products p
+           LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $2
+           WHERE p.id = ANY($1::uuid[])`,
+          [productIds, storeId]
+        ),
+        variantIds.length > 0
+          ? client.query(
+              `SELECT id, product_id, name, price_adjustment_primary, is_active
+               FROM product_variants
+               WHERE id = ANY($1::uuid[])`,
+              [variantIds]
+            )
+          : Promise.resolve({ rows: [] as Array<{ id: string; product_id: string; name: string; price_adjustment_primary: string | number; is_active: boolean }> }),
+        hasRequestedModifiers
+          ? client.query(
+              `SELECT pg.product_id AS parent_product_id, opt.id AS mod_id, opt.name AS mod_name,
+                      COALESCE(opt.price_primary, 0) AS price_primary
+               FROM fs_product_groups pg
+               JOIN fs_modifier_groups mg ON mg.id = pg.group_id AND mg.is_active = true
+               JOIN fs_group_modifiers gm ON gm.group_id = mg.id
+               JOIN products opt ON opt.id = gm.product_id AND opt.is_active = true AND opt.deleted_at IS NULL
+               WHERE pg.product_id = ANY($1::uuid[])`,
+              [productIds]
+            )
+          : Promise.resolve({ rows: [] as Array<{ parent_product_id: string; mod_id: string; mod_name: string; price_primary: string | number }> }),
+        isFoodService
+          ? client.query(
+              `SELECT product_id FROM fs_daily_86
+               WHERE store_id = $1 AND service_date = CURRENT_DATE AND is_86 = true AND product_id = ANY($2::uuid[])`,
+              [storeId, productIds]
+            )
+          : Promise.resolve({ rows: [] as Array<{ product_id: string }> }),
+      ]);
+
+      const settingsRow = sRes.rows[0] || {};
+      const primaryCurrency = String(settingsRow.primary_currency || 'USD').toUpperCase();
+      const secondaryCurrency = String(settingsRow.secondary_currency || 'VES').toUpperCase();
+      const exchangeRate = settingsRow.exchange_rate ? Number(settingsRow.exchange_rate) : 1.0;
+      const storeAddress = storeRow.address || settingsRow.address || 'Sede Principal del Comercio';
+      const selectedMethod = methods.find((m) => m.code === payment_method) || null;
+
+      if (!selectedMethod) {
+        return { ok: false as const, error: 'El método de pago seleccionado no está habilitado en este comercio' };
+      }
+      if (selectedMethod.requires_reference && (!payment_reference || payment_reference.trim().length < 4)) {
         return {
-          storeId: storeRes.rows[0]?.id || null,
-          storeAddress: storeRes.rows[0]?.address || sRes.rows[0]?.address || 'Sede Principal del Comercio',
-          selectedMethod: matched,
-          exchangeRate: rate,
-          isLocalVenezuela: hasPlugin,
-          igtfEnabled: igtf,
-          taxSettings: taxes,
-          exemptMap: exemptLookup,
+          ok: false as const,
+          error: `El método "${selectedMethod.name}" requiere un número de referencia de al menos 4 caracteres.`,
         };
       }
-    );
-
-    if (!storeId) {
-      return { success: false, error: 'No se encontró una sucursal activa para despachar el pedido' };
-    }
-
-    if (!selectedMethod) {
-      return { success: false, error: 'El método de pago seleccionado no está habilitado en este comercio' };
-    }
-
-    if (selectedMethod.requires_reference && (!payment_reference || payment_reference.trim().length < 4)) {
-      return {
-        success: false,
-        error: `El método "${selectedMethod.name}" requiere un número de referencia de al menos 4 caracteres.`,
-      };
-    }
-
-    if (selectedMethod.requires_proof && !proof_image_url) {
-      return {
-        success: false,
-        error: `El método "${selectedMethod.name}" requiere adjuntar la captura del comprobante de pago.`,
-      };
-    }
-
-    // 3. Preparar payload para la RPC transaccional canónica bimonetaria
-    let subtotalExemptUsd = 0;
-    let subtotalTaxableUsd = 0;
-
-    for (const item of items) {
-      const isExempt = exemptMap.get(item.product_id) ?? false;
-      const lineTotal = item.unit_price_usd * item.quantity;
-      if (isExempt) {
-        subtotalExemptUsd += lineTotal;
-      } else {
-        subtotalTaxableUsd += lineTotal;
+      if (selectedMethod.requires_proof && !proof_image_url) {
+        return {
+          ok: false as const,
+          error: `El método "${selectedMethod.name}" requiere adjuntar la captura del comprobante de pago.`,
+        };
       }
-    }
 
-    const subtotalUsd = Number((subtotalExemptUsd + subtotalTaxableUsd).toFixed(2));
-    const taxEnabled = taxSettings.tax_enabled ?? true;
-    const taxRate = typeof taxSettings.tax_rate === 'number' ? taxSettings.tax_rate : 16.0;
-    const pricesIncludeTax = taxSettings.prices_include_tax ?? false;
-    const activeTaxRate = taxRate / 100;
-
-    let vatUsd = 0.00;
-    if (taxEnabled && activeTaxRate > 0) {
-      if (pricesIncludeTax) {
-        vatUsd = Number((subtotalTaxableUsd - subtotalTaxableUsd / (1 + activeTaxRate)).toFixed(2));
-      } else {
-        vatUsd = Number((subtotalTaxableUsd * activeTaxRate).toFixed(2));
-      }
-    }
-
-    // Régimen IGTF 3% sobre pagos en divisas en efectivo (CASH_USD / CASH_EUR) - solo si modo fiscal activo
-    const isCashForeignCurrency = selectedMethod.code === 'CASH_USD' || selectedMethod.code === 'CASH_EUR';
-    let igtfUsd = 0.00;
-    if (taxEnabled && isLocalVenezuela && isCashForeignCurrency && igtfEnabled) {
-      const baseForIgtf = pricesIncludeTax ? subtotalUsd : Number((subtotalUsd + vatUsd).toFixed(2));
-      igtfUsd = Number((baseForIgtf * 0.03).toFixed(2));
-    }
-
-    const totalTaxUsd = Number((vatUsd + igtfUsd).toFixed(2));
-    const totalUsdFinal = !taxEnabled
-      ? Number(subtotalUsd.toFixed(2))
-      : pricesIncludeTax 
-        ? Number((subtotalUsd + igtfUsd).toFixed(2)) 
-        : Number((subtotalUsd + vatUsd + igtfUsd).toFixed(2));
-
-    // Resolución de flete delivery si aplica
-    let shippingPrimary = 0.00;
-    if (delivery_type === 'DELIVERY' && activePlugins.includes('delivery_fleet')) {
-      if (delivery_zone_id) {
-        const zoneRes = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-          return client.query(`SELECT rate_primary FROM df_zones WHERE id = $1`, [delivery_zone_id]);
+      const productMap = new Map(prodRes.rows.map((r) => [String(r.id), r]));
+      const variantMap = new Map(varRes.rows.map((r) => [String(r.id), r]));
+      const modMapByParent = new Map<string, Map<string, { name: string; price_primary: number }>>();
+      for (const mr of modRes.rows) {
+        const parentId = String(mr.parent_product_id);
+        if (!modMapByParent.has(parentId)) {
+          modMapByParent.set(parentId, new Map());
+        }
+        modMapByParent.get(parentId)!.set(String(mr.mod_id), {
+          name: String(mr.mod_name),
+          price_primary: Number(mr.price_primary || 0),
         });
-        if (zoneRes.rows[0]) {
-          shippingPrimary = Number(zoneRes.rows[0].rate_primary) || 0.00;
-        }
-      } else if (delivery_latitude && delivery_longitude) {
-        const resolved = await pool.query(
-          `SELECT platform.rpc_df_resolve_zone($1, $2, $3) AS zone`,
-          [tenant.db_schema_name, delivery_latitude, delivery_longitude]
-        );
-        if (resolved.rows[0]?.zone) {
-          shippingPrimary = Number(resolved.rows[0].zone.rate_primary) || 0.00;
-        }
       }
-    }
 
-    const totalWithShippingUsd = Number((totalUsdFinal + shippingPrimary).toFixed(2));
+      // 2.4 Calcular precios unitarios y subtotales EXCLUSIVAMENTE desde la BD (S-01)
+      let subtotalExemptPrimary = 0;
+      let subtotalTaxablePrimary = 0;
 
-    let paymentCurrency = selectedMethod.currency || 'USD';
-    let paymentAmount = totalWithShippingUsd;
+      const authoritativeItems: Array<{
+        product_id: string;
+        product_name: string;
+        quantity: number;
+        variant_id?: string;
+        unit_price_primary: number;
+        total_price_primary: number;
+        metadata: Record<string, unknown>;
+      }> = [];
 
-    if (
-      selectedMethod.currency === 'VES' ||
-      (isLocalVenezuela && (selectedMethod.code === 'PAGO_MOVIL' || selectedMethod.code === 'CASH_LOCAL'))
-    ) {
-      paymentCurrency = 'VES';
-      paymentAmount = Number((totalWithShippingUsd * exchangeRate).toFixed(2));
-    } else {
-      paymentCurrency = selectedMethod.currency || 'USD';
-      paymentAmount = totalWithShippingUsd;
-    }
+      const daily86Set = new Set(daily86Res.rows.map((r) => String(r.product_id)));
 
-    const totalSecondary = isLocalVenezuela && exchangeRate > 0 ? Number((totalWithShippingUsd * exchangeRate).toFixed(2)) : null;
-    const exchangeRateApplied = isLocalVenezuela && exchangeRate > 0 ? exchangeRate : 1.0;
+      for (const item of items) {
+        const prod = productMap.get(item.product_id);
+        if (!prod || !prod.is_active || prod.deleted_at || prod.override_available === false) {
+          return {
+            ok: false as const,
+            error: `El producto "${item.product_name}" ya no se encuentra disponible en esta sucursal.`,
+          };
+        }
+        if (daily86Set.has(item.product_id)) {
+          return {
+            ok: false as const,
+            error: `El plato "${prod.name}" está agotado hoy en esta sucursal.`,
+          };
+        }
 
-    const additiveTaxUsd = !taxEnabled ? 0.00 : pricesIncludeTax ? igtfUsd : totalTaxUsd;
+        const basePricePrimary =
+          prod.price_override != null ? Number(prod.price_override) : Number(prod.price_primary || 0);
 
-    const formattedNotes = [
-      customer_id_number && customer_id_number !== 'N/A' ? `[Doc: ${customer_id_number}]` : '',
-      pricesIncludeTax && vatUsd > 0 ? `[IVA inc: $${vatUsd.toFixed(2)}]` : '',
-      delivery_reference_point ? `[Ref: ${delivery_reference_point}]` : '',
-      notes || (delivery_type === 'DELIVERY' ? 'Pedido para Delivery' : 'Pedido desde Vitrina Digital'),
-    ].filter(Boolean).join(' ');
+        const rawVariantId =
+          item.variant_id ||
+          (typeof item.metadata?.variant_id === 'string' && item.metadata.variant_id ? item.metadata.variant_id : undefined);
+        let variantAdjPrimary = 0;
+        let resolvedVariantName: string | undefined;
 
-    const orderPayload = {
-      store_id: storeId,
-      customer_name,
-      customer_phone,
-      customer_id_number,
-      delivery_type: delivery_type === 'DELIVERY' ? 'DELIVERY' : 'PICKUP',
-      delivery_address: delivery_type === 'DELIVERY' ? (delivery_address || 'Dirección de Entrega') : storeAddress,
-      subtotal_primary: subtotalUsd,
-      subtotal_usd: subtotalUsd,
-      discount_primary: 0.00,
-      discount_usd: 0.00,
-      tax_primary: additiveTaxUsd,
-      tax_usd: additiveTaxUsd,
-      shipping_primary: shippingPrimary,
-      shipping_usd: shippingPrimary,
-      total_primary: totalWithShippingUsd,
-      total_usd: totalWithShippingUsd,
-      total_secondary: totalSecondary,
-      exchange_rate_applied: exchangeRateApplied,
-      is_offline_sale: false,
-      notes: formattedNotes,
-      items: items.map((i) => ({
-        product_id: i.product_id,
-        product_name: i.product_name,
-        quantity: i.quantity,
-        variant_id: i.variant_id || (i.metadata?.variant_id as string) || undefined,
-        metadata: {
-          ...(i.metadata || {}),
-          variant_id: i.variant_id || (i.metadata?.variant_id as string) || undefined,
-          is_custom_quote: Boolean(
-            i.metadata?.is_custom_quote ||
-            (Array.isArray(i.metadata?.modifiers) && i.metadata.modifiers.length > 0)
-          ),
+        if (rawVariantId) {
+          const variant = variantMap.get(rawVariantId);
+          if (!variant || String(variant.product_id) !== item.product_id || !variant.is_active) {
+            return {
+              ok: false as const,
+              error: `La variante seleccionada para "${prod.name}" no es válida o está inactiva.`,
+            };
+          }
+          variantAdjPrimary = Number(variant.price_adjustment_primary || 0);
+          resolvedVariantName = String(variant.name);
+        }
+
+        let modifiersPrimary = 0;
+        const sanitizedModifiers: Array<{ id: string; name: string; price: number }> = [];
+        const rawMods = Array.isArray(item.metadata?.modifiers) ? item.metadata!.modifiers : [];
+
+        if (rawMods.length > 0) {
+          const seenModIds = new Set<string>();
+          const allowedMods = modMapByParent.get(item.product_id);
+          for (const rawMod of rawMods) {
+            const parsedMod = ModifierInputSchema.safeParse(rawMod);
+            if (!parsedMod.success || seenModIds.has(parsedMod.data.id)) {
+              return { ok: false as const, error: `Modificador inválido o duplicado en "${prod.name}".` };
+            }
+            const dbMod = allowedMods?.get(parsedMod.data.id);
+            if (!dbMod) {
+              return { ok: false as const, error: `El adicional seleccionado no pertenece a "${prod.name}".` };
+            }
+            seenModIds.add(parsedMod.data.id);
+            modifiersPrimary += dbMod.price_primary;
+            sanitizedModifiers.push({
+              id: parsedMod.data.id,
+              name: dbMod.name,
+              price: dbMod.price_primary,
+            });
+          }
+        }
+
+        const unitPricePrimary = Number((basePricePrimary + variantAdjPrimary + modifiersPrimary).toFixed(2));
+        const totalPricePrimary = Number((unitPricePrimary * item.quantity).toFixed(2));
+
+        if (prod.is_tax_exempt) {
+          subtotalExemptPrimary += totalPricePrimary;
+        } else {
+          subtotalTaxablePrimary += totalPricePrimary;
+        }
+
+        const prepNotes =
+          typeof item.metadata?.prep_notes === 'string' && item.metadata.prep_notes.trim()
+            ? item.metadata.prep_notes.trim().slice(0, 300)
+            : undefined;
+
+        authoritativeItems.push({
+          product_id: item.product_id,
+          product_name: resolvedVariantName ? `${prod.name} (${resolvedVariantName})` : String(prod.name),
+          quantity: item.quantity,
+          variant_id: rawVariantId,
+          unit_price_primary: unitPricePrimary,
+          total_price_primary: totalPricePrimary,
+          metadata: {
+            ...(rawVariantId ? { variant_id: rawVariantId, variant_name: resolvedVariantName } : {}),
+            ...(sanitizedModifiers.length > 0 ? { modifiers: sanitizedModifiers } : {}),
+            ...(prepNotes ? { prep_notes: prepNotes } : {}),
+          },
+        });
+      }
+
+      // 2.5 Ecuación contable e impuestos en moneda primaria (_primary) y secundaria (_secondary)
+      const subtotalPrimary = Number((subtotalExemptPrimary + subtotalTaxablePrimary).toFixed(2));
+      const taxSettings = settingsRow.value?.taxes || {};
+      const taxEnabled = taxSettings.tax_enabled ?? true;
+      const taxRate = typeof taxSettings.tax_rate === 'number' ? taxSettings.tax_rate : 16.0;
+      const pricesIncludeTax = taxSettings.prices_include_tax ?? false;
+      const activeTaxRate = taxRate / 100;
+
+      let vatPrimary = 0.0;
+      if (taxEnabled && activeTaxRate > 0) {
+        vatPrimary = pricesIncludeTax
+          ? Number((subtotalTaxablePrimary - subtotalTaxablePrimary / (1 + activeTaxRate)).toFixed(2))
+          : Number((subtotalTaxablePrimary * activeTaxRate).toFixed(2));
+      }
+
+      const igtfEnabled = Boolean(lvPluginRes.rows[0]?.config?.igtf_enabled ?? true);
+      const isCashForeignCurrency = selectedMethod.code === 'CASH_USD' || selectedMethod.code === 'CASH_EUR';
+      let igtfPrimary = 0.0;
+      if (taxEnabled && isLocalVenezuela && isCashForeignCurrency && igtfEnabled) {
+        const baseForIgtf = pricesIncludeTax ? subtotalPrimary : Number((subtotalPrimary + vatPrimary).toFixed(2));
+        igtfPrimary = Number((baseForIgtf * 0.03).toFixed(2));
+      }
+
+      const totalTaxPrimary = Number((vatPrimary + igtfPrimary).toFixed(2));
+      const totalPrimaryBeforeShipping = !taxEnabled
+        ? subtotalPrimary
+        : pricesIncludeTax
+          ? Number((subtotalPrimary + igtfPrimary).toFixed(2))
+          : Number((subtotalPrimary + vatPrimary + igtfPrimary).toFixed(2));
+
+      const totalPrimary = Number((totalPrimaryBeforeShipping + shippingPrimary).toFixed(2));
+      const additiveTaxPrimary = !taxEnabled ? 0.0 : pricesIncludeTax ? igtfPrimary : totalTaxPrimary;
+
+      const isSecondaryCurrencyPayment =
+        selectedMethod.currency === secondaryCurrency ||
+        selectedMethod.currency === 'LOCAL' ||
+        (isLocalVenezuela && (selectedMethod.code === 'PAGO_MOVIL' || selectedMethod.code === 'CASH_LOCAL'));
+
+      const paymentCurrency = isSecondaryCurrencyPayment
+        ? secondaryCurrency
+        : selectedMethod.currency || primaryCurrency;
+      const paymentAmount = isSecondaryCurrencyPayment
+        ? Number((totalPrimary * exchangeRate).toFixed(2))
+        : totalPrimary;
+
+      const totalSecondary =
+        exchangeRate > 0 && secondaryCurrency !== primaryCurrency
+          ? Number((totalPrimary * exchangeRate).toFixed(2))
+          : 0.0;
+      const exchangeRateApplied = exchangeRate > 0 ? exchangeRate : 1.0;
+
+      const needsVerification =
+        selectedMethod.requires_reference || selectedMethod.requires_proof || Boolean(proof_image_url);
+      const initialStatus = needsVerification ? 'PENDING_PAYMENT_VERIFICATION' : 'CREATED';
+      const primarySymbol = primaryCurrency === 'EUR' ? '€' : '$';
+
+      const formattedNotes = [
+        customer_id_number && customer_id_number !== 'N/A' ? `[Doc: ${customer_id_number}]` : '',
+        pricesIncludeTax && vatPrimary > 0 ? `[IVA inc: ${primarySymbol}${vatPrimary.toFixed(2)}]` : '',
+        delivery_reference_point ? `[Ref: ${delivery_reference_point}]` : '',
+        notes || (delivery_type === 'DELIVERY' ? 'Pedido para Delivery' : 'Pedido desde Vitrina Digital'),
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      const orderPayload = {
+        order_source: 'STOREFRONT',
+        initial_status: initialStatus,
+        store_id: storeId,
+        customer_name,
+        customer_phone,
+        customer_id_number,
+        delivery_type: delivery_type === 'DELIVERY' ? 'DELIVERY' : 'PICKUP',
+        delivery_address: delivery_type === 'DELIVERY' ? delivery_address || 'Dirección de Entrega' : storeAddress,
+        subtotal_primary: subtotalPrimary,
+        discount_primary: 0.0,
+        tax_primary: additiveTaxPrimary,
+        shipping_primary: shippingPrimary,
+        total_primary: totalPrimary,
+        total_secondary: totalSecondary,
+        exchange_rate_applied: exchangeRateApplied,
+        is_offline_sale: false,
+        notes: formattedNotes,
+        items: authoritativeItems,
+        payment: {
+          method: selectedMethod.code,
+          amount: paymentAmount,
+          currency: paymentCurrency,
+          reference_number: payment_reference || undefined,
+          proof_image_url: proof_image_url || undefined,
+          proof_file_hash: proof_file_hash || undefined,
+          bank_source: bank_source || undefined,
         },
-        unit_price_primary: i.unit_price_usd,
-        unit_price_usd: i.unit_price_usd,
-        total_price_primary: Number((i.unit_price_usd * i.quantity).toFixed(2)),
-        total_price_usd: Number((i.unit_price_usd * i.quantity).toFixed(2)),
-      })),
-      payment: {
-        method: selectedMethod.code,
-        amount: paymentAmount,
-        currency: paymentCurrency,
-        reference_number: payment_reference || undefined,
-        proof_image_url: proof_image_url || undefined,
-        proof_file_hash: proof_file_hash || undefined,
-        bank_source: bank_source || undefined,
-      },
-    };
-
-    // 4. Invocar la RPC canónica atómica (incluye validación antifraude si hay proof_file_hash)
-    const rpcRes = await pool.query(
-      `SELECT platform.rpc_core_create_order($1, $2::jsonb) as result`,
-      [tenant.db_schema_name, JSON.stringify(orderPayload)]
-    );
-
-    const result = rpcRes.rows[0]?.result;
-
-    if (!result || !result.success) {
-      return {
-        success: false,
-        error: result?.error || 'No se pudo crear la orden en el core transaccional',
       };
-    }
 
-    // 5. Si el método requiere comprobante o referencia, marcar orden en verificación de pago y registrar auditoría inicial
-    const needsVerification =
-      selectedMethod.requires_reference || selectedMethod.requires_proof || Boolean(proof_image_url);
-
-    await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      if (needsVerification) {
-        await client.query(
-          `UPDATE orders SET status = 'PENDING_PAYMENT_VERIFICATION', updated_at = now() WHERE id = $1`,
-          [result.order_id]
-        );
+      // 2.6 Crear orden de forma atómica en el mismo cliente transaccional
+      const rpcRes = await client.query(
+        `SELECT platform.rpc_core_create_order($1, $2::jsonb) AS result`,
+        [tenant.db_schema_name, JSON.stringify(orderPayload)]
+      );
+      const result = rpcRes.rows[0]?.result;
+      if (!result || !result.success) {
+        return {
+          ok: false as const,
+          error: result?.error || 'No se pudo crear la orden en el core transaccional',
+        };
       }
 
-      await writeTenantAuditLog(client, {
-        actorName: customer_name,
-        actorRole: 'CUSTOMER_WEB',
-        action: 'ORDER_CREATED',
-        entity: 'order',
-        entityId: result.order_id,
-        newData: {
-          order_number: result.order_number,
-          status: needsVerification ? 'PENDING_PAYMENT_VERIFICATION' : 'CREATED',
-          total_usd: result.total_usd,
-          payment_method: selectedMethod.code,
-          payment_method_name: selectedMethod.name,
-          reference_number: payment_reference || null,
-          has_proof: Boolean(proof_image_url),
-          delivery_type: delivery_type === 'DELIVERY' ? 'DELIVERY' : 'PICKUP',
-        },
-      });
+      // 2.7 Si es DELIVERY con delivery_fleet activo, crear ruta dentro de SAVEPOINT en la misma transacción
+      if (delivery_type === 'DELIVERY' && isDeliveryFleet) {
+        await client.query('SAVEPOINT sp_delivery_dispatch');
+        try {
+          await client.query(
+            `SELECT platform.rpc_df_create_dispatch($1, $2, $3::jsonb) AS dispatch`,
+            [
+              tenant.db_schema_name,
+              result.order_id,
+              JSON.stringify({
+                zone_id: resolvedZoneId,
+                delivery_address: delivery_address || storeAddress,
+                reference_point: delivery_reference_point || null,
+                customer_name,
+                customer_phone,
+                latitude: delivery_latitude ?? null,
+                longitude: delivery_longitude ?? null,
+                accuracy_m: delivery_accuracy ?? null,
+                gps_consent: delivery_gps_consent,
+                cash_tendered_primary: cash_tendered_primary ?? null,
+                cash_change_primary: cash_change_primary ?? null,
+                notes: notes || null,
+              }),
+            ]
+          );
+          await client.query('RELEASE SAVEPOINT sp_delivery_dispatch');
+        } catch (dispErr) {
+          await client.query('ROLLBACK TO SAVEPOINT sp_delivery_dispatch');
+          console.error('Error creating dispatch route:', dispErr);
+        }
+      }
+
+      return {
+        ok: true as const,
+        orderId: String(result.order_id),
+        orderNumber: String(result.order_number),
+        totalPrimary: Number(result.total_primary ?? totalPrimary),
+        primaryCurrency,
+        status: initialStatus,
+        selectedMethodName: selectedMethod.name,
+        needsVerification,
+      };
     });
 
-    // 5.1 Si es DELIVERY y el plugin delivery_fleet está activo, generar ruta de despacho
-    if (delivery_type === 'DELIVERY' && activePlugins.includes('delivery_fleet')) {
-      try {
-        await pool.query(
-          `SELECT platform.rpc_df_create_dispatch($1, $2, $3::jsonb) AS dispatch`,
-          [
-            tenant.db_schema_name,
-            result.order_id,
-            JSON.stringify({
-              zone_id: delivery_zone_id || null,
-              delivery_address: delivery_address || storeAddress,
-              reference_point: delivery_reference_point || null,
-              customer_name,
-              customer_phone,
-              latitude: delivery_latitude || null,
-              longitude: delivery_longitude || null,
-              accuracy_m: delivery_accuracy || null,
-              gps_consent: delivery_gps_consent,
-              cash_tendered_primary: cash_tendered_primary || null,
-              cash_change_primary: cash_change_primary || null,
-              notes: notes || null,
-            }),
-          ]
-        );
-      } catch (dispErr) {
-        console.error('Error creating dispatch route:', dispErr);
-      }
+    if (!txOutcome.ok) {
+      return { success: false, error: txOutcome.error };
     }
 
-    // 6. Emitir evento Realtime hacia los paneles Admin conectados
+    // 3. Emitir evento Realtime hacia los paneles Admin conectados
     await broadcastTenantOrderEvent(slug, {
       type: 'ORDER_CREATED',
-      orderId: result.order_id,
-      orderNumber: result.order_number,
-      status: needsVerification ? 'PENDING_PAYMENT_VERIFICATION' : 'CREATED',
-      totalUsd: Number(result.total_usd || subtotalUsd),
+      orderId: txOutcome.orderId,
+      orderNumber: txOutcome.orderNumber,
+      status: txOutcome.status,
+      totalPrimary: txOutcome.totalPrimary,
+      primaryCurrency: txOutcome.primaryCurrency,
       customerName: customer_name,
-      paymentMethodName: selectedMethod.name,
+      paymentMethodName: txOutcome.selectedMethodName,
       source: 'STOREFRONT',
-      needsVerification,
+      needsVerification: txOutcome.needsVerification,
       hasProof: Boolean(proof_image_url),
     });
 
-    // 7. Invalidar caches relevantes si estamos en un contexto de request Next.js
+    // 4. Invalidar caches relevantes
     invalidateTenantCache(slug, 'catalog');
     try {
       revalidatePath(`/t/${slug}/admin`);
       revalidatePath(`/t/${slug}/admin/orders`);
       revalidatePath(`/t/${slug}/admin/inventory`);
     } catch {
-      // Ignorado de forma segura cuando se invoca fuera del servidor Next.js
+      // Ignorado fuera de un request context de Next.js
     }
 
     return {
       success: true,
-      orderId: result.order_id,
-      orderNumber: result.order_number,
-      totalUsd: result.total_usd,
+      orderId: txOutcome.orderId,
+      orderNumber: txOutcome.orderNumber,
+      totalPrimary: txOutcome.totalPrimary,
     };
   } catch (error: unknown) {
     console.error('Error in createStorefrontOrder:', error);

@@ -38,7 +38,7 @@ export async function POST(
 ) {
   try {
     const { slug, id: tableId } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant, staff, staffProfileId } = await requireTenantStaffApi(slug, 'pos', 'food_service');
     const body = await request.json();
 
     const parsed = TableOrderInputSchema.safeParse(body);
@@ -55,7 +55,7 @@ export async function POST(
     const openResult = await openTable(
       tenant.db_schema_name,
       tableId,
-      staff.id,
+      staffProfileId,
       covers,
       notes || null
     );
@@ -64,23 +64,39 @@ export async function POST(
       return NextResponse.json({ error: 'No se pudo abrir o recuperar el ticket de la mesa.' }, { status: 500 });
     }
 
-    // 2. Crear orden y asociarla al ticket de mesa
-    const created = await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
-      const tableRes = await client.query(`SELECT label FROM fs_tables WHERE id = $1`, [tableId]);
-      const tableLabel = tableRes.rows[0]?.label || 'Sala';
-
-      const storeRes = await client.query(
-        `SELECT id FROM stores WHERE is_active = true ORDER BY created_at ASC LIMIT 1`
+    // 2. Crear orden atómica en la sede real de la mesa vía rpc_core_create_order (descuento de stock + recetas)
+    const created = await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      const tableRes = await client.query(
+        `SELECT t.label, COALESCE(t.store_id, z.store_id) AS store_id
+         FROM fs_tables t
+         LEFT JOIN fs_zones z ON z.id = t.zone_id
+         WHERE t.id = $1`,
+        [tableId]
       );
-      const storeId = storeRes.rows[0]?.id;
+      if ((tableRes.rowCount || 0) === 0) {
+        throw new TenantAuthError('La mesa indicada no existe.', 404);
+      }
+      const tableLabel = tableRes.rows[0]?.label || 'Sala';
+      let storeId = tableRes.rows[0]?.store_id as string | null;
+
+      if (!storeId) {
+        const storeRes = await client.query(
+          `SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+        );
+        storeId = storeRes.rows[0]?.id || null;
+      }
       if (!storeId) {
         throw new TenantAuthError('No existe una sucursal activa configurada.', 400);
       }
 
       const settingsRes = await client.query(
-        `SELECT exchange_rate FROM settings WHERE key = 'general' LIMIT 1`
+        `SELECT exchange_rate, value FROM settings WHERE key = 'general' LIMIT 1`
       );
       const exchangeRate = Math.max(Number(settingsRes.rows[0]?.exchange_rate || 1), 1);
+      const recipesEnabled = settingsRes.rows[0]?.value?.features?.recipes_enabled !== false;
+      if (!recipesEnabled) {
+        await client.query(`SELECT set_config('app.skip_recipe_consumption', 'true', true)`);
+      }
 
       const subtotal = items.reduce(
         (acc, it) => acc + Math.round(it.unit_price_primary * it.quantity * 100) / 100,
@@ -89,7 +105,6 @@ export async function POST(
       const totalPrimary = Math.round(subtotal * 100) / 100;
       const totalSecondary = Math.round(totalPrimary * exchangeRate * 100) / 100;
 
-      const orderNumber = `M${tableLabel.replace(/\s+/g, '')}-${Date.now().toString().slice(-5)}`;
       const orderNote = [
         `Mesa ${tableLabel}`,
         `Mesero: ${staff.full_name}`,
@@ -98,59 +113,62 @@ export async function POST(
         .filter(Boolean)
         .join(' · ');
 
-      const orderRes = await client.query(
-        `INSERT INTO orders (
-          order_number, store_id, customer_name, customer_phone, status,
-          delivery_type, subtotal_primary, discount_primary, tax_primary,
-          shipping_primary, total_primary, total_secondary, exchange_rate_applied,
-          is_offline_sale, seller_id, notes
-        ) VALUES (
-          $1, $2, $3, '0000000', 'PREPARING',
-          'DINE_IN', $4, 0.00, 0.00,
-          0.00, $4, $5, $6,
-          false, $7, $8
-        ) RETURNING id, order_number`,
-        [
-          orderNumber,
-          storeId,
-          customer_name?.trim() || `Mesa ${tableLabel}`,
-          totalPrimary,
-          totalSecondary,
-          exchangeRate,
-          staff.id,
-          orderNote,
-        ]
+      const orderPayload = {
+        order_source: 'DINE_IN',
+        store_id: storeId,
+        customer_name: customer_name?.trim() || `Mesa ${tableLabel}`,
+        customer_phone: '0000000000',
+        delivery_type: 'DINE_IN',
+        subtotal_primary: totalPrimary,
+        discount_primary: 0.0,
+        tax_primary: 0.0,
+        shipping_primary: 0.0,
+        total_primary: totalPrimary,
+        total_secondary: totalSecondary,
+        exchange_rate_applied: exchangeRate,
+        sales_rep_id: staffProfileId,
+        seller_id: staffProfileId,
+        notes: orderNote,
+        items: items.map((it) => {
+          const lineTotal = Math.round(it.unit_price_primary * it.quantity * 100) / 100;
+          return {
+            product_id: it.product_id,
+            product_name: it.product_name,
+            quantity: it.quantity,
+            unit_price_primary: it.unit_price_primary,
+            total_price_primary: lineTotal,
+            metadata: {
+              variant_id: it.variant_id || null,
+              modifiers: it.modifiers || [],
+              prep_notes: it.prep_notes?.trim() || null,
+              is_custom_quote: true,
+            },
+          };
+        }),
+      };
+
+      const rpcRes = await client.query(
+        `SELECT platform.rpc_core_create_order($1, $2::jsonb) AS res`,
+        [tenant.db_schema_name, JSON.stringify(orderPayload)]
       );
-      const orderId = orderRes.rows[0].id as string;
+      const ordOut = rpcRes.rows[0]?.res;
+      if (!ordOut?.success || !ordOut?.order_id) {
+        throw new Error('No se pudo registrar la comanda de mesa.');
+      }
+      const orderId = ordOut.order_id as string;
+      const orderNumber = ordOut.order_number as string;
 
+      await client.query(`UPDATE orders SET status = 'PREPARING', updated_at = now() WHERE id = $1`, [orderId]);
+
+      const oiNotesRes = await client.query(
+        `SELECT id, metadata->>'prep_notes' AS prep_notes
+         FROM order_items
+         WHERE order_id = $1 AND NULLIF(trim(COALESCE(metadata->>'prep_notes', '')), '') IS NOT NULL`,
+        [orderId]
+      );
       const prepNotesMap: Record<string, string> = {};
-
-      for (const it of items) {
-        const lineTotal = Math.round(it.unit_price_primary * it.quantity * 100) / 100;
-        const metadata = {
-          variant_id: it.variant_id || null,
-          modifiers: it.modifiers || [],
-          prep_notes: it.prep_notes || null,
-        };
-        const oiRes = await client.query(
-          `INSERT INTO order_items (
-            order_id, product_id, product_name, quantity, unit_price_primary, total_price_primary, metadata
-          ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7::jsonb
-          ) RETURNING id`,
-          [
-            orderId,
-            it.product_id,
-            it.product_name,
-            it.quantity,
-            it.unit_price_primary,
-            lineTotal,
-            JSON.stringify(metadata),
-          ]
-        );
-        if (it.prep_notes?.trim()) {
-          prepNotesMap[oiRes.rows[0].id] = it.prep_notes.trim();
-        }
+      for (const r of oiNotesRes.rows) {
+        prepNotesMap[r.id] = r.prep_notes;
       }
 
       const roundRes = await client.query(
@@ -160,11 +178,11 @@ export async function POST(
       const nextRound = Number(roundRes.rows[0]?.next_round || 1);
 
       await client.query(
-        `INSERT INTO fs_ticket_orders (ticket_id, order_id, round) VALUES ($1, $2, $3)`,
+        `INSERT INTO fs_ticket_orders (ticket_id, order_id, round) VALUES ($1, $2, $3)
+         ON CONFLICT (ticket_id, order_id) DO NOTHING`,
         [ticketId, orderId, nextRound]
       );
 
-      // Asegurar que la mesa vuelva a OCCUPIED si estaba en BILL_REQUESTED
       await client.query(
         `UPDATE fs_tables SET status = 'OCCUPIED' WHERE id = $1 AND status IN ('FREE', 'BILL_REQUESTED')`,
         [tableId]
@@ -172,7 +190,7 @@ export async function POST(
 
       return {
         orderId,
-        orderNumber: orderRes.rows[0].order_number,
+        orderNumber,
         tableLabel,
         round: nextRound,
         totalPrimary,

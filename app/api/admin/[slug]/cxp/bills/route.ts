@@ -24,7 +24,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const { searchParams } = new URL(request.url);
 
     const status = searchParams.get('status') || 'ALL';
@@ -193,7 +193,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const body = await request.json();
     const data = manualBillSchema.parse(body);
 
@@ -225,7 +225,7 @@ export async function POST(
         dueDate,
         totalAmount,
         data.notes || null,
-        staff.id,
+        staffProfileId,
       ]);
 
       return NextResponse.json({

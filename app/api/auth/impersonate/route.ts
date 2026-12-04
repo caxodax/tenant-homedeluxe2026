@@ -1,21 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { jwtVerify } from 'jose';
 import { pool, withTenantDb } from '@/lib/db';
 import {
   createSignedSessionToken,
-  getSessionSecret,
   LOGOUT_FLAG_COOKIE,
   STAFF_SESSION_COOKIE,
+  verifyImpersonationToken,
 } from '@/lib/auth/session';
 
 export const dynamic = 'force-dynamic';
-
-interface ImpersonateJwtPayload {
-  purpose?: string;
-  tenant_slug?: string;
-  admin_id?: string;
-  admin_email?: string;
-}
 
 export async function GET(request: NextRequest) {
   try {
@@ -24,23 +16,10 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Token de impersonación requerido' }, { status: 400 });
     }
 
-    const secretRaw = process.env.IMPERSONATION_SECRET || getSessionSecret();
-    const secret = new TextEncoder().encode(secretRaw);
-
-    let payload: ImpersonateJwtPayload;
-    try {
-      const verified = await jwtVerify(token, secret, { algorithms: ['HS256'] });
-      payload = verified.payload as unknown as ImpersonateJwtPayload;
-    } catch {
+    const payload = verifyImpersonationToken(token);
+    if (!payload) {
       return NextResponse.json(
         { error: 'Token de impersonación inválido o expirado' },
-        { status: 401 }
-      );
-    }
-
-    if (payload.purpose !== 'impersonate' || !payload.tenant_slug || !payload.admin_id) {
-      return NextResponse.json(
-        { error: 'Claims de token inválidos' },
         { status: 401 }
       );
     }
@@ -51,6 +30,21 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(
         { error: 'Token de impersonación emitido para otro comercio' },
         { status: 403 }
+      );
+    }
+
+    // S-05: Protección anti-replay de un solo uso mediante jti en bitácora global
+    const replayRes = await pool.query(
+      `SELECT 1
+       FROM platform.global_audit_logs
+       WHERE action = 'IMPERSONATE_TENANT' AND details->>'jti' = $1
+       LIMIT 1`,
+      [payload.jti]
+    );
+    if ((replayRes.rowCount || 0) > 0) {
+      return NextResponse.json(
+        { error: 'Este enlace de impersonación ya fue utilizado.' },
+        { status: 401 }
       );
     }
 
@@ -99,7 +93,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // 4. Registrar evento en bitácora global de auditoría
+    // 4. Registrar redención única (jti) en bitácora global de auditoría
     const ipAddress =
       request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
       request.headers.get('x-real-ip') ||
@@ -114,6 +108,7 @@ export async function GET(request: NextRequest) {
         admin.email,
         tenant.id,
         JSON.stringify({
+          jti: payload.jti,
           tenant_slug: tenant.slug,
           impersonated_email: owner.email,
           impersonated_staff_id: owner.id,
@@ -122,7 +117,7 @@ export async function GET(request: NextRequest) {
       ]
     );
 
-    // 5. Emitir cookie de sesión firmada del comercio (TTL 4h) y redirigir al Admin
+    // 5. Emitir cookie de sesión firmada del comercio (TTL 4h) y redirigir sin filtrar Referer
     const sessionToken = createSignedSessionToken(
       {
         kind: 'tenant_staff',
@@ -137,6 +132,8 @@ export async function GET(request: NextRequest) {
     );
 
     const response = NextResponse.redirect(new URL(`/t/${tenant.slug}/admin`, request.url));
+    response.headers.set('Referrer-Policy', 'no-referrer');
+    response.headers.set('Cache-Control', 'private, no-store');
     response.cookies.set(STAFF_SESSION_COOKIE, sessionToken, {
       httpOnly: true,
       sameSite: 'lax',
@@ -149,7 +146,7 @@ export async function GET(request: NextRequest) {
   } catch (error) {
     console.error('Impersonate error:', error);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error de impersonación' },
+      { error: 'Error procesando impersonación' },
       { status: 500 }
     );
   }

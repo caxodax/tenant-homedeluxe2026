@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertCanAccessSalesQuote, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -16,22 +16,21 @@ export async function POST(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'orders');
+    const { tenant, staff, staffProfileId } = await requireTenantStaffApi(slug, 'quotes', 'sales_team');
     const json = await request.json();
     const { status, reason } = statusSchema.parse(json);
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      let actorId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(staff.id) ? staff.id : null;
-      if (!actorId) {
-        const ownerRes = await client.query(
-          `SELECT id FROM ${tenant.db_schema_name}.staff_profiles WHERE role = 'OWNER' LIMIT 1`
-        );
-        actorId = ownerRes.rows[0]?.id || null;
+      const curQuote = await client.query(
+        `SELECT sales_rep_id FROM "${tenant.db_schema_name}".sales_quotes WHERE id = $1 LIMIT 1`,
+        [id]
+      );
+      if ((curQuote.rowCount || 0) > 0) {
+        await assertCanAccessSalesQuote(client, staff, curQuote.rows[0].sales_rep_id, 'edit');
       }
-
       const res = await client.query(
         `SELECT platform.rpc_st_set_quote_status($1, $2, $3, $4, $5, $6) AS result`,
-        [tenant.db_schema_name, id, status, actorId, staff.role, reason || null]
+        [tenant.db_schema_name, id, status, staffProfileId, staff.role, reason || null]
       );
       return NextResponse.json(res.rows[0]?.result);
     });

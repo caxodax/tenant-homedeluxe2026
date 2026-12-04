@@ -20,7 +20,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'pos');
+    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const body = await request.json();
     const data = applyAdvanceSchema.parse(body);
     const amountPrimary = data.amount_primary ?? data.amount_usd!;
@@ -33,7 +33,7 @@ export async function POST(
         data.advance_id,
         data.bill_id,
         amountPrimary,
-        staff.id,
+        staffProfileId,
       ]);
 
       const result = res.rows[0]?.result;

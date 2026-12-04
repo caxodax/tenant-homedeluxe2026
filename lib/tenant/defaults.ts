@@ -44,7 +44,9 @@ export function validateCriticalEnvVars(): {
     missingRequired.push('NEXT_PUBLIC_SUPABASE_ANON_KEY');
   }
 
-  if (!process.env.AUTH_SESSION_SECRET) missingRecommended.push('AUTH_SESSION_SECRET');
+  if (!process.env.AUTH_SESSION_SECRET || process.env.AUTH_SESSION_SECRET.trim().length < 32) {
+    missingRequired.push('AUTH_SESSION_SECRET');
+  }
   if (!process.env.NEXT_PUBLIC_PLATFORM_DOMAIN) {
     missingRecommended.push('NEXT_PUBLIC_PLATFORM_DOMAIN');
   }

@@ -42,12 +42,28 @@ export function getCurrentTenantSlug(): string {
   return match ? match[1] : 'default';
 }
 
+interface StoreOverlaySnapshot {
+  unavailable_product_ids?: string[];
+  excluded_product_ids?: string[];
+  daily_86_product_ids?: string[];
+  price_overrides?: Record<string, number>;
+  stock_by_product?: Record<string, number>;
+}
+
 interface CartState {
   // Carritos aislados de forma multi-tenant por comercio
   tenantCarts: Record<string, CartItem[]>;
+  tenantStores: Record<string, string>;
   activeSlug: string;
   items: CartItem[];
   setActiveSlug: (slug: string) => void;
+  syncStoreOverlay: (
+    tenantSlug: string,
+    storeId: string,
+    overlay: StoreOverlaySnapshot,
+    basePrices?: Record<string, number>,
+    enforceStoreStock?: boolean
+  ) => void;
   addItem: (item: CartItem, tenantSlug?: string) => void;
   removeItem: (itemKeyOrId: string, tenantSlug?: string) => void;
   updateQuantity: (itemKeyOrId: string, quantity: number, tenantSlug?: string) => void;
@@ -60,6 +76,7 @@ export const useCart = create<CartState>()(
   persist(
     (set, get) => ({
       tenantCarts: {},
+      tenantStores: {},
       activeSlug: typeof window !== 'undefined' ? getCurrentTenantSlug() : 'default',
       items: [],
 
@@ -70,6 +87,73 @@ export const useCart = create<CartState>()(
         set({
           activeSlug: slug,
           items: tenantItems,
+        });
+      },
+
+      syncStoreOverlay: (tenantSlug, storeId, overlay, basePrices = {}, enforceStoreStock = false) => {
+        if (!tenantSlug || !storeId) return;
+        const blocked = new Set([
+          ...(overlay.excluded_product_ids || []),
+          ...(overlay.unavailable_product_ids || []),
+          ...(overlay.daily_86_product_ids || []),
+        ]);
+        const overrides = overlay.price_overrides || {};
+        const stockMap = overlay.stock_by_product || {};
+
+        set((state) => {
+          const prevStoreId = state.tenantStores?.[tenantSlug];
+          const currentCarts = { ...(state.tenantCarts || {}) };
+          const currentItems = currentCarts[tenantSlug] || [];
+          const nextStores = { ...(state.tenantStores || {}), [tenantSlug]: storeId };
+
+          if (currentItems.length === 0) {
+            return prevStoreId === storeId ? state : { tenantStores: nextStores };
+          }
+
+          let changed = prevStoreId !== storeId;
+          const reconciled: CartItem[] = [];
+          for (const item of currentItems) {
+            if (blocked.has(item.product_id)) {
+              changed = true;
+              continue;
+            }
+            let nextPrice = item.price_usd;
+            // Revalidar precio para ítems sin variante/modificadores si cambió de sede o existe override
+            if (!item.variant_id && (!item.selected_modifiers || item.selected_modifiers.length === 0)) {
+              const targetPrice = overrides[item.product_id] ?? basePrices[item.product_id];
+              if (targetPrice !== undefined && Number(targetPrice) !== item.price_usd) {
+                nextPrice = Number(targetPrice);
+                changed = true;
+              }
+            }
+            let nextMaxStock = item.max_stock;
+            let nextQty = item.quantity;
+            if (enforceStoreStock && item.product_id in stockMap) {
+              const branchStock = Math.max(0, Math.floor(Number(stockMap[item.product_id]) || 0));
+              if (branchStock <= 0) {
+                changed = true;
+                continue;
+              }
+              if (branchStock !== nextMaxStock) {
+                nextMaxStock = branchStock;
+                nextQty = Math.min(nextQty, branchStock);
+                changed = true;
+              }
+            }
+            reconciled.push(
+              nextPrice !== item.price_usd || nextMaxStock !== item.max_stock || nextQty !== item.quantity
+                ? { ...item, price_usd: nextPrice, max_stock: nextMaxStock, quantity: nextQty }
+                : item
+            );
+          }
+
+          if (!changed) return state;
+          currentCarts[tenantSlug] = reconciled;
+          return {
+            tenantStores: nextStores,
+            tenantCarts: currentCarts,
+            items: tenantSlug === state.activeSlug ? reconciled : state.items,
+          };
         });
       },
 
@@ -209,15 +293,12 @@ export const useCart = create<CartState>()(
         if (!state) return state;
 
         if (version < 2 || !state.tenantCarts) {
+          const activeSlug = typeof window !== 'undefined' ? getCurrentTenantSlug() : 'default';
           const legacyItems: CartItem[] = Array.isArray(state.items) ? state.items : [];
           const tenantCarts: Record<string, CartItem[]> = {};
 
           for (const item of legacyItems) {
-            // Clasificación heurística de items preexistentes
-            const isMacha = /combo|burrito|nacho|churro|desnudo|bowl/i.test(
-              `${item.product_name || ''} ${item.product_slug || ''}`
-            );
-            const assignedSlug = item.tenant_slug || (isMacha ? 'machatexmex' : 'shopmarket');
+            const assignedSlug = item.tenant_slug || activeSlug;
             if (!tenantCarts[assignedSlug]) {
               tenantCarts[assignedSlug] = [];
             }
@@ -226,8 +307,6 @@ export const useCart = create<CartState>()(
               tenant_slug: assignedSlug,
             });
           }
-
-          const activeSlug = typeof window !== 'undefined' ? getCurrentTenantSlug() : 'default';
 
           return {
             ...state,
