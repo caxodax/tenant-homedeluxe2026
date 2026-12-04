@@ -36,17 +36,21 @@ function ProductCardComponent({
   priority = false,
   exchangeRate,
   primaryCurrency = 'USD',
+  viewMode = 'grid',
 }: {
   product: StorefrontProduct;
   priority?: boolean;
   exchangeRate?: number | null;
   primaryCurrency?: string;
+  viewMode?: 'grid' | 'list';
 }) {
   const [isAdded, setIsAdded] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isCustomizerOpen, setIsCustomizerOpen] = useState(false);
   const [modalQuantity, setModalQuantity] = useState(1);
   const addItem = useCart((state) => state.addItem);
+  const updateQuantity = useCart((state) => state.updateQuantity);
+  const removeItem = useCart((state) => state.removeItem);
   const cartItems = useCart((state) => state.items);
   const { isFavorite, toggleFavorite } = useFavorites();
 
@@ -60,9 +64,9 @@ function ProductCardComponent({
   const currencySymbol = primaryCurrency === 'EUR' ? '€' : '$';
   const favorited = isFavorite(product.id);
 
-  // Unidades actualmente en el carrito para respetar estrictamente el tope
-  const cartItem = cartItems.find((i) => i.product_id === product.id);
-  const inCartCount = cartItem ? cartItem.quantity : 0;
+  // Unidades actualmente en el carrito (suma todas las variantes del mismo producto)
+  const matchingCartItems = cartItems.filter((i) => i.product_id === product.id);
+  const inCartCount = matchingCartItems.reduce((sum, i) => sum + i.quantity, 0);
   const availableToAdd = Math.max(0, stock - inCartCount);
   const isMaxInCart = !isOutOfStock && inCartCount >= stock;
 
@@ -83,6 +87,18 @@ function ProductCardComponent({
     } else {
       setModalQuantity(Math.min(1, Math.max(1, availableToAdd)));
       setIsModalOpen(true);
+    }
+  }
+
+  function handleDecrement(e: React.MouseEvent) {
+    e.stopPropagation();
+    const targetItem = matchingCartItems[matchingCartItems.length - 1];
+    if (!targetItem) return;
+    const key = targetItem.item_key || targetItem.product_id;
+    if (targetItem.quantity <= 1) {
+      removeItem(key);
+    } else {
+      updateQuantity(key, targetItem.quantity - 1);
     }
   }
 
@@ -180,69 +196,182 @@ function ProductCardComponent({
     setModalQuantity(1);
   }
 
+  const quickActionControl = isOutOfStock ? null : inCartCount > 0 ? (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="h-9 rounded-full bg-white/95 dark:bg-zinc-900/95 border border-stone-200 dark:border-zinc-700 shadow-md backdrop-blur-md flex items-center gap-0.5 px-1 transition-all"
+    >
+      <button
+        type="button"
+        onClick={handleDecrement}
+        aria-label={`Restar una unidad de ${product.name}`}
+        className="w-7 h-7 rounded-full flex items-center justify-center text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 active:scale-90 transition cursor-pointer"
+      >
+        <Minus className="w-3.5 h-3.5 stroke-[2.5]" />
+      </button>
+      <span className="min-w-[1.25rem] text-center text-xs font-mono font-black text-stone-950 dark:text-white">
+        {inCartCount}
+      </span>
+      <button
+        type="button"
+        onClick={handleQuickAdd}
+        disabled={isMaxInCart}
+        aria-label={`Sumar una unidad de ${product.name}`}
+        className="w-7 h-7 rounded-full tenant-primary-bg text-white flex items-center justify-center hover:brightness-110 active:scale-90 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+      >
+        <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+      </button>
+    </div>
+  ) : (
+    <button
+      type="button"
+      onClick={handleQuickAdd}
+      aria-label={hasCustomization ? `Personalizar ${product.name}` : `Agregar ${product.name} al carrito`}
+      title={hasCustomization ? 'Elegir opciones' : 'Agregar al carrito'}
+      className={`w-9 h-9 rounded-full flex items-center justify-center shadow-md transition-all cursor-pointer active:scale-90 border ${
+        isAdded
+          ? 'bg-emerald-500 border-emerald-500 text-white scale-105'
+          : 'bg-white/95 dark:bg-zinc-900/95 hover:tenant-primary-bg text-stone-900 dark:text-white hover:text-white border-stone-200/90 dark:border-zinc-700 hover:border-transparent'
+      }`}
+    >
+      {hasCustomization ? (
+        <SlidersHorizontal className="w-4 h-4 stroke-[2.2]" />
+      ) : (
+        <Plus className="w-4 h-4 stroke-[2.6]" />
+      )}
+    </button>
+  );
+
+  const imageVisual = product.image_url ? (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={product.image_url}
+      alt={product.name}
+      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ease-out"
+      loading={priority ? 'eager' : 'lazy'}
+      fetchPriority={priority ? 'high' : 'auto'}
+      decoding="async"
+    />
+  ) : isBeverage ? (
+    <div className="w-full h-full flex flex-col items-center justify-center p-2 bg-gradient-to-br from-sky-500/10 via-stone-50 to-indigo-500/10 dark:from-sky-950/20 dark:via-zinc-900 dark:to-indigo-950/30 text-sky-700 dark:text-sky-300">
+      <GlassWater className="w-6 h-6 text-sky-600 dark:text-sky-400 stroke-[1.75]" />
+    </div>
+  ) : (
+    <div className="w-full h-full flex flex-col items-center justify-center p-2 bg-gradient-to-br from-amber-500/10 via-stone-50 to-orange-500/10 dark:from-amber-950/20 dark:via-zinc-900 dark:to-orange-950/30 text-amber-800 dark:text-amber-300">
+      <UtensilsCrossed className="w-6 h-6 text-amber-600 dark:text-amber-400 stroke-[1.75]" />
+    </div>
+  );
+
   return (
     <>
-      <div 
-        onClick={handleCardClick}
-        className={`group rounded-2xl sm:rounded-3xl border p-3.5 sm:p-4 flex flex-col justify-between transition-all duration-300 relative text-left select-none ${
-          isOutOfStock
-            ? 'bg-stone-50/80 dark:bg-zinc-900/40 border-stone-200/50 dark:border-zinc-800/40 opacity-60 grayscale-[35%] cursor-not-allowed'
-            : 'bg-white/95 dark:bg-[#15110e] border-stone-200/90 dark:border-zinc-800/80 hover:border-[var(--tenant-primary)]/50 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] hover:shadow-[0_12px_28px_-6px_rgba(179,81,30,0.12)] hover:-translate-y-1 cursor-pointer'
-        }`}
-      >
-        <div>
-          {/* Imagen del producto limpia o Placeholder Gastronómico Elegante */}
-          <div className="aspect-square w-full rounded-xl bg-stone-100 dark:bg-zinc-900 border border-stone-200/70 dark:border-zinc-800 flex items-center justify-center mb-3 relative overflow-hidden group-hover:border-stone-300 dark:group-hover:border-zinc-700 transition-colors">
-            {product.image_url ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={product.image_url}
-                alt={product.name}
-                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ease-out"
-                loading={priority ? 'eager' : 'lazy'}
-                fetchPriority={priority ? 'high' : 'auto'}
-                decoding="async"
-              />
-            ) : isBeverage ? (
-              <div className="w-full h-full flex flex-col items-center justify-center p-3 bg-gradient-to-br from-sky-500/10 via-stone-50 to-indigo-500/10 dark:from-sky-950/20 dark:via-zinc-900 dark:to-indigo-950/30 text-sky-700 dark:text-sky-300">
-                <div className="w-12 h-12 rounded-2xl bg-sky-500/10 dark:bg-sky-500/20 border border-sky-500/20 flex items-center justify-center mb-1.5 group-hover:scale-110 transition-transform duration-300 shadow-2xs">
-                  <GlassWater className="w-6 h-6 text-sky-600 dark:text-sky-400 stroke-[1.75]" />
-                </div>
-                <span className="text-[10px] font-bold text-stone-500 dark:text-zinc-400 text-center line-clamp-1">
-                  Bebida Refrescante
-                </span>
-              </div>
-            ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center p-3 bg-gradient-to-br from-amber-500/10 via-stone-50 to-orange-500/10 dark:from-amber-950/20 dark:via-zinc-900 dark:to-orange-950/30 text-amber-800 dark:text-amber-300">
-                <div className="w-12 h-12 rounded-2xl bg-amber-500/10 dark:bg-amber-500/20 border border-amber-500/20 flex items-center justify-center mb-1.5 group-hover:scale-110 transition-transform duration-300 shadow-2xs">
-                  <UtensilsCrossed className="w-6 h-6 text-amber-600 dark:text-amber-400 stroke-[1.75]" />
-                </div>
-                <span className="text-[10px] font-bold text-stone-500 dark:text-zinc-400 text-center line-clamp-1">
-                  Especialidad de la Casa
-                </span>
-              </div>
-            )}
-            
-            {/* Badge de stock (solo si está agotado o queda poco stock; NUNCA dice 'Disponible') */}
+      {viewMode === 'list' ? (
+        <div
+          onClick={handleCardClick}
+          className={`group rounded-2xl border p-3 flex items-center gap-3.5 transition-all duration-200 relative text-left select-none ${
+            isOutOfStock
+              ? 'bg-stone-50/80 dark:bg-zinc-900/40 border-stone-200/50 dark:border-zinc-800/40 opacity-60 grayscale-[35%] cursor-not-allowed'
+              : 'bg-white dark:bg-[#15110e] border-stone-200/80 dark:border-zinc-800/80 hover:border-[var(--tenant-primary)]/40 shadow-2xs hover:shadow-md cursor-pointer'
+          }`}
+        >
+          {/* Miniatura cuadrada izquierda */}
+          <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl bg-stone-100 dark:bg-zinc-900 border border-stone-200/60 dark:border-zinc-800 shrink-0 relative overflow-hidden">
+            {imageVisual}
             {isOutOfStock ? (
-              <span className="absolute top-2 left-2 text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-500 text-white shadow-xs">
+              <span className="absolute top-1.5 left-1.5 text-[9px] font-black px-1.5 py-0.5 rounded-full bg-rose-500 text-white">
+                Agotado
+              </span>
+            ) : isLowStock ? (
+              <span className="absolute top-1.5 left-1.5 text-[9px] font-extrabold px-1.5 py-0.5 rounded-full bg-amber-500 text-white">
+                {stock} uds
+              </span>
+            ) : null}
+          </div>
+
+          {/* Info central limpia */}
+          <div className="flex-1 min-w-0 space-y-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {hasCustomization && !isOutOfStock && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-stone-100 dark:bg-zinc-800 text-stone-700 dark:text-zinc-300">
+                  Opciones
+                </span>
+              )}
+              {product.category_name && (
+                <span className="text-[10px] font-semibold text-stone-400 dark:text-zinc-500 truncate">
+                  {product.category_name}
+                </span>
+              )}
+            </div>
+            <h3 className="text-sm font-bold text-stone-900 dark:text-white group-hover:tenant-primary-text line-clamp-2 leading-snug transition-colors">
+              {product.name}
+            </h3>
+            <div className="flex items-baseline gap-2 flex-wrap pt-0.5">
+              <span
+                className="text-base font-black font-mono tracking-tight"
+                style={{ color: 'var(--tenant-primary, #dc2626)' }}
+              >
+                {hasCustomization ? 'Desde ' : ''}
+                {currencySymbol}{price.toFixed(2)}
+              </span>
+              {priceBs !== null && (
+                <span className="text-[11px] font-mono font-semibold text-stone-500 dark:text-zinc-400">
+                  Bs. {priceBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Acciones derecha: Favorito + Mini Stepper */}
+          <div className="flex flex-col items-end justify-between self-stretch shrink-0 gap-2">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleFavorite(product.id);
+              }}
+              className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer active:scale-90 ${
+                favorited
+                  ? 'bg-rose-500/15 text-rose-500'
+                  : 'text-stone-400 dark:text-zinc-500 hover:text-rose-500 hover:bg-stone-100 dark:hover:bg-zinc-800'
+              }`}
+              aria-label={favorited ? 'Quitar de favoritos' : 'Añadir a favoritos'}
+            >
+              <Heart className={`w-4 h-4 ${favorited ? 'fill-rose-500 text-rose-500' : ''}`} />
+            </button>
+            {quickActionControl}
+          </div>
+        </div>
+      ) : (
+        <div
+          onClick={handleCardClick}
+          className={`group rounded-2xl sm:rounded-3xl border p-2.5 sm:p-3 flex flex-col transition-all duration-200 relative text-left select-none ${
+            isOutOfStock
+              ? 'bg-stone-50/80 dark:bg-zinc-900/40 border-stone-200/50 dark:border-zinc-800/40 opacity-60 grayscale-[35%] cursor-not-allowed'
+              : 'bg-white dark:bg-[#15110e] border-stone-200/80 dark:border-zinc-800/80 hover:border-[var(--tenant-primary)]/40 shadow-2xs hover:shadow-lg hover:-translate-y-0.5 cursor-pointer'
+          }`}
+        >
+          {/* Imagen protagonista con botón + / Mini Stepper flotante (Img 2 After) */}
+          <div className="aspect-square w-full rounded-xl sm:rounded-2xl bg-stone-100/90 dark:bg-zinc-900 flex items-center justify-center mb-2.5 relative overflow-hidden">
+            {imageVisual}
+
+            {/* Badge de stock (solo si está agotado o queda poco stock) */}
+            {isOutOfStock ? (
+              <span className="absolute top-2 left-2 text-[10px] font-black px-2.5 py-0.5 rounded-full bg-rose-500 text-white shadow-xs">
                 Agotado
               </span>
             ) : isLowStock ? (
               <span className="absolute top-2 left-2 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-500 text-white shadow-xs">
-                Últimas {stock} uds
+                Últimas {stock}
               </span>
             ) : null}
 
-            {/* Badge indicador de personalización */}
+            {/* Indicador compacto de personalización */}
             {hasCustomization && !isOutOfStock && (
-              <span className="absolute bottom-2 left-2 text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-stone-900/85 dark:bg-zinc-800/90 text-white backdrop-blur-md shadow-xs flex items-center gap-1">
-                <SlidersHorizontal className="w-2.5 h-2.5 text-orange-400" />
-                <span className="hidden xs:inline">Personalizable</span>
+              <span className="absolute bottom-2 left-2 text-[10px] font-bold px-2 py-0.5 rounded-full bg-stone-900/80 text-white backdrop-blur-md shadow-xs">
+                Opciones
               </span>
             )}
 
-            {/* Botón de Favoritos (Corazón en la esquina superior derecha) */}
+            {/* Botón Favorito (esquina superior derecha) */}
             <button
               type="button"
               onClick={(e) => {
@@ -252,7 +381,7 @@ function ProductCardComponent({
               className={`absolute top-2 right-2 z-10 w-8 h-8 rounded-full flex items-center justify-center transition-all cursor-pointer backdrop-blur-md shadow-xs active:scale-90 ${
                 favorited
                   ? 'bg-rose-500/15 border border-rose-500/40 text-rose-500'
-                  : 'bg-white/80 dark:bg-zinc-800/80 hover:bg-white border border-stone-200/60 dark:border-zinc-700/60 text-stone-400 dark:text-zinc-400 hover:text-rose-500'
+                  : 'bg-white/85 dark:bg-zinc-900/80 hover:bg-white border border-stone-200/60 dark:border-zinc-700/60 text-stone-500 dark:text-zinc-400 hover:text-rose-500'
               }`}
               aria-label={favorited ? 'Quitar de favoritos' : 'Añadir a favoritos'}
             >
@@ -262,109 +391,44 @@ function ProductCardComponent({
                 }`}
               />
             </button>
-          </div>
 
-          {/* Categoría y SKU reubicados en la sección de información con alto contraste */}
-          <div className="flex items-center gap-1.5 flex-wrap mb-1.5">
-            {product.category_name && (
-              <span 
-                className="text-[10px] font-extrabold px-2 py-0.5 rounded-md uppercase tracking-wider"
-                style={{
-                  backgroundColor: 'var(--tenant-warm-tint, rgba(252,232,200,0.3))',
-                  color: 'var(--tenant-brand-title, #4D2109)',
-                }}
-              >
-                {product.category_name}
-              </span>
-            )}
-            {product.sku && (
-              <span className="text-[10px] font-mono font-medium text-stone-400 dark:text-zinc-500">
-                {product.sku}
-              </span>
+            {/* Botón circular + / Mini Stepper - 1 + flotante (esquina inferior derecha) */}
+            {quickActionControl && (
+              <div className="absolute bottom-2 right-2 z-10">
+                {quickActionControl}
+              </div>
             )}
           </div>
 
-          {/* Título del Producto */}
-          <h3 className="text-xs sm:text-sm font-extrabold text-stone-900 dark:text-white group-hover:tenant-primary-text line-clamp-2 leading-snug transition-colors min-h-[2.25rem]">
-            {product.name}
-          </h3>
-        </div>
+          {/* Info minimalista debajo de la foto (sin SKU ni botón pesado) */}
+          <div className="px-0.5 space-y-1 flex-1 flex flex-col justify-between">
+            <h3 className="text-xs sm:text-sm font-bold text-stone-900 dark:text-white group-hover:tenant-primary-text line-clamp-2 leading-snug transition-colors">
+              {product.name}
+            </h3>
 
-        {/* Sección de Precios y Botón de Acción */}
-        <div className="mt-3 pt-2.5 border-t border-stone-100 dark:border-zinc-800/80">
-          {hasCustomization && (
-            <span className="text-[10px] font-bold text-orange-600 dark:text-orange-400 uppercase tracking-wider block mb-0.5">
-              Desde
-            </span>
-          )}
-          <div className="flex items-baseline gap-1 font-mono">
-            <span 
-              className="text-base sm:text-lg font-black tracking-tight"
-              style={{ color: 'var(--tenant-primary, #dc2626)' }}
-            >
-              {currencySymbol}{price.toFixed(2)}
-            </span>
-            <span className="text-[10px] font-bold text-stone-400 uppercase">
-              {primaryCurrency}
-            </span>
-          </div>
-
-          {priceBs !== null && (
-            <p className="text-[11px] font-mono font-bold text-stone-600 dark:text-zinc-300">
-              Bs. {priceBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-            </p>
-          )}
-
-          {/* Botón + Agregar / Agotado / Máximo en Carrito */}
-          <div className="mt-2.5">
-            {isOutOfStock ? (
-              <button
-                type="button"
-                disabled
-                className="w-full h-9 rounded-xl bg-stone-100 dark:bg-zinc-800 text-stone-400 dark:text-zinc-500 font-extrabold text-xs cursor-not-allowed text-center select-none"
-              >
-                Agotado
-              </button>
-            ) : isMaxInCart ? (
-              <button
-                type="button"
-                disabled
-                className="w-full h-9 rounded-xl bg-amber-500/10 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-500/20 font-extrabold text-xs cursor-not-allowed text-center select-none"
-                title="Ya tienes todas las existencias disponibles en tu carrito"
-              >
-                En Carrito (Máximo: {stock})
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleQuickAdd}
-                className={`w-full h-9 rounded-xl font-extrabold text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs active:scale-[0.98] ${
-                  isAdded
-                    ? 'bg-emerald-500 text-white'
-                    : 'tenant-primary-bg hover:brightness-105'
-                }`}
-              >
-                {isAdded ? (
-                  <>
-                    <ShoppingBag className="w-3.5 h-3.5" />
-                    <span>¡Agregado!</span>
-                  </>
-                ) : hasCustomization ? (
-                  <>
-                    <SlidersHorizontal className="w-3.5 h-3.5 opacity-90" />
-                    <span>Personalizar</span>
-                  </>
-                ) : (
-                  <>
-                    <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-                    <span>Agregar</span>
-                  </>
+            <div className="pt-0.5">
+              <div className="flex items-baseline gap-1 font-mono">
+                {hasCustomization && (
+                  <span className="text-[10px] font-semibold text-stone-500 dark:text-zinc-400 font-sans">
+                    Desde
+                  </span>
                 )}
-              </button>
-            )}
+                <span
+                  className="text-sm sm:text-base font-black tracking-tight"
+                  style={{ color: 'var(--tenant-primary, #dc2626)' }}
+                >
+                  {currencySymbol}{price.toFixed(2)}
+                </span>
+              </div>
+              {priceBs !== null && (
+                <p className="text-[11px] font-mono font-medium text-stone-500 dark:text-zinc-400 leading-tight">
+                  Bs. {priceBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </p>
+              )}
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {/* Modal Rápido de Detalle y Cantidad */}
       <ModalPortal

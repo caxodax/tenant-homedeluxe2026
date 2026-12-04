@@ -12,6 +12,9 @@ import {
   Sparkles,
   ChevronDown,
   LayoutGrid,
+  List,
+  SlidersHorizontal,
+  ArrowUpDown,
   ChevronLeft,
   ChevronRight,
   Heart,
@@ -73,6 +76,9 @@ export function StorefrontCatalog({
 }: StorefrontCatalogProps) {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'default' | 'price_asc' | 'price_desc' | 'name_asc'>('default');
+  const [inStockOnly, setInStockOnly] = useState(false);
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
 
   // Selector de sucursal y Overlay ligero (activo en multisede Y en monosede con food_service para fs_daily_86)
@@ -179,21 +185,20 @@ export function StorefrontCatalog({
   // Reset de página al cambiar filtros
   useEffect(() => {
     setCurrentPage(1);
-  }, [selectedCategory, isFavoritesOnly, searchQuery, pageSize]);
+  }, [selectedCategory, isFavoritesOnly, searchQuery, sortBy, inStockOnly, pageSize]);
 
-  // Filtrado reactivo en cliente (instantáneo, <1ms)
+  // Filtrado y ordenamiento reactivo en cliente (instantáneo, <1ms)
   const filteredProducts = useMemo(() => {
-    return scopedProducts.filter((product) => {
-      // 1. Filtro de Favoritos
+    const filtered = scopedProducts.filter((product) => {
       if (isFavoritesOnly && !favorites.includes(product.id)) {
         return false;
       }
-
-      // 2. Filtro de Categoría
+      if (inStockOnly && parseFloat(product.current_stock || '0') <= 0) {
+        return false;
+      }
       const matchesCategory =
         selectedCategory === 'all' || product.category_name === selectedCategory;
 
-      // 3. Filtro de Texto (Nombre o SKU)
       const query = searchQuery.trim().toLowerCase();
       const matchesSearch =
         !query ||
@@ -203,7 +208,18 @@ export function StorefrontCatalog({
 
       return matchesCategory && matchesSearch;
     });
-  }, [scopedProducts, selectedCategory, isFavoritesOnly, searchQuery, favorites]);
+
+    if (sortBy === 'price_asc') {
+      return [...filtered].sort((a, b) => parseFloat(a.price_usd || '0') - parseFloat(b.price_usd || '0'));
+    }
+    if (sortBy === 'price_desc') {
+      return [...filtered].sort((a, b) => parseFloat(b.price_usd || '0') - parseFloat(a.price_usd || '0'));
+    }
+    if (sortBy === 'name_asc') {
+      return [...filtered].sort((a, b) => a.name.localeCompare(b.name, 'es'));
+    }
+    return filtered;
+  }, [scopedProducts, selectedCategory, isFavoritesOnly, inStockOnly, searchQuery, sortBy, favorites]);
 
   // Cálculo de paginación
   const totalProducts = filteredProducts.length;
@@ -299,16 +315,26 @@ export function StorefrontCatalog({
         </section>
       )}
 
-      {/* BARRA STICKY FIJA AL HACER SCROLL (Buscador + Selector de Categorías Estilo Brand Capsule) */}
+      {/* BARRA STICKY FIJA AL HACER SCROLL (Buscador + Filtros con Paleta de Marca del Comercio) */}
       <div 
         id="catalog-filters-sticky"
-        className="sticky top-[70px] z-30 bg-white/95 dark:bg-[#121214]/95 backdrop-blur-md py-3 px-2 sm:px-4 -mx-2 sm:-mx-4 border-b border-stone-200/90 dark:border-zinc-800 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.06)] space-y-2.5 transition-colors"
+        className="sticky top-[70px] z-30 rounded-2xl sm:rounded-3xl backdrop-blur-md p-3 sm:p-4 border shadow-[0_8px_28px_-10px_rgba(0,0,0,0.08)] space-y-2.5 transition-colors"
+        style={{
+          backgroundColor: 'color-mix(in srgb, var(--tenant-card-bg, #ffffff) 94%, var(--tenant-accent, #fce8c8) 6%)',
+          borderColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 18%, var(--tenant-card-border, rgba(0,0,0,0.08)))',
+        }}
       >
         {/* Selector de Sucursal en Vitrina (Solo Multisede) */}
         {stores.length > 1 && (
-          <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-stone-100/90 dark:bg-zinc-900 border border-stone-200/80 dark:border-zinc-800 text-xs">
-            <span className="flex items-center gap-1.5 font-semibold text-stone-600 dark:text-zinc-400 shrink-0">
-              <MapPin className="w-3.5 h-3.5 text-primary" />
+          <div
+            className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border text-xs"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 6%, var(--tenant-card-bg, #ffffff))',
+              borderColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 18%, transparent)',
+            }}
+          >
+            <span className="flex items-center gap-1.5 font-semibold text-stone-600 dark:text-zinc-300 shrink-0">
+              <MapPin className="w-3.5 h-3.5 tenant-primary-text" />
               Sucursal:
             </span>
             <select
@@ -325,101 +351,200 @@ export function StorefrontCatalog({
           </div>
         )}
 
-        {/* Buscador reactivo principal */}
-        <div className="relative w-full">
-          <Search 
-            className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 transition-colors" 
-            style={{ color: 'var(--tenant-primary, #ea580c)' }}
-          />
+        {/* Buscador reactivo pill con identidad visual de marca (Img 3 After + Paleta del Comercio) */}
+        <div className="relative w-full group">
+          <span
+            aria-hidden="true"
+            className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full flex items-center justify-center shadow-xs pointer-events-none transition-transform duration-200 group-focus-within:scale-105"
+            style={{
+              backgroundColor: 'var(--tenant-primary, #dc2626)',
+              color: 'var(--tenant-contrast, #ffffff)',
+            }}
+          >
+            <Search className="w-3.5 h-3.5" />
+          </span>
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Buscar productos en el catálogo..."
-            className="w-full h-11 pl-10 pr-10 rounded-2xl bg-white dark:bg-zinc-900 border border-stone-300/90 dark:border-zinc-700 text-stone-900 dark:text-white placeholder:text-stone-400 dark:placeholder:text-zinc-500 text-xs sm:text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[var(--tenant-primary)]/25 focus:border-[var(--tenant-primary)] hover:border-[var(--tenant-primary)]/40 transition-all shadow-xs"
+            placeholder={`Buscar en ${businessName}...`}
+            className="w-full h-12 pl-12 pr-11 rounded-full border text-stone-900 dark:text-white placeholder:text-stone-500/80 dark:placeholder:text-zinc-400 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[var(--tenant-primary)]/25 focus:border-[var(--tenant-primary)] transition-all bg-[color-mix(in_srgb,var(--tenant-primary)_7%,var(--tenant-card-bg))] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] hover:border-[color-mix(in_srgb,var(--tenant-primary)_40%,transparent)] focus:bg-[var(--tenant-card-bg)]"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery('')}
-              className="absolute right-3.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-stone-200 dark:bg-zinc-700 text-stone-600 dark:text-zinc-300 flex items-center justify-center text-xs cursor-pointer hover:bg-stone-300 dark:hover:bg-zinc-600 transition"
+              aria-label="Limpiar búsqueda"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition hover:brightness-95"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 16%, transparent)',
+                color: 'var(--tenant-primary, #dc2626)',
+              }}
             >
-              <X className="w-3 h-3" />
+              <X className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
 
-        {/* Botón Disparador del Selector de Categorías (Estilo Brand Capsule con Elevación) */}
-        <div className="flex items-center justify-between gap-2">
+        {/* Barra de Chips Horizontales de Filtros y Orden (Img 4 After + Paleta del Comercio) */}
+        <div className="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {/* Botón Modal Categorías (híbrido para comercios con muchas categorías) */}
           <button
             type="button"
             onClick={() => setIsCategoryModalOpen(true)}
-            className="flex-1 group flex items-center justify-between p-1.5 pr-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-stone-300/90 dark:border-zinc-700 hover:border-[var(--tenant-primary)] dark:hover:border-[var(--tenant-primary)] shadow-xs transition-all cursor-pointer select-none active:scale-[0.99]"
+            className={`h-9 px-3.5 rounded-full border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer active:scale-[0.98] ${
+              selectedCategory !== 'all'
+                ? 'tenant-primary-bg border-transparent shadow-xs'
+                : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] text-stone-800 dark:text-zinc-200 hover:border-[var(--tenant-primary)] hover:text-[var(--tenant-primary)]'
+            }`}
           >
-            <div className="flex items-center gap-2.5 min-w-0">
-              {/* Badge icónico con el color primario del comercio */}
-              <div 
-                className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0 shadow-2xs transition-transform group-hover:scale-105"
-                style={{
-                  backgroundColor: 'var(--tenant-primary, #ea580c)',
-                  color: 'var(--tenant-contrast, #ffffff)',
-                }}
-              >
-                <LayoutGrid className="w-4 h-4" />
-              </div>
-
-              {/* Etiqueta y chip de categoría activa */}
-              <div className="flex items-center gap-2 truncate">
-                <span className="text-stone-500 dark:text-zinc-400 uppercase font-mono text-[10px] font-bold tracking-wider shrink-0 hidden sm:inline">
-                  CATEGORÍAS:
-                </span>
-                <span 
-                  className="px-2.5 py-1 rounded-lg text-xs font-black tracking-tight truncate border"
-                  style={{
-                    backgroundColor: 'var(--tenant-warm-tint, rgba(252,232,200,0.35))',
-                    color: 'var(--tenant-brand-title, #4D2109)',
-                    borderColor: 'var(--tenant-primary, #ea580c)33',
-                  }}
-                >
-                  {isFavoritesOnly ? 'Solo Mis Favoritos' : selectedCategory === 'all' ? 'Todas las categorías' : selectedCategory}
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0 ml-2">
-              <span 
-                className="text-[11px] font-mono font-black px-2 py-0.5 rounded-full border border-stone-200 dark:border-zinc-700 bg-stone-100 dark:bg-zinc-800 text-stone-800 dark:text-zinc-200"
-              >
-                {totalProducts}
-              </span>
-              <ChevronDown className="w-4 h-4 text-stone-400 group-hover:text-[var(--tenant-primary)] group-hover:translate-y-0.5 transition-all" />
-            </div>
+            <SlidersHorizontal className={`w-3.5 h-3.5 ${selectedCategory === 'all' ? 'tenant-primary-text' : ''}`} />
+            <span>{selectedCategory === 'all' ? 'Categorías' : selectedCategory}</span>
+            <ChevronDown className="w-3.5 h-3.5 opacity-75" />
           </button>
 
-          {/* Botón de Acceso Rápido a Favoritos en Barra */}
+          {/* Chip Ordenar */}
+          <div className="relative shrink-0">
+            <ArrowUpDown
+              className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none ${
+                sortBy !== 'default' ? 'text-[var(--tenant-contrast)]' : 'tenant-primary-text'
+              }`}
+            />
+            <select
+              aria-label="Ordenar productos"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'default' | 'price_asc' | 'price_desc' | 'name_asc')}
+              className={`h-9 pl-8 pr-7 rounded-full border text-xs font-bold appearance-none cursor-pointer focus:outline-none transition ${
+                sortBy !== 'default'
+                  ? 'tenant-primary-bg border-transparent shadow-xs'
+                  : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] text-stone-800 dark:text-zinc-200 hover:border-[var(--tenant-primary)]'
+              }`}
+            >
+              <option value="default" className="bg-white dark:bg-zinc-900 text-stone-900 dark:text-white">Ordenar</option>
+              <option value="price_asc" className="bg-white dark:bg-zinc-900 text-stone-900 dark:text-white">Menor precio</option>
+              <option value="price_desc" className="bg-white dark:bg-zinc-900 text-stone-900 dark:text-white">Mayor precio</option>
+              <option value="name_asc" className="bg-white dark:bg-zinc-900 text-stone-900 dark:text-white">Nombre A–Z</option>
+            </select>
+            <ChevronDown
+              className={`w-3.5 h-3.5 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none ${
+                sortBy !== 'default' ? 'text-[var(--tenant-contrast)] opacity-85' : 'opacity-60'
+              }`}
+            />
+          </div>
+
+          {/* Chip En Stock */}
+          <button
+            type="button"
+            onClick={() => setInStockOnly((v) => !v)}
+            className={`h-9 px-3.5 rounded-full border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer active:scale-[0.98] ${
+              inStockOnly
+                ? 'tenant-secondary-surface border-transparent shadow-xs'
+                : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] text-stone-700 dark:text-zinc-300 hover:border-[var(--tenant-primary)] hover:text-[var(--tenant-primary)]'
+            }`}
+          >
+            <span>En stock</span>
+          </button>
+
+          {/* Chip Favoritos */}
           <button
             type="button"
             onClick={() => setIsFavoritesOnly(!isFavoritesOnly)}
-            className={`h-11 px-3 sm:px-3.5 rounded-2xl border flex items-center gap-1.5 text-xs font-bold transition-all cursor-pointer shadow-xs active:scale-[0.98] ${
+            className={`h-9 px-3.5 rounded-full border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer active:scale-[0.98] ${
               isFavoritesOnly
-                ? 'bg-rose-500 text-white border-rose-500 ring-2 ring-rose-500/20'
-                : 'bg-white dark:bg-zinc-900 border-stone-300/90 dark:border-zinc-700 text-stone-700 dark:text-zinc-300 hover:text-rose-500 hover:border-rose-300'
+                ? 'bg-rose-500 text-white border-rose-500 shadow-xs'
+                : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] text-stone-700 dark:text-zinc-300 hover:text-rose-500 hover:border-rose-300'
             }`}
             title="Filtrar por favoritos"
           >
-            <Heart className={`w-3.5 h-3.5 ${isFavoritesOnly ? 'fill-white' : ''}`} />
-            <span className="hidden sm:inline">Favoritos</span>
-            <span className="font-mono text-[11px] font-black">{favoritesCount}</span>
+            <Heart className={`w-3.5 h-3.5 ${isFavoritesOnly ? 'fill-white' : 'text-rose-500/80'}`} />
+            <span>Favoritos</span>
+            {favoritesCount > 0 && <span className="font-mono text-[11px]">{favoritesCount}</span>}
           </button>
+
+          {/* Chips rápidos de categorías (cambio en 1 toque) */}
+          {categories.slice(0, 8).map((cat) => {
+            const active = selectedCategory === cat.name && !isFavoritesOnly;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => {
+                  setIsFavoritesOnly(false);
+                  setSelectedCategory(active ? 'all' : cat.name);
+                }}
+                className={`h-9 px-3.5 rounded-full border text-xs font-bold shrink-0 transition cursor-pointer active:scale-[0.98] ${
+                  active
+                    ? 'tenant-primary-bg border-transparent shadow-xs'
+                    : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_18%,transparent)] text-stone-700 dark:text-zinc-300 hover:border-[var(--tenant-primary)] hover:text-[var(--tenant-primary)]'
+                }`}
+              >
+                {cat.name}
+              </button>
+            );
+          })}
         </div>
 
-        {/* Línea sutil de anclaje de marca */}
-        <div 
-          className="h-[2px] w-full -mb-3 opacity-70"
-          style={{
-            background: 'linear-gradient(90deg, var(--tenant-primary, #ea580c) 0%, var(--tenant-primary, #ea580c) 30%, transparent 90%)',
-          }}
-        />
+        {/* Sub-barra minimalista: conteo limpio + Toggle Cuadrícula / Lista (Img 4 After) */}
+        <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
+          <div className="flex items-center gap-2 text-stone-500 dark:text-zinc-400 font-semibold">
+            <span>
+              <strong className="font-extrabold tenant-brand-heading">{totalProducts}</strong>{' '}
+              {totalProducts === 1 ? 'resultado' : 'resultados'}
+            </span>
+            {(selectedCategory !== 'all' || isFavoritesOnly || inStockOnly || sortBy !== 'default' || searchQuery) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedCategory('all');
+                  setIsFavoritesOnly(false);
+                  setInStockOnly(false);
+                  setSortBy('default');
+                  setSearchQuery('');
+                }}
+                className="text-[11px] font-bold tenant-primary-text hover:underline cursor-pointer"
+              >
+                · Limpiar
+              </button>
+            )}
+          </div>
+
+          <div
+            className="inline-flex items-center rounded-xl p-0.5 border"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 8%, var(--tenant-card-bg, #ffffff))',
+              borderColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 20%, transparent)',
+            }}
+            role="group"
+            aria-label="Cambiar vista del catálogo"
+          >
+            <button
+              type="button"
+              onClick={() => setViewMode('grid')}
+              aria-label="Vista en cuadrícula"
+              aria-pressed={viewMode === 'grid'}
+              className={`p-1.5 rounded-lg transition cursor-pointer ${
+                viewMode === 'grid'
+                  ? 'tenant-primary-bg shadow-2xs'
+                  : 'text-stone-500 dark:text-zinc-400 hover:text-[var(--tenant-primary)]'
+              }`}
+            >
+              <LayoutGrid className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('list')}
+              aria-label="Vista en lista"
+              aria-pressed={viewMode === 'list'}
+              className={`p-1.5 rounded-lg transition cursor-pointer ${
+                viewMode === 'list'
+                  ? 'tenant-primary-bg shadow-2xs'
+                  : 'text-stone-500 dark:text-zinc-400 hover:text-[var(--tenant-primary)]'
+              }`}
+            >
+              <List className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Grid de Productos (2 Columnas en móvil, 3 en tablet, 4 en desktop) */}
@@ -462,13 +587,15 @@ export function StorefrontCatalog({
                 ? 'Presiona el corazón en cualquier producto para guardarlo en tu lista.'
                 : 'Intenta con otro término de búsqueda o selecciona otra categoría.'}
             </p>
-            {(selectedCategory !== 'all' || isFavoritesOnly || searchQuery) && (
+            {(selectedCategory !== 'all' || isFavoritesOnly || inStockOnly || sortBy !== 'default' || searchQuery) && (
               <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => {
                     setSelectedCategory('all');
                     setIsFavoritesOnly(false);
+                    setInStockOnly(false);
+                    setSortBy('default');
                     setSearchQuery('');
                   }}
                   className="px-4 py-2 rounded-xl tenant-primary-bg text-white text-xs font-bold shadow-xs cursor-pointer"
@@ -491,7 +618,13 @@ export function StorefrontCatalog({
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5 animate-in fade-in duration-200">
+          <div
+            className={
+              viewMode === 'list'
+                ? 'grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4 animate-in fade-in duration-200'
+                : 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5 animate-in fade-in duration-200'
+            }
+          >
             {paginatedProducts.map((product, idx) => (
               <ProductCard
                 key={product.id}
@@ -499,6 +632,7 @@ export function StorefrontCatalog({
                 priority={idx < 4}
                 exchangeRate={exchangeRate}
                 primaryCurrency={primaryCurrency}
+                viewMode={viewMode}
               />
             ))}
           </div>

@@ -1,13 +1,13 @@
 'use client';
 
-import { useState, useEffect, useTransition } from 'react';
+import { useState, useEffect, useRef, useTransition } from 'react';
 import { useCart } from '@/lib/cart/cart-store';
 import { useHasMounted } from '@/lib/cart/use-cart-hydrated';
 import { createStorefrontOrder } from '@/app/actions/storefront/create-order';
 import { useRouter } from 'next/navigation';
 import { 
   Store, Banknote, CreditCard, ShieldCheck, 
-  ArrowLeft, CheckCircle2, AlertCircle, ShoppingBag,
+  ArrowLeft, ArrowRight, CheckCircle2, AlertCircle, ShoppingBag,
   UploadCloud, Loader2, X, Copy, Check, Building2, FileCheck2,
   Bike, MapPin, Navigation, Compass, RefreshCw, HelpCircle
 } from 'lucide-react';
@@ -60,6 +60,40 @@ async function computeSha256Hex(file: File): Promise<string> {
     .join('');
 }
 
+function formatPhoneMask(raw: string, isVe: boolean): string {
+  if (isVe) {
+    let digits = raw.replace(/\D/g, '');
+    if (digits.startsWith('58') && digits.length > 10) {
+      digits = `0${digits.slice(2)}`;
+    }
+    digits = digits.slice(0, 11);
+    if (digits.length === 0) return '';
+    if (digits.length <= 4) return `(${digits}`;
+    if (digits.length <= 7) return `(${digits.slice(0, 4)}) ${digits.slice(4)}`;
+    return `(${digits.slice(0, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
+  }
+  const hasPlus = raw.trim().startsWith('+');
+  const digits = raw.replace(/\D/g, '').slice(0, 15);
+  if (!digits) return hasPlus ? '+' : '';
+  const grouped = digits.replace(/(\d{1,3})(\d{0,3})(\d{0,4})(\d{0,5})/, (_, a, b, c, d) =>
+    [a, b, c, d].filter(Boolean).join(' ')
+  );
+  return hasPlus ? `+${grouped}` : grouped;
+}
+
+function formatFiscalIdMask(raw: string, idType: string): string {
+  if (idType === 'P') {
+    return raw.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16);
+  }
+  const digits = raw.replace(/\D/g, '').slice(0, 10);
+  if (!digits) return '';
+  return digits.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
+function formatReferenceMask(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9-]/g, '').toUpperCase().slice(0, 24);
+}
+
 export function CheckoutForm({
   slug,
   storeName,
@@ -79,6 +113,9 @@ export function CheckoutForm({
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  const [currentStep, setCurrentStep] = useState<1 | 2 | 3 | 4>(1);
+  const [maxReachedStep, setMaxReachedStep] = useState<1 | 2 | 3 | 4>(1);
+  const stepperRef = useRef<HTMLDivElement>(null);
 
   const hasMounted = useHasMounted();
   const items = useCart((state) => state.items);
@@ -298,50 +335,101 @@ export function CheckoutForm({
     }
   }
 
+  const cleanIdNumber = idType === 'P' ? idNumber.trim() : idNumber.replace(/\D/g, '');
+  const resolvedFiscalId = isLocalVenezuela
+    ? cleanIdNumber
+      ? `${idType}-${cleanIdNumber}`
+      : customerIdNumber.trim()
+    : customerIdNumber.trim();
+
+  function validateStep(step: 1 | 2 | 3): string | null {
+    if (step === 1) {
+      if (!customerName.trim()) {
+        return 'Por favor indica tu nombre completo.';
+      }
+      if (!customerPhone.trim()) {
+        return 'Por favor indica tu número de teléfono / WhatsApp.';
+      }
+      if (isLocalVenezuela) {
+        const cleanPhone = customerPhone.replace(/\D/g, '');
+        if (cleanPhone.length >= 10 && !isValidVenezuelanMobile(customerPhone)) {
+          return 'El teléfono debe tener formato venezolano válido (0414, 0424, 0412, etc.).';
+        }
+        if (resolvedFiscalId && idType !== 'P' && !isValidCedulaOrRif(resolvedFiscalId)) {
+          return 'El documento de identidad debe tener entre 6 y 9 dígitos numéricos válidos.';
+        }
+      }
+      return null;
+    }
+
+    if (step === 2) {
+      if (deliveryType === 'DELIVERY' && !deliveryAddress.trim()) {
+        return 'Por favor indica tu dirección de entrega exacta para el servicio de delivery.';
+      }
+      return null;
+    }
+
+    if (selectedMethodObj?.requires_reference && !paymentReference.trim()) {
+      return `Debes ingresar el número de referencia para ${selectedMethodObj.name}.`;
+    }
+    if ((selectedMethodObj?.requires_proof || isPagoMovil) && !proofUrl) {
+      return `Debes adjuntar la captura del comprobante para ${selectedMethodObj?.name || 'este pago'}.`;
+    }
+    return null;
+  }
+
+  function scrollToStepper() {
+    if (typeof window === 'undefined') return;
+    stepperRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function goToStep(target: 1 | 2 | 3 | 4) {
+    setError(null);
+    if (target < currentStep) {
+      setCurrentStep(target);
+      scrollToStepper();
+      return;
+    }
+    for (let s = currentStep; s < target; s++) {
+      const stepErr = validateStep(s as 1 | 2 | 3);
+      if (stepErr) {
+        setCurrentStep(s as 1 | 2 | 3);
+        setError(stepErr);
+        scrollToStepper();
+        return;
+      }
+    }
+    setCurrentStep(target);
+    setMaxReachedStep((prev) => (target > prev ? target : prev));
+    scrollToStepper();
+  }
+
+  function handleNextStep() {
+    if (currentStep < 4) {
+      goToStep((currentStep + 1) as 2 | 3 | 4);
+    }
+  }
+
+  function handlePrevStep() {
+    if (currentStep > 1) {
+      setError(null);
+      setCurrentStep((currentStep - 1) as 1 | 2 | 3);
+      scrollToStepper();
+    }
+  }
+
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
 
-    if (!customerName.trim()) {
-      setError('Por favor indica tu nombre completo.');
-      return;
-    }
-    if (!customerPhone.trim()) {
-      setError('Por favor indica tu número de teléfono / WhatsApp.');
-      return;
-    }
-
-    const resolvedFiscalId = isLocalVenezuela
-      ? idNumber.trim()
-        ? `${idType}-${idNumber.trim()}`
-        : customerIdNumber.trim()
-      : customerIdNumber.trim();
-
-    if (isLocalVenezuela) {
-      const cleanPhone = customerPhone.replace(/\D/g, '');
-      if (cleanPhone.length >= 10 && !isValidVenezuelanMobile(customerPhone)) {
-        setError('El teléfono debe tener formato venezolano válido (0414, 0424, 0412, etc.).');
+    for (const stepNum of [1, 2, 3] as const) {
+      const stepErr = validateStep(stepNum);
+      if (stepErr) {
+        setCurrentStep(stepNum);
+        setError(stepErr);
+        scrollToStepper();
         return;
       }
-      if (resolvedFiscalId && idType !== 'P' && !isValidCedulaOrRif(resolvedFiscalId)) {
-        setError('El documento de identidad debe tener entre 6 y 9 dígitos numéricos válidos.');
-        return;
-      }
-    }
-
-    if (selectedMethodObj?.requires_reference && !paymentReference.trim()) {
-      setError(`Debes ingresar el número de referencia para ${selectedMethodObj.name}.`);
-      return;
-    }
-
-    if ((selectedMethodObj?.requires_proof || isPagoMovil) && !proofUrl) {
-      setError(`Debes adjuntar la captura del comprobante para ${selectedMethodObj?.name || 'este pago'}.`);
-      return;
-    }
-
-    if (deliveryType === 'DELIVERY' && !deliveryAddress.trim()) {
-      setError('Por favor indica tu dirección de entrega exacta para el servicio de delivery.');
-      return;
     }
 
     startTransition(async () => {
@@ -393,8 +481,15 @@ export function CheckoutForm({
     });
   }
 
+  const wizardSteps: Array<{ id: 1 | 2 | 3 | 4; label: string; mobileOnly?: boolean }> = [
+    { id: 1, label: 'Contacto' },
+    { id: 2, label: 'Entrega' },
+    { id: 3, label: 'Pago' },
+    { id: 4, label: 'Confirmar', mobileOnly: true },
+  ];
+
   return (
-    <form onSubmit={handleSubmit} className="space-y-6 pb-20">
+    <form onSubmit={handleSubmit} noValidate className="space-y-6 pb-20">
       <div className="flex items-center gap-3 pb-4 border-b border-slate-200 dark:border-zinc-800">
         <Link
           href={`/t/${slug}/cart`}
@@ -412,6 +507,71 @@ export function CheckoutForm({
         </div>
       </div>
 
+      {/* Indicador de Progreso por Pasos (3 pasos en Desktop + Resumen lateral / 4 pasos en Móvil) */}
+      <div
+        ref={stepperRef}
+        className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 shadow-xs"
+      >
+        <div className="flex items-center justify-between gap-1 sm:gap-2">
+          {wizardSteps.map((step, idx) => {
+            const isActive = currentStep === step.id;
+            const isCompleted = step.id < currentStep || (step.id <= maxReachedStep && step.id !== currentStep && step.id < 4);
+            const isReachable = step.id <= maxReachedStep + 1;
+            const connectorDone = step.id < currentStep || step.id < maxReachedStep;
+
+            return (
+              <div
+                key={step.id}
+                className={`flex items-center ${idx < wizardSteps.length - 1 ? 'flex-1' : ''} ${
+                  step.mobileOnly ? 'lg:hidden' : ''
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => goToStep(step.id)}
+                  disabled={!isReachable}
+                  className="group flex flex-col items-center gap-1.5 shrink-0 cursor-pointer disabled:cursor-not-allowed focus:outline-none"
+                  aria-current={isActive ? 'step' : undefined}
+                >
+                  <span
+                    className={`w-9 h-9 rounded-full font-extrabold text-xs flex items-center justify-center transition-all ${
+                      isCompleted
+                        ? 'bg-lime-500 text-black shadow-xs'
+                        : isActive
+                          ? 'bg-slate-950 dark:bg-lime-500 text-white dark:text-black ring-4 ring-lime-500/25 shadow-sm'
+                          : isReachable
+                            ? 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 border border-slate-300 dark:border-zinc-700 group-hover:border-lime-500'
+                            : 'bg-slate-100 dark:bg-zinc-900 text-slate-400 dark:text-zinc-600 border border-slate-200 dark:border-zinc-800'
+                    }`}
+                  >
+                    {isCompleted ? <Check className="w-4 h-4 stroke-[3]" /> : step.id}
+                  </span>
+                  <span
+                    className={`text-[11px] font-bold tracking-tight transition-colors ${
+                      isActive
+                        ? 'text-slate-950 dark:text-white'
+                        : isCompleted
+                          ? 'text-lime-700 dark:text-lime-400'
+                          : 'text-slate-500 dark:text-zinc-500'
+                    }`}
+                  >
+                    {step.label}
+                  </span>
+                </button>
+
+                {idx < wizardSteps.length - 1 && (
+                  <div
+                    className={`h-0.5 flex-1 mx-1.5 sm:mx-3 -mt-5 rounded-full transition-colors ${
+                      wizardSteps[idx + 1]?.mobileOnly ? 'lg:hidden' : ''
+                    } ${connectorDone ? 'bg-lime-500' : 'bg-slate-200 dark:bg-zinc-800'}`}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
       {error && (
         <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 text-red-800 dark:text-red-300 text-sm font-semibold flex items-center gap-2.5">
           <AlertCircle className="w-5 h-5 shrink-0" />
@@ -420,11 +580,12 @@ export function CheckoutForm({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        {/* Formulario de Datos (8 cols) */}
-        <div className="lg:col-span-7 xl:col-span-8 space-y-6">
+        {/* Formulario por Pasos (7-8 cols en desktop; oculto en paso 4 móvil) */}
+        <div className={`${currentStep === 4 ? 'hidden lg:block' : 'block'} lg:col-span-7 xl:col-span-8 space-y-6`}>
           {/* SECCIÓN 1: DATOS DEL COMPRADOR */}
-          <div className="p-6 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 space-y-4 shadow-sm">
-            <div className="flex items-center gap-2.5 pb-2 border-b border-slate-100 dark:border-zinc-800/80">
+          {currentStep === 1 && (
+          <div className="p-5 sm:p-6 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 space-y-6 shadow-sm animate-in fade-in slide-in-from-right-2 duration-150">
+            <div className="flex items-center gap-2.5 pb-3 border-b border-slate-100 dark:border-zinc-800/80">
               <span className="w-6 h-6 rounded-full bg-lime-500 text-black font-extrabold text-xs flex items-center justify-center">
                 1
               </span>
@@ -433,45 +594,52 @@ export function CheckoutForm({
               </h2>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-6">
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
                   Nombre y Apellido *
                 </label>
                 <input
                   type="text"
                   required
+                  autoComplete="name"
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
-                  placeholder="Ej. Juan Pérez"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-medium text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                  placeholder="Ej. María González"
+                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm font-medium text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
                   Teléfono / WhatsApp *
                 </label>
                 <input
                   type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
                   required
                   value={customerPhone}
-                  onChange={(e) => setCustomerPhone(e.target.value)}
-                  placeholder={isLocalVenezuela ? '04121234567' : '+1 555 123 4567'}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-medium text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                  onChange={(e) => setCustomerPhone(formatPhoneMask(e.target.value, Boolean(isLocalVenezuela)))}
+                  placeholder={isLocalVenezuela ? '(0414) 000-0000' : '(+__) ___ ___ ____'}
+                  className="w-full h-11 px-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm font-mono font-medium text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                 />
               </div>
 
               {isLocalVenezuela ? (
-                <div className="space-y-1.5 sm:col-span-2">
-                  <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
-                    Tipo de Persona & Cédula / RIF (Emisión Fiscal)
+                <div className="space-y-2 sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
+                    Cédula / RIF (Opcional · Emisión Fiscal)
                   </label>
                   <div className="flex gap-2 w-full max-w-full">
                     <select
                       value={idType}
-                      onChange={(e) => setIdType(e.target.value as any)}
-                      className="w-28 sm:w-36 shrink-0 px-2 sm:px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-bold text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                      onChange={(e) => {
+                        const nextType = e.target.value as 'V' | 'E' | 'J' | 'G' | 'P';
+                        setIdType(nextType);
+                        setIdNumber((prev) => formatFiscalIdMask(prev, nextType));
+                      }}
+                      className="w-28 sm:w-36 h-11 shrink-0 px-2 sm:px-3 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-bold text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                     >
                       <option value="V">V - Natural</option>
                       <option value="E">E - Extranjero</option>
@@ -483,21 +651,15 @@ export function CheckoutForm({
                       type="text"
                       inputMode={idType === 'P' ? 'text' : 'numeric'}
                       value={idNumber}
-                      onChange={(e) => {
-                        const val = idType === 'P' ? e.target.value.toUpperCase() : e.target.value.replace(/\D/g, '');
-                        setIdNumber(val);
-                      }}
-                      placeholder={idType === 'J' ? 'Ej. 301234567' : 'Ej. 18456123'}
-                      className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-bold text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                      onChange={(e) => setIdNumber(formatFiscalIdMask(e.target.value, idType))}
+                      placeholder={idType === 'J' ? '30.123.456-7' : idType === 'P' ? 'AB1234567' : '18.456.123'}
+                      className="flex-1 min-w-0 h-11 px-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm font-mono font-bold text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                     />
                   </div>
-                  <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                    Selecciona tu condición fiscal e ingresa tu número sin puntos ni guiones.
-                  </p>
                 </div>
               ) : (
-                <div className="space-y-1.5 sm:col-span-2">
-                  <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+                <div className="space-y-2 sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
                     Documento de Identidad / NIF (Opcional)
                   </label>
                   <input
@@ -505,15 +667,28 @@ export function CheckoutForm({
                     value={customerIdNumber}
                     onChange={(e) => setCustomerIdNumber(e.target.value)}
                     placeholder="ID / Tax ID"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-medium text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                    className="w-full h-11 px-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm font-medium text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                   />
                 </div>
               )}
             </div>
+
+            <div className="flex items-center justify-end mt-8 pt-6 border-t border-slate-100 dark:border-zinc-800/80">
+              <button
+                type="button"
+                onClick={handleNextStep}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-lime-500 hover:bg-lime-600 text-black font-extrabold text-sm shadow-xs transition cursor-pointer active:scale-[0.99]"
+              >
+                <span>Siguiente: Entrega</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
           </div>
+          )}
 
           {/* SECCIÓN 2: TIPO DE ENTREGA (PICK-UP vs DELIVERY) */}
-          <div className="p-6 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 space-y-4 shadow-sm">
+          {currentStep === 2 && (
+          <div className="p-6 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 space-y-4 shadow-sm animate-in fade-in slide-in-from-right-2 duration-150">
             <div className="flex items-center gap-2.5 pb-2 border-b border-slate-100 dark:border-zinc-800/80">
               <span className="w-6 h-6 rounded-full bg-lime-500 text-black font-extrabold text-xs flex items-center justify-center">
                 2
@@ -703,8 +878,8 @@ export function CheckoutForm({
                 )}
 
                 {/* Dirección Exacta */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+                <div className="space-y-2 pt-2">
+                  <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
                     Dirección de Entrega Exacta *
                   </label>
                   <input
@@ -712,43 +887,64 @@ export function CheckoutForm({
                     required={deliveryType === 'DELIVERY'}
                     value={deliveryAddress}
                     onChange={(e) => setDeliveryAddress(e.target.value)}
-                    placeholder="Calle, avenida, edificio / casa, número de piso o apartamento..."
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-medium text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                    placeholder="Calle, avenida, edificio / casa, piso o apartamento"
+                    className="w-full h-11 px-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm font-medium text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                   />
                 </div>
 
                 {/* Punto de Referencia */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+                <div className="space-y-2 pt-2">
+                  <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
                     Punto de Referencia (Opcional)
                   </label>
                   <input
                     type="text"
                     value={deliveryReferencePoint}
                     onChange={(e) => setDeliveryReferencePoint(e.target.value)}
-                    placeholder="Ej. Frente a la panadería, portón blanco rejas negras..."
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-medium text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                    placeholder="Ej. Frente a la panadería, portón blanco..."
+                    className="w-full h-11 px-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm font-medium text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                   />
                 </div>
               </div>
             )}
 
-            <div className="space-y-1.5 pt-2">
-              <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
-                Instrucciones o Notas adicionales para el pedido
+            <div className="space-y-2 pt-3">
+              <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
+                Instrucciones o Notas adicionales (Opcional)
               </label>
               <textarea
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Observaciones de empaque o entrega..."
                 rows={2}
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
               />
             </div>
+
+            <div className="flex items-center justify-between gap-3 mt-8 pt-6 border-t border-slate-100 dark:border-zinc-800/80">
+              <button
+                type="button"
+                onClick={handlePrevStep}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-800 dark:text-zinc-200 font-bold text-sm transition cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Anterior</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleNextStep}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-lime-500 hover:bg-lime-600 text-black font-extrabold text-sm shadow-xs transition cursor-pointer active:scale-[0.99]"
+              >
+                <span>Siguiente: Pago</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
           </div>
+          )}
 
           {/* SECCIÓN 3: MÉTODO DE PAGO */}
-          <div className="p-6 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 space-y-4 shadow-sm">
+          {(currentStep === 3 || currentStep === 4) && (
+          <div className="p-6 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 space-y-4 shadow-sm animate-in fade-in slide-in-from-right-2 duration-150">
             <div className="flex items-center gap-2.5 pb-2 border-b border-slate-100 dark:border-zinc-800/80">
               <span className="w-6 h-6 rounded-full bg-lime-500 text-black font-extrabold text-xs flex items-center justify-center">
                 3
@@ -964,20 +1160,21 @@ export function CheckoutForm({
 
             {/* Formulario de Referencia y Comprobante */}
             {showProofSection && (
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="p-4 sm:p-5 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-6">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-6">
                   {selectedMethodObj?.requires_reference && (
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+                    <div className="space-y-2">
+                      <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
                         Número de Referencia Bancaria *
                       </label>
                       <input
                         type="text"
+                        inputMode="numeric"
                         required
                         value={paymentReference}
-                        onChange={(e) => setPaymentReference(e.target.value)}
-                        placeholder="Últimos dígitos o referencia completa"
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-mono font-bold text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                        onChange={(e) => setPaymentReference(formatReferenceMask(e.target.value))}
+                        placeholder="00123456"
+                        className="w-full h-11 px-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm font-mono font-bold tracking-wider text-slate-950 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                       />
                     </div>
                   )}
@@ -987,14 +1184,14 @@ export function CheckoutForm({
                     (isPagoMovil ||
                       selectedMethodObj.currency === 'VES' ||
                       selectedMethodObj.currency === 'LOCAL') && (
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+                    <div className="space-y-2">
+                      <label className="block text-xs font-bold text-slate-800 dark:text-zinc-200">
                         Banco Emisor
                       </label>
                       <select
                         value={bankSource}
                         onChange={(e) => setBankSource(e.target.value)}
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-xs font-medium text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                        className="w-full h-11 px-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-800 text-sm font-medium text-slate-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
                       >
                         <option value="">Selecciona tu banco...</option>
                         {VENEZUELAN_BANKS.map((b) => (
@@ -1072,19 +1269,88 @@ export function CheckoutForm({
                 )}
               </div>
             )}
+
+            <div className="flex items-center justify-between gap-3 mt-8 pt-6 border-t border-slate-100 dark:border-zinc-800/80">
+              <button
+                type="button"
+                onClick={handlePrevStep}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-800 dark:text-zinc-200 font-bold text-sm transition cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Anterior</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleNextStep}
+                disabled={isUploadingProof}
+                className="lg:hidden flex-1 inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-lime-500 hover:bg-lime-600 disabled:opacity-50 text-black font-extrabold text-sm shadow-xs transition cursor-pointer active:scale-[0.99]"
+              >
+                <span>Revisar y Confirmar</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+              <span className="hidden lg:inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Listo para confirmar en el resumen →</span>
+              </span>
+            </div>
           </div>
+          )}
         </div>
 
-        {/* Resumen Final y Botón de Confirmación (4-5 cols) */}
-        <div className="lg:col-span-5 xl:col-span-4">
+        {/* Resumen Final y Botón de Confirmación (siempre visible en Desktop; Paso 4 en Móvil) */}
+        <div className={`${currentStep === 4 ? 'block' : 'hidden lg:block'} lg:col-span-5 xl:col-span-4`}>
           <div className="p-6 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 sticky top-24 space-y-6 shadow-sm">
             <h2 className="text-base font-extrabold text-slate-950 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">
               Detalle del Pedido
             </h2>
 
+            {/* Resumen rápido editable en Paso 4 Móvil */}
+            {currentStep === 4 && (
+              <div className="lg:hidden space-y-2 p-3.5 rounded-2xl bg-slate-50 dark:bg-zinc-900/70 border border-slate-200/80 dark:border-zinc-800 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-zinc-400 truncate">
+                    <strong className="text-slate-900 dark:text-white">Contacto:</strong> {customerName} · {customerPhone}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => goToStep(1)}
+                    className="text-lime-700 dark:text-lime-400 font-bold hover:underline shrink-0 cursor-pointer"
+                  >
+                    Editar
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-zinc-400 truncate">
+                    <strong className="text-slate-900 dark:text-white">Entrega:</strong>{' '}
+                    {deliveryType === 'DELIVERY' ? deliveryAddress : (activeStore?.name || 'Retiro en tienda')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => goToStep(2)}
+                    className="text-lime-700 dark:text-lime-400 font-bold hover:underline shrink-0 cursor-pointer"
+                  >
+                    Editar
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-zinc-400 truncate">
+                    <strong className="text-slate-900 dark:text-white">Pago:</strong> {selectedMethodObj?.name || paymentMethod}
+                    {paymentReference ? ` · Ref ${paymentReference}` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => goToStep(3)}
+                    className="text-lime-700 dark:text-lime-400 font-bold hover:underline shrink-0 cursor-pointer"
+                  >
+                    Editar
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="divide-y divide-slate-200/80 dark:divide-zinc-800/80 max-h-56 overflow-y-auto pr-1">
               {items.map((item) => (
-                <div key={item.product_id} className="py-2.5 first:pt-0 last:pb-0 flex justify-between gap-3 text-sm">
+                <div key={item.item_key || item.product_id} className="py-2.5 first:pt-0 last:pb-0 flex justify-between gap-3 text-sm">
                   <div className="min-w-0">
                     <p className="font-bold text-slate-950 dark:text-white truncate">{item.product_name}</p>
                     <p className="text-xs text-slate-700 dark:text-zinc-400 font-mono">
@@ -1170,20 +1436,44 @@ export function CheckoutForm({
               )}
             </div>
 
-            <button
-              type="submit"
-              disabled={isPending || isUploadingProof}
-              className="w-full py-4 px-6 rounded-2xl bg-lime-500 hover:bg-lime-600 disabled:opacity-50 text-black font-black text-base shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99]"
-            >
-              {deliveryType === 'DELIVERY' ? <Bike className="w-5 h-5" /> : <CheckCircle2 className="w-5 h-5" />}
-              <span>
-                {isPending
-                  ? 'Confirmando pedido...'
-                  : deliveryType === 'DELIVERY'
-                    ? `Confirmar Pedido a Domicilio (${currencySymbol}${finalTotalPrimary.toFixed(2)})`
-                    : `Confirmar Pedido (Pick-up)`}
-              </span>
-            </button>
+            {currentStep < 3 ? (
+              <button
+                type="button"
+                onClick={handleNextStep}
+                className="w-full py-4 px-6 rounded-2xl bg-lime-500 hover:bg-lime-600 text-black font-black text-base shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99]"
+              >
+                <span>{currentStep === 1 ? 'Continuar: Entrega' : 'Continuar: Pago'}</span>
+                <ArrowRight className="w-5 h-5" />
+              </button>
+            ) : (
+              <div className="space-y-2.5">
+                <button
+                  type="submit"
+                  disabled={isPending || isUploadingProof}
+                  className="w-full py-4 px-6 rounded-2xl bg-lime-500 hover:bg-lime-600 disabled:opacity-50 text-black font-black text-base shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99]"
+                >
+                  {deliveryType === 'DELIVERY' ? <Bike className="w-5 h-5" /> : <CheckCircle2 className="w-5 h-5" />}
+                  <span>
+                    {isPending
+                      ? 'Confirmando pedido...'
+                      : deliveryType === 'DELIVERY'
+                        ? `Confirmar Pedido a Domicilio (${currencySymbol}${finalTotalPrimary.toFixed(2)})`
+                        : `Confirmar Pedido (Pick-up)`}
+                  </span>
+                </button>
+                {currentStep === 4 && (
+                  <button
+                    type="button"
+                    onClick={handlePrevStep}
+                    disabled={isPending}
+                    className="lg:hidden w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-800 dark:text-zinc-200 font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Volver al Método de Pago</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="flex items-center justify-center gap-2 text-xs font-semibold text-stone-600 dark:text-zinc-400">
               <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
