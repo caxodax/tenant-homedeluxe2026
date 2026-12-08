@@ -7,9 +7,14 @@ export const dynamic = 'force-dynamic';
 
 const receiptItemSchema = z.object({
   product_id: z.string().uuid('ID de producto requerido'),
+  variant_id: z.string().uuid().optional().nullable(),
   quantity: z.number().positive('La cantidad debe ser mayor a 0'),
   unit_cost_primary: z.number().min(0, 'El costo unitario no puede ser negativo').optional(),
   unit_cost_usd: z.number().min(0, 'El costo unitario no puede ser negativo').optional(),
+  batch_number: z.string().trim().max(80).optional().nullable(),
+  manufacture_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable(),
+  expiration_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable(),
+  location_bin: z.string().trim().max(80).optional().nullable(),
 }).refine(data => (data.unit_cost_primary ?? data.unit_cost_usd) !== undefined, {
   message: 'El costo unitario es requerido',
   path: ['unit_cost_primary'],
@@ -87,11 +92,17 @@ export async function GET(
                 'product_id', ri.product_id,
                 'product_name', p.name,
                 'product_sku', p.sku,
+                'variant_id', ri.variant_id,
+                'variant_name', pv.name,
                 'quantity', ri.quantity,
                 'unit_cost_primary', ri.unit_cost_primary,
                 'unit_cost_usd', ri.unit_cost_usd,
                 'total_primary', ri.total_primary,
-                'total_usd', ri.total_usd
+                'total_usd', ri.total_usd,
+                'batch_number', ri.batch_number,
+                'manufacture_date', ri.manufacture_date,
+                'expiration_date', ri.expiration_date,
+                'location_bin', ri.location_bin
               )
             ) FILTER (WHERE ri.id IS NOT NULL), '[]'::json
           ) as items,
@@ -103,6 +114,7 @@ export async function GET(
         LEFT JOIN ${tenant.db_schema_name}.cxp_bills b ON b.goods_receipt_id = r.id
         LEFT JOIN ${tenant.db_schema_name}.cxp_goods_receipt_items ri ON ri.receipt_id = r.id
         LEFT JOIN ${tenant.db_schema_name}.products p ON p.id = ri.product_id
+        LEFT JOIN ${tenant.db_schema_name}.product_variants pv ON pv.id = ri.variant_id
         WHERE ${conditions.join(' AND ')}
         GROUP BY r.id, s.name, st.name, b.id, b.internal_number, b.total_primary, b.total_usd, b.balance_primary, b.balance_usd, b.status
         ORDER BY r.created_at DESC
@@ -179,14 +191,20 @@ export async function POST(
         const itemTotal = Number((item.quantity * unitCost).toFixed(2));
         await client.query(`
           INSERT INTO ${tenant.db_schema_name}.cxp_goods_receipt_items (
-            receipt_id, product_id, quantity, unit_cost_primary, unit_cost_usd, total_primary, total_usd
-          ) VALUES ($1, $2, $3, $4, $4, $5, $5);
+            receipt_id, product_id, variant_id, quantity, unit_cost_primary, unit_cost_usd, total_primary, total_usd,
+            batch_number, manufacture_date, expiration_date, location_bin
+          ) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, $7, $8, $9, $10);
         `, [
           receiptId,
           item.product_id,
+          item.variant_id || null,
           item.quantity,
           unitCost,
           itemTotal,
+          item.batch_number?.trim() || null,
+          item.manufacture_date || null,
+          item.expiration_date || null,
+          item.location_bin?.trim() || null,
         ]);
       }
 

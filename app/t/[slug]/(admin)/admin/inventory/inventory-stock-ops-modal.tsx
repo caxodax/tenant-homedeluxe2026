@@ -28,13 +28,15 @@ export interface StockOpsProduct {
 interface ShrinkageReason { code: string; name: string; category: string; requires_photo: boolean; }
 
 export function InventoryStockOpsModal({
-  slug, storeId, product, onClose, onStockMutated,
+  slug, storeId, product, isInventoryBatchesActive = false, onClose, onStockMutated,
 }: {
-  slug: string; storeId: string; product: StockOpsProduct | null; onClose: () => void; onStockMutated: (balances: UpdatedStockBalance[]) => void;
+  slug: string; storeId: string; product: StockOpsProduct | null; isInventoryBatchesActive?: boolean; onClose: () => void; onStockMutated: (balances: UpdatedStockBalance[]) => void;
 }) {
   const [tab, setTab] = useState<'QUARANTINE' | 'SHRINKAGE'>('QUARANTINE');
   const [direction, setDirection] = useState<'TO_QUARANTINE' | 'RELEASE_TO_SELLABLE'>('TO_QUARANTINE');
   const [variantId, setVariantId] = useState('');
+  const [batchId, setBatchId] = useState('');
+  const [batches, setBatches] = useState<Array<{ id: string; batch_number: string; variant_id: string | null; current_quantity: string | number; quarantine_quantity: string | number; status: string }>>([]);
   const [quantity, setQuantity] = useState('1');
   const [notes, setNotes] = useState('');
   const [reasons, setReasons] = useState<ShrinkageReason[]>([]);
@@ -47,6 +49,8 @@ export function InventoryStockOpsModal({
   useEffect(() => {
     if (!product) return;
     setVariantId('');
+    setBatchId('');
+    setBatches([]);
     setQuantity('1');
     setNotes('');
     setFromQuarantine(false);
@@ -60,7 +64,15 @@ export function InventoryStockOpsModal({
         }
       })
       .catch(() => {});
-  }, [product, slug]);
+    if (isInventoryBatchesActive) {
+      fetch(`/api/tenant/${slug}/inventory/batches?product_id=${product.id}${storeId ? `&store_id=${storeId}` : ''}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.batches) setBatches(d.batches.filter((b: { status: string }) => b.status !== 'EXHAUSTED'));
+        })
+        .catch(() => {});
+    }
+  }, [product, slug, storeId, isInventoryBatchesActive]);
 
   if (!product) return null;
 
@@ -96,8 +108,8 @@ export function InventoryStockOpsModal({
     try {
       const endpoint = tab === 'QUARANTINE' ? `/api/tenant/${slug}/inventory/quarantine` : `/api/tenant/${slug}/inventory/shrinkages`;
       const payload = tab === 'QUARANTINE'
-        ? { store_id: storeId, product_id: product.id, variant_id: variantId || null, quantity: qty, direction, notes: notes.trim() }
-        : { store_id: storeId, product_id: product.id, variant_id: variantId || null, reason_code: reasonCode, quantity: qty, notes: notes.trim(), from_quarantine: fromQuarantine, evidence_image_url: evidenceUrl || null };
+        ? { store_id: storeId, product_id: product.id, variant_id: variantId || null, quantity: qty, direction, notes: notes.trim(), batch_id: batchId || null }
+        : { store_id: storeId, product_id: product.id, variant_id: variantId || null, reason_code: reasonCode, quantity: qty, notes: notes.trim(), from_quarantine: fromQuarantine, evidence_image_url: evidenceUrl || null, batch_id: batchId || null };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -178,6 +190,23 @@ export function InventoryStockOpsModal({
                   {v.name} (disp: {Number(v.current_stock ?? 0)})
                 </option>
               ))}
+            </select>
+          )}
+
+          {isInventoryBatchesActive && batches.length > 0 && (
+            <select
+              value={batchId}
+              onChange={(e) => setBatchId(e.target.value)}
+              className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-xs font-mono"
+            >
+              <option value="">Asignación automática FIFO/FEFO (lote opcional)</option>
+              {batches
+                .filter((b) => !variantId || (b.variant_id || '') === variantId)
+                .map((b) => (
+                  <option key={b.id} value={b.id}>
+                    Lote {b.batch_number} · disp: {Number(b.current_quantity)} · cuar: {Number(b.quarantine_quantity)}
+                  </option>
+                ))}
             </select>
           )}
 

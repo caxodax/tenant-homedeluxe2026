@@ -366,6 +366,13 @@ export async function PATCH(
               }
             }
           }
+
+          if (ctx.activePlugins.includes('inventory_batches')) {
+            await client.query(
+              `SELECT platform.rpc_ib_reverse_order_batches($1, $2::uuid, NULL, NULL, 'AVAILABLE', $3::uuid, $4, 'CANCELLED')`,
+              [tenant.db_schema_name, id, staffUuid, payload.note || `Cancelación de orden #${order.order_number}`]
+            );
+          }
         }
 
         resultingOrderStatus = payload.status;

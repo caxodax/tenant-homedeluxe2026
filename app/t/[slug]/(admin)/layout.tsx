@@ -66,6 +66,7 @@ const ADMIN_ROUTE_PLUGIN_GATES: Array<[string, PluginId]> = [
   ['/admin/cxp', 'payables_cxp'],
   ['/admin/payroll', 'payroll_hr'],
   ['/admin/sales', 'sales_team'],
+  ['/admin/inventory/batches', 'inventory_batches'],
 ];
 
 const ADMIN_ROUTE_CORE_GATES: Array<[string, CoreModuleId]> = [

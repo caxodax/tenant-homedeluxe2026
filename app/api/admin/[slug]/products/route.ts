@@ -139,7 +139,7 @@ export async function GET(
       return NextResponse.json({ mode: 'branch_delta', store_id: activeStoreId, deltas });
     }
 
-    const { products, settings, plan, foodService, stores } = await withTenantDb(schema, null, async (client) => {
+    const { products, settings, plan, foodService, stores, isInventoryBatchesActive } = await withTenantDb(schema, null, async (client) => {
       let whereClause = 'p.deleted_at IS NULL';
       if (deletedOnly) {
         whereClause = 'p.deleted_at IS NOT NULL';
@@ -153,8 +153,9 @@ export async function GET(
       const activeStores = storesRes.rows;
       const isMultiStore = activeStores.length > 1;
 
-      // 1. Detectar si el comercio tiene el plugin de restaurante activo
+      // 1. Detectar si el comercio tiene el plugin de restaurante activo y lotes activo
       const isFoodServiceActive = ctx.activePlugins.includes('food_service');
+      const isInventoryBatchesActive = ctx.activePlugins.includes('inventory_batches');
       let foodServiceConfig: Record<string, any> = {
         stock_control_mode: 'SIMPLE',
         auto_consume_stock: true,
@@ -225,13 +226,14 @@ export async function GET(
                 ${isFoodServiceActive ? `
                 COALESCE(ma.modifier_group_ids, '[]'::jsonb) as modifier_group_ids,
                 COALESCE(ra.has_recipe, false) as has_recipe
-                ` : `'[]'::jsonb as modifier_group_ids, false as has_recipe`}
+                ` : `'[]'::jsonb as modifier_group_ids, false as has_recipe`}${isInventoryBatchesActive ? ', COALESCE(ibs.is_batch_tracked, false) as is_batch_tracked' : ', false as is_batch_tracked'}
          FROM products p
          LEFT JOIN categories c ON c.id = p.category_id
          LEFT JOIN inventory i ON i.product_id = p.id AND i.variant_id IS NULL AND i.store_id = $1
          LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $1
          LEFT JOIN var_agg va ON va.product_id = p.id
          ${isFoodServiceActive ? 'LEFT JOIN mod_agg ma ON ma.product_id = p.id LEFT JOIN rec_agg ra ON ra.product_id = p.id' : ''}
+         ${isInventoryBatchesActive ? 'LEFT JOIN ib_product_settings ibs ON ibs.product_id = p.id' : ''}
          WHERE ${whereClause}
          ORDER BY p.name ASC`,
         [activeStoreId]
@@ -292,6 +294,7 @@ export async function GET(
           rawMaterials,
           recipes,
         },
+        isInventoryBatchesActive,
       };
     });
 
@@ -301,7 +304,7 @@ export async function GET(
       ? stores.filter((s: { id: string }) => allowedIds.includes(s.id))
       : stores;
     const canSwitchStore = visibleStores.length > 1;
-    return NextResponse.json({ products, settings, plan, foodService, stores: visibleStores, activeStoreId, canSwitchStore });
+    return NextResponse.json({ products, settings, plan, foodService, isInventoryBatchesActive, stores: visibleStores, activeStoreId, canSwitchStore });
   } catch (error) {
     if (error instanceof TenantAuthError) {
       return NextResponse.json(

@@ -11,6 +11,7 @@ import {
   ChefHat,
   Coins,
   CreditCard,
+  Layers,
   Loader2,
   Users,
   UtensilsCrossed,
@@ -38,6 +39,7 @@ const PLUGIN_ICONS: Record<PluginId, LucideIcon> = {
   credit_cxc: CreditCard,
   payables_cxp: Building2,
   payroll_hr: Users,
+  inventory_batches: Layers,
 };
 
 export function PluginsManager({

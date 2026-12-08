@@ -24,6 +24,7 @@ import {
   Store,
   ArrowLeftRight,
   Landmark,
+  Layers,
 } from 'lucide-react';
 import { hasPermission, type CoreModuleId, type TenantPermission } from '@/lib/auth/rbac';
 import { usePendingOrdersBadge } from '@/components/admin/new-order-notification';
@@ -66,6 +67,7 @@ export const NAV_SECTIONS: NavSection[] = [
     title: 'CATÁLOGO & CLIENTES',
     items: [
       { label: 'Inventario', href: '/inventory', icon: Package, permission: 'inventory', badgeColor: 'purple' },
+      { label: 'Lotes & Vencimientos', href: '/inventory/batches', icon: Layers, permission: 'inventory', badgeColor: 'purple', plugin: 'inventory_batches' },
       { label: 'Traslados', href: '/transfers', icon: ArrowLeftRight, permission: 'inventory', badgeColor: 'purple' },
       { label: 'Categorías', href: '/categories', icon: Tag, permission: 'inventory', badgeColor: 'purple' },
       { label: 'Clientes', href: '/customers', icon: Users, permission: 'customers', badgeColor: 'stone', coreModule: 'customers' },

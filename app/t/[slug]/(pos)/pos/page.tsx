@@ -30,6 +30,8 @@ import {
 } from './pos-shift-movements-modal';
 
 const PosFiscalModal = dynamic(() => import('./pos-fiscal-modal').then((m) => m.PosFiscalModal));
+const PosBatchPickerModal = dynamic(() => import('./pos-batch-picker-modal').then((m) => m.PosBatchPickerModal));
+import type { PosPickedBatch } from './pos-batch-picker-modal';
 import {
   FoodProductCustomizerModal,
   type ProductVariant,
@@ -52,6 +54,12 @@ interface Product {
   is_tax_exempt?: boolean;
   variants?: ProductVariant[];
   modifier_groups?: ModifierGroup[];
+  batch_settings?: {
+    is_batch_tracked: boolean;
+    dispatch_strategy: 'FIFO' | 'FEFO';
+    require_batch_selection: boolean;
+    block_expired_sales: boolean;
+  } | null;
 }
 
 interface PosSettings {
@@ -89,6 +97,8 @@ interface TicketItem {
   unit_price?: number;
   selected_modifiers?: Array<{ id: string; name: string; price: number }>;
   prep_notes?: string;
+  batch_id?: string;
+  batch_number?: string;
 }
 
 interface PosPageProps {
@@ -327,8 +337,10 @@ export default function PosPage({ params }: PosPageProps) {
   const [selectedPosZoneId, setSelectedPosZoneId] = useState<string>('');
   const [posDeliveryAddress, setPosDeliveryAddress] = useState<string>('');
 
-  // Plugin Vendedores y Cotizaciones (sales_team)
+  // Plugin Vendedores y Cotizaciones (sales_team) + Lotes (inventory_batches)
   const [isSalesTeamActive, setIsSalesTeamActive] = useState<boolean>(false);
+  const [isInventoryBatchesActive, setIsInventoryBatchesActive] = useState<boolean>(false);
+  const [batchPickerTarget, setBatchPickerTarget] = useState<{ product: Product; customizer?: CustomizerResult } | null>(null);
   const [salesReps, setSalesReps] = useState<Array<{ id: string; full_name: string }>>([]);
   const [selectedSalesRepId, setSelectedSalesRepId] = useState<string>('');
   const [activeQuoteId, setActiveQuoteId] = useState<string | null>(null);
@@ -602,6 +614,9 @@ export default function PosPage({ params }: PosPageProps) {
         }
         if (typeof data.is_credit_cxc_active === 'boolean') {
           setIsCreditCxcActive(data.is_credit_cxc_active);
+        }
+        if (typeof data.is_inventory_batches_active === 'boolean') {
+          setIsInventoryBatchesActive(data.is_inventory_batches_active);
         }
         if (Array.isArray(data.sales_reps)) {
           setSalesReps(data.sales_reps);
@@ -940,6 +955,41 @@ export default function PosPage({ params }: PosPageProps) {
     toast.success(`Preorden ${quoteData.quote_number} cargada con ${newTicketItems.length} ítem(s)`);
   }
 
+  function insertTicketWithOptionalBatch(product: Product, pickedBatch?: PosPickedBatch) {
+    const stock = Math.max(0, parseFloat(product.current_stock || '0'));
+    const batchMax = pickedBatch ? Math.min(stock, Number(pickedBatch.current_quantity || 0)) : stock;
+    if (batchMax <= 0) {
+      toast.error(`"${product.name}" no tiene existencias disponibles en inventario.`, { icon: '🚫' });
+      return;
+    }
+    const itemKey = pickedBatch ? `${product.id}_batch_${pickedBatch.id}` : product.id;
+
+    setTicket((prev) => {
+      const existing = prev.find((item) => (item.ticket_item_id || item.product.id) === itemKey);
+      if (existing) {
+        if (existing.quantity >= batchMax) {
+          toast.warning(`Tope alcanzado: Solo hay ${batchMax} uds disponibles.`);
+          return prev;
+        }
+        return prev.map((item) =>
+          (item.ticket_item_id || item.product.id) === itemKey
+            ? { ...item, quantity: Math.min(item.quantity + 1, batchMax) }
+            : item
+        );
+      }
+      return [
+        ...prev,
+        {
+          ticket_item_id: pickedBatch ? itemKey : undefined,
+          product,
+          quantity: 1,
+          batch_id: pickedBatch?.id,
+          batch_number: pickedBatch?.batch_number,
+        },
+      ];
+    });
+  }
+
   // Acciones sobre el ticket
   function addToTicket(product: Product) {
     if (daily86Ids.includes(product.id)) {
@@ -956,29 +1006,27 @@ export default function PosPage({ params }: PosPageProps) {
       return;
     }
 
-    setTicket((prev) => {
-      const existing = prev.find((item) => item.product.id === product.id);
-      if (existing) {
-        if (existing.quantity >= stock) {
-          toast.warning(`Tope alcanzado: Solo hay ${stock} uds disponibles de "${product.name}".`);
-          return prev;
-        }
-        return prev.map((item) =>
-          item.product.id === product.id
-            ? { ...item, quantity: Math.min(item.quantity + 1, stock) }
-            : item
-        );
-      }
-      return [...prev, { product, quantity: 1 }];
-    });
+    if (
+      isInventoryBatchesActive &&
+      product.batch_settings?.is_batch_tracked &&
+      product.batch_settings?.require_batch_selection &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
+      setBatchPickerTarget({ product });
+      return;
+    }
+
+    insertTicketWithOptionalBatch(product);
   }
 
-  function handleCustomizerConfirm(res: CustomizerResult) {
-    const itemKey = `${res.product_id}_${res.variant_id || 'base'}_${(res.selected_modifiers || []).map((m) => m.id).sort().join(',')}`;
+  function applyCustomizerWithBatch(res: CustomizerResult, pickedBatch?: PosPickedBatch) {
     const p = products.find((prod) => prod.id === res.product_id);
     if (!p) return;
+    const baseKey = `${res.product_id}_${res.variant_id || 'base'}_${(res.selected_modifiers || []).map((m) => m.id).sort().join(',')}`;
+    const itemKey = pickedBatch ? `${baseKey}_batch_${pickedBatch.id}` : baseKey;
     const stock = Math.max(0, parseFloat(p.current_stock || '0'));
-    if (stock <= 0) {
+    const maxCap = pickedBatch ? Math.min(stock, Number(pickedBatch.current_quantity || 0)) : stock;
+    if (maxCap <= 0) {
       toast.error(`"${p.name}" está agotado en inventario.`);
       return;
     }
@@ -987,19 +1035,19 @@ export default function PosPage({ params }: PosPageProps) {
       const existingIdx = prev.findIndex((item) => (item.ticket_item_id || item.product.id) === itemKey);
       if (existingIdx >= 0) {
         const existing = prev[existingIdx];
-        if (existing.quantity >= stock) {
-          toast.warning(`Tope alcanzado: Solo hay ${stock} unidades disponibles de "${p.name}".`);
+        if (existing.quantity >= maxCap) {
+          toast.warning(`Tope alcanzado: Solo hay ${maxCap} unidades disponibles de "${p.name}".`);
           return prev;
         }
         const next = [...prev];
         next[existingIdx] = {
           ...existing,
-          quantity: Math.min(existing.quantity + res.quantity, stock),
+          quantity: Math.min(existing.quantity + res.quantity, maxCap),
         };
         return next;
       }
 
-      const safeQty = Math.min(res.quantity, stock);
+      const safeQty = Math.min(res.quantity, maxCap);
       return [
         ...prev,
         {
@@ -1011,20 +1059,37 @@ export default function PosPage({ params }: PosPageProps) {
           unit_price: res.unit_price,
           selected_modifiers: res.selected_modifiers,
           prep_notes: res.prep_notes,
+          batch_id: pickedBatch?.id,
+          batch_number: pickedBatch?.batch_number,
         },
       ];
     });
 
     toast.success(`${res.quantity} × ${p.name} en el ticket`, {
-      description: res.variant_name ? `${res.variant_name}` : undefined,
+      description: [res.variant_name, pickedBatch ? `Lote ${pickedBatch.batch_number}` : null].filter(Boolean).join(' · ') || undefined,
     });
+  }
+
+  function handleCustomizerConfirm(res: CustomizerResult) {
+    const p = products.find((prod) => prod.id === res.product_id);
+    if (!p) return;
+    if (
+      isInventoryBatchesActive &&
+      p.batch_settings?.is_batch_tracked &&
+      p.batch_settings?.require_batch_selection &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
+      setBatchPickerTarget({ product: p, customizer: res });
+      return;
+    }
+    applyCustomizerWithBatch(res);
   }
 
   function updateQuantity(itemKeyOrId: string, delta: number) {
     setTicket((prev) => {
       return prev
         .map((item) => {
-          if ((item.ticket_item_id || item.product.id) === itemKeyOrId || item.product.id === itemKeyOrId) {
+          if ((item.ticket_item_id || item.product.id) === itemKeyOrId) {
             const stock = Math.max(0, parseFloat(item.product.current_stock || '0'));
             const newQty = item.quantity + delta;
             if (newQty <= 0) return null;
@@ -1040,21 +1105,22 @@ export default function PosPage({ params }: PosPageProps) {
     });
   }
 
-  function setExactQuantity(productId: string, newQty: number) {
+  function setExactQuantity(itemKeyOrId: string, newQty: number) {
     if (!Number.isInteger(newQty) || newQty < 1) return;
-    const targetProd = products.find((p) => p.id === productId);
-    const stock = targetProd ? Math.max(0, parseFloat(targetProd.current_stock || '0')) : 9999;
-    const clamped = stock > 0 ? Math.min(newQty, stock) : newQty;
-
     setTicket((prev) => {
-      const existing = prev.find((item) => item.product.id === productId);
+      const existing = prev.find((item) => (item.ticket_item_id || item.product.id) === itemKeyOrId);
       if (existing) {
+        const stock = Math.max(0, parseFloat(existing.product.current_stock || '0'));
+        const clamped = stock > 0 ? Math.min(newQty, stock) : newQty;
         return prev.map((item) =>
-          item.product.id === productId
+          (item.ticket_item_id || item.product.id) === itemKeyOrId
             ? { ...item, quantity: clamped }
             : item
         );
       }
+      const targetProd = products.find((p) => p.id === itemKeyOrId);
+      const stock = targetProd ? Math.max(0, parseFloat(targetProd.current_stock || '0')) : 9999;
+      const clamped = stock > 0 ? Math.min(newQty, stock) : newQty;
       if (targetProd && clamped > 0) {
         return [...prev, { product: targetProd, quantity: clamped }];
       }
@@ -1063,7 +1129,7 @@ export default function PosPage({ params }: PosPageProps) {
   }
 
   function removeFromTicket(itemKeyOrId: string) {
-    setTicket((prev) => prev.filter((item) => (item.ticket_item_id || item.product.id) !== itemKeyOrId && item.product.id !== itemKeyOrId));
+    setTicket((prev) => prev.filter((item) => (item.ticket_item_id || item.product.id) !== itemKeyOrId));
   }
 
   function clearTicket() {
@@ -1208,6 +1274,7 @@ export default function PosPage({ params }: PosPageProps) {
             metadata: {
               variant_id: i.variant_id,
               variant_name: i.variant_name,
+              batch_id: i.batch_id,
               modifiers: i.selected_modifiers,
               prep_notes: i.prep_notes,
               is_custom_quote: Boolean(i.selected_modifiers && i.selected_modifiers.length > 0),
@@ -1921,6 +1988,11 @@ export default function PosPage({ params }: PosPageProps) {
                           {item.variant_name}
                         </p>
                       )}
+                      {isInventoryBatchesActive && item.product.batch_settings?.is_batch_tracked && (
+                        <p className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+                          {item.batch_number ? `Lote: ${item.batch_number}` : `Lote ${item.product.batch_settings.dispatch_strategy} auto`}
+                        </p>
+                      )}
                       {item.selected_modifiers && item.selected_modifiers.length > 0 && (
                         <p className="text-[10px] text-slate-500 dark:text-zinc-400 truncate">
                           + {item.selected_modifiers.map((m) => m.name).join(', ')}
@@ -1953,7 +2025,7 @@ export default function PosPage({ params }: PosPageProps) {
                             value={item.quantity}
                             productName={item.product.name}
                             maxStock={itemStock}
-                            onChange={(newQty) => setExactQuantity(item.product.id, newQty)}
+                            onChange={(newQty) => setExactQuantity(itemKey, newQty)}
                           />
                           <button
                             type="button"
@@ -2389,14 +2461,20 @@ export default function PosPage({ params }: PosPageProps) {
                 </div>
               ) : (
                 ticket.map((item) => {
+                  const itemKey = item.ticket_item_id || item.product.id;
                   const unitPrice = item.unit_price ?? parseFloat(item.product.price_usd);
                   const subtotal = unitPrice * item.quantity;
                   return (
-                    <div key={item.ticket_item_id || item.product.id} className="py-2.5 flex items-center justify-between gap-2">
+                    <div key={itemKey} className="py-2.5 flex items-center justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <h4 className="text-xs sm:text-sm font-bold text-slate-950 dark:text-white truncate">
                           {item.product.name}
                         </h4>
+                        {isInventoryBatchesActive && item.product.batch_settings?.is_batch_tracked && (
+                          <p className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400">
+                            {item.batch_number ? `Lote: ${item.batch_number}` : `Lote ${item.product.batch_settings.dispatch_strategy} auto`}
+                          </p>
+                        )}
                         {item.prep_notes && (
                           <p className="text-[10px] text-purple-700 dark:text-purple-300 font-medium italic truncate max-w-[180px]" title={item.prep_notes}>
                             📝 {item.prep_notes}
@@ -2413,7 +2491,7 @@ export default function PosPage({ params }: PosPageProps) {
                           <div className="flex items-center gap-1 bg-slate-100 dark:bg-zinc-800/80 rounded-lg p-0.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() => updateQuantity(item.product.id, -1)}
+                              onClick={() => updateQuantity(itemKey, -1)}
                               className="w-7 h-7 flex items-center justify-center rounded-md hover:bg-white dark:hover:bg-zinc-700 text-slate-800 dark:text-zinc-200 cursor-pointer"
                             >
                               <Minus className="w-3.5 h-3.5" />
@@ -2422,11 +2500,11 @@ export default function PosPage({ params }: PosPageProps) {
                               value={item.quantity}
                               productName={item.product.name}
                               maxStock={itemStock}
-                              onChange={(newQty) => setExactQuantity(item.product.id, newQty)}
+                              onChange={(newQty) => setExactQuantity(itemKey, newQty)}
                             />
                             <button
                               type="button"
-                              onClick={() => updateQuantity(item.product.id, 1)}
+                              onClick={() => updateQuantity(itemKey, 1)}
                               disabled={itemStock > 0 && item.quantity >= itemStock}
                               className="w-7 h-7 flex items-center justify-center rounded-md hover:bg-white dark:hover:bg-zinc-700 text-slate-800 dark:text-zinc-200 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                               title={itemStock > 0 && item.quantity >= itemStock ? `Tope de stock alcanzado (${itemStock} uds)` : 'Sumar 1'}
@@ -4398,6 +4476,28 @@ export default function PosPage({ params }: PosPageProps) {
         onLoadQuote={handleLoadQuote}
         primaryCurrency={baseCurrency}
       />
+
+      {batchPickerTarget && (
+        <PosBatchPickerModal
+          slug={slug}
+          storeId={settings.store_id || null}
+          product={{
+            id: batchPickerTarget.product.id,
+            name: batchPickerTarget.product.name,
+            variant_id: batchPickerTarget.customizer?.variant_id,
+          }}
+          onClose={() => setBatchPickerTarget(null)}
+          onSelect={(batch) => {
+            if (batchPickerTarget.customizer) {
+              applyCustomizerWithBatch(batchPickerTarget.customizer, batch);
+            } else {
+              insertTicketWithOptionalBatch(batchPickerTarget.product, batch);
+              toast.success(`+1 ${batchPickerTarget.product.name} · Lote ${batch.batch_number}`, { duration: 1200 });
+            }
+            setBatchPickerTarget(null);
+          }}
+        />
+      )}
 
       {activeShift && (
         <PosShiftMovementsModal

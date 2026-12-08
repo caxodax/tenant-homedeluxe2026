@@ -165,6 +165,7 @@ export default function InventoryPage() {
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [stockOpsProduct, setStockOpsProduct] = useState<Product | null>(null);
+  const [isInventoryBatchesActive, setIsInventoryBatchesActive] = useState(false);
 
   // Loading individual de fila (para stepper de stock o toggle activo)
 
@@ -218,6 +219,9 @@ export default function InventoryPage() {
         if (data.foodService.config?.stock_control_mode) {
           setFormStockControlMode(data.foodService.config.stock_control_mode);
         }
+      }
+      if (typeof data.isInventoryBatchesActive === 'boolean') {
+        setIsInventoryBatchesActive(data.isInventoryBatchesActive);
       }
     } catch {
       toast.error('Error al sincronizar inventario con el servidor');
@@ -2293,6 +2297,7 @@ export default function InventoryPage() {
         slug={slug}
         storeId={selectedStoreId}
         product={stockOpsProduct}
+        isInventoryBatchesActive={isInventoryBatchesActive}
         onClose={() => setStockOpsProduct(null)}
         onStockMutated={handleStockMutated}
       />

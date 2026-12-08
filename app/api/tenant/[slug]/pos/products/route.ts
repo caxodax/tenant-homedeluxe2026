@@ -30,6 +30,7 @@ export async function GET(
       }
 
       const isFoodServiceActive = activePlugins.includes('food_service');
+      const isInventoryBatchesActive = activePlugins.includes('inventory_batches');
       const modifierGroupsSql = isFoodServiceActive
         ? `, COALESCE(
              (SELECT jsonb_agg(jsonb_build_object(
@@ -110,11 +111,19 @@ export async function GET(
             '[]'::jsonb
           ) as variants
           ${modifierGroupsSql}
+          ${isInventoryBatchesActive ? `,
+          CASE WHEN ibs.product_id IS NULL THEN NULL ELSE jsonb_build_object(
+            'is_batch_tracked', ibs.is_batch_tracked,
+            'dispatch_strategy', ibs.dispatch_strategy,
+            'require_batch_selection', ibs.require_batch_selection,
+            'block_expired_sales', ibs.block_expired_sales
+          ) END as batch_settings` : ''}
         FROM products p
         LEFT JOIN categories c ON c.id = p.category_id
         LEFT JOIN inv_agg ON inv_agg.product_id = p.id
         LEFT JOIN inv_any ON inv_any.product_id = p.id
         LEFT JOIN store_product_overrides spo ON spo.product_id = p.id ${activeStoreId ? 'AND spo.store_id = $1' : 'AND false'}
+        ${isInventoryBatchesActive ? 'LEFT JOIN ib_product_settings ibs ON ibs.product_id = p.id' : ''}
         WHERE p.is_active = true 
           AND p.deleted_at IS NULL
           AND COALESCE(spo.is_available, true) = true
@@ -234,6 +243,7 @@ export async function GET(
         sales_reps: salesReps,
         is_sales_team_active: activePlugins.includes('sales_team'),
         is_credit_cxc_active: activePlugins.includes('credit_cxc'),
+        is_inventory_batches_active: isInventoryBatchesActive,
       };
     });
 
@@ -249,6 +259,7 @@ export async function GET(
       sales_reps: data.sales_reps,
       is_sales_team_active: data.is_sales_team_active,
       is_credit_cxc_active: data.is_credit_cxc_active,
+      is_inventory_batches_active: data.is_inventory_batches_active,
       store_id: data.store_id,
       business_name: data.settings?.business_name || name || 'Comercio',
       logo_url: data.settings?.logo_url || null,

@@ -276,6 +276,13 @@ export async function PATCH(
               `UPDATE orders SET status = 'CANCELLED', updated_at = now() WHERE id = $1`,
               [ord.id]
             );
+
+            if (ctx.activePlugins.includes('inventory_batches')) {
+              await client.query(
+                `SELECT platform.rpc_ib_reverse_order_batches($1, $2::uuid, NULL, NULL, 'AVAILABLE', $3::uuid, $4, 'CANCELLED')`,
+                [tenant.db_schema_name, ord.id, staffProfileId, `Cancelación de apartado ${acc.account_number}`]
+              );
+            }
           }
         }
 

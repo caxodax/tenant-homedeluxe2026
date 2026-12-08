@@ -104,6 +104,7 @@ export interface ProductItem {
   price_primary?: number;
   cost_price?: number;
   current_stock: number;
+  variants?: Array<{ id: string; name: string; sku?: string | null }>;
 }
 
 export interface StoreItem {
@@ -194,6 +195,7 @@ export interface CompensationRow {
 interface CxpManagerProps {
   slug: string;
   isPluginActive: boolean;
+  isInventoryBatchesActive?: boolean;
   staffRole: string;
   suppliers: SupplierItem[];
   paymentAccounts: PaymentAccountItem[];
@@ -207,6 +209,7 @@ interface CxpManagerProps {
 export function CxpManager({
   slug,
   isPluginActive,
+  isInventoryBatchesActive = false,
   staffRole,
   suppliers: initialSuppliers,
   paymentAccounts: initialAccounts,
@@ -1185,6 +1188,7 @@ export function CxpManager({
           suppliers={suppliersList}
           products={products}
           stores={stores}
+          isInventoryBatchesActive={isInventoryBatchesActive}
           primaryCurrency={primaryCurrency}
           currencySymbol={currencySymbol}
           onClose={() => setIsReceiptModalOpen(false)}
@@ -1545,6 +1549,7 @@ function GoodsReceiptModal({
   suppliers,
   products,
   stores,
+  isInventoryBatchesActive,
   primaryCurrency,
   currencySymbol,
   onClose,
@@ -1554,6 +1559,7 @@ function GoodsReceiptModal({
   suppliers: SupplierItem[];
   products: ProductItem[];
   stores: StoreItem[];
+  isInventoryBatchesActive: boolean;
   primaryCurrency: string;
   currencySymbol: string;
   onClose: () => void;
@@ -1564,14 +1570,22 @@ function GoodsReceiptModal({
   const [supplierBillNumber, setSupplierBillNumber] = useState('');
   const [notes, setNotes] = useState('');
   const [withStockEntry, setWithStockEntry] = useState(true);
-  const [items, setItems] = useState<Array<{ product_id: string; quantity: string; unit_cost_primary: string }>>([
-    { product_id: products[0]?.id || '', quantity: '1', unit_cost_primary: '0' },
+  const [items, setItems] = useState<Array<{
+    product_id: string;
+    variant_id: string;
+    quantity: string;
+    unit_cost_primary: string;
+    batch_number: string;
+    expiration_date: string;
+    location_bin: string;
+  }>>([
+    { product_id: products[0]?.id || '', variant_id: '', quantity: '1', unit_cost_primary: '0', batch_number: '', expiration_date: '', location_bin: '' },
   ]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const addItem = () => {
-    setItems([...items, { product_id: products[0]?.id || '', quantity: '1', unit_cost_primary: '0' }]);
+    setItems([...items, { product_id: products[0]?.id || '', variant_id: '', quantity: '1', unit_cost_primary: '0', batch_number: '', expiration_date: '', location_bin: '' }]);
   };
 
   const removeItem = (idx: number) => {
@@ -1601,9 +1615,13 @@ function GoodsReceiptModal({
         const cost = parseDecimalForDb(it.unit_cost_primary);
         return {
           product_id: it.product_id,
+          variant_id: it.variant_id || null,
           quantity: parseDecimalForDb(it.quantity),
           unit_cost_primary: cost,
           unit_cost_usd: cost,
+          batch_number: it.batch_number.trim() || null,
+          expiration_date: it.expiration_date || null,
+          location_bin: it.location_bin.trim() || null,
         };
       });
 
@@ -1703,14 +1721,18 @@ function GoodsReceiptModal({
               </button>
             </div>
 
-            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-              {items.map((it, idx) => (
-                <div key={idx} className="flex items-center gap-2 bg-slate-50 dark:bg-zinc-950 p-2 rounded-xl border border-slate-200 dark:border-zinc-800">
+            <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+              {items.map((it, idx) => {
+                const prodVars = products.find((p) => p.id === it.product_id)?.variants || [];
+                return (
+                <div key={idx} className="space-y-2 bg-slate-50 dark:bg-zinc-950 p-2 rounded-xl border border-slate-200 dark:border-zinc-800">
+                  <div className="flex items-center gap-2">
                   <select
                     value={it.product_id}
                     onChange={(e) => {
                       const updated = [...items];
                       updated[idx].product_id = e.target.value;
+                      updated[idx].variant_id = '';
                       setItems(updated);
                     }}
                     className="flex-1 h-10 px-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-semibold"
@@ -1760,8 +1782,59 @@ function GoodsReceiptModal({
                       <X className="w-4 h-4" />
                     </button>
                   )}
+                  </div>
+                  {isInventoryBatchesActive && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      {prodVars.length > 0 && (
+                        <select
+                          value={it.variant_id}
+                          onChange={(e) => {
+                            const updated = [...items];
+                            updated[idx].variant_id = e.target.value;
+                            setItems(updated);
+                          }}
+                          className="h-8 px-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-[11px]"
+                        >
+                          <option value="">Base / Sin variante</option>
+                          {prodVars.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                        </select>
+                      )}
+                      <Input
+                        value={it.batch_number}
+                        onChange={(e) => {
+                          const updated = [...items];
+                          updated[idx].batch_number = e.target.value;
+                          setItems(updated);
+                        }}
+                        placeholder="N° Lote (Auto)"
+                        className="h-8 text-[11px] font-mono"
+                      />
+                      <Input
+                        type="date"
+                        value={it.expiration_date}
+                        onChange={(e) => {
+                          const updated = [...items];
+                          updated[idx].expiration_date = e.target.value;
+                          setItems(updated);
+                        }}
+                        title="Fecha vencimiento"
+                        className="h-8 text-[11px] font-mono"
+                      />
+                      <Input
+                        value={it.location_bin}
+                        onChange={(e) => {
+                          const updated = [...items];
+                          updated[idx].location_bin = e.target.value;
+                          setItems(updated);
+                        }}
+                        placeholder="Ubicación (Bin)"
+                        className="h-8 text-[11px]"
+                      />
+                    </div>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 rounded-xl flex items-center justify-between text-xs font-bold text-indigo-900 dark:text-indigo-200">

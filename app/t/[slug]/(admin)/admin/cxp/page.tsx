@@ -14,6 +14,7 @@ export default async function CxpPage({
 
   const {
     isPluginActive,
+    isInventoryBatchesActive,
     suppliers,
     paymentAccounts,
     stores,
@@ -22,12 +23,13 @@ export default async function CxpPage({
     secondaryCurrency,
     exchangeRate,
   } = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-    // 1. Verificar si payables_cxp o supplier_cxp está activo
+    // 1. Verificar plugins payables_cxp e inventory_batches
     const pRes = await client.query(`
-      SELECT is_active, config FROM platform.tenant_plugins 
-      WHERE tenant_id = $1 AND plugin_id IN ('payables_cxp', 'supplier_cxp') AND is_active = true
-      LIMIT 1;
+      SELECT plugin_id, is_active, config FROM platform.tenant_plugins 
+      WHERE tenant_id = $1 AND plugin_id IN ('payables_cxp', 'supplier_cxp', 'inventory_batches') AND is_active = true;
     `, [tenant.id]);
+    const isCxpActive = pRes.rows.some((r) => r.plugin_id === 'payables_cxp' || r.plugin_id === 'supplier_cxp');
+    const isBatchesActive = pRes.rows.some((r) => r.plugin_id === 'inventory_batches');
 
     // 2. Talleres / Proveedores activos
     const suppRes = await client.query(`
@@ -55,10 +57,15 @@ export default async function CxpPage({
 
     // 5. Productos / Muebles para recepción física de mercancía al kardex
     const prodRes = await client.query(`
-      SELECT id, name, sku, price_primary, cost_price, current_stock
-      FROM ${tenant.db_schema_name}.products
-      WHERE is_active = true
-      ORDER BY name ASC;
+      SELECT p.id, p.name, p.sku, p.price_primary, p.cost_price, p.current_stock${isBatchesActive ? `,
+             COALESCE((
+               SELECT jsonb_agg(jsonb_build_object('id', pv.id, 'name', pv.name, 'sku', pv.sku) ORDER BY pv.name ASC)
+               FROM ${tenant.db_schema_name}.product_variants pv
+               WHERE pv.product_id = p.id AND pv.is_active = true
+             ), '[]'::jsonb) AS variants` : ''}
+      FROM ${tenant.db_schema_name}.products p
+      WHERE p.is_active = true AND p.deleted_at IS NULL
+      ORDER BY p.name ASC;
     `);
 
     // 6. Monedas y Tasa Oficial BCV
@@ -84,7 +91,8 @@ export default async function CxpPage({
     }
 
     return {
-      isPluginActive: pRes.rows.length > 0,
+      isPluginActive: isCxpActive,
+      isInventoryBatchesActive: isBatchesActive,
       suppliers: suppRes.rows,
       paymentAccounts: accRes.rows,
       stores: storesRes.rows,
@@ -99,6 +107,7 @@ export default async function CxpPage({
     <CxpManager
       slug={slug}
       isPluginActive={isPluginActive}
+      isInventoryBatchesActive={isInventoryBatchesActive}
       staffRole={staff.role}
       suppliers={suppliers}
       paymentAccounts={paymentAccounts}

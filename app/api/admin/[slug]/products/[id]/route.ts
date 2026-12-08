@@ -86,6 +86,7 @@ export async function GET(
     const schema = tenant.db_schema_name;
     const activeStoreId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'));
 
+    const isBatchesActive = ctx.activePlugins.includes('inventory_batches');
     const product = await withTenantDb(schema, null, async (client) => {
       const res = await client.query(
         `SELECT p.*, p.price_primary as price_usd, c.name as category_name,
@@ -102,11 +103,19 @@ export async function GET(
                 fn_effective_product_price(
                   p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
                 ) as effective_price_primary,
-                COALESCE(spo.is_available, true) as store_is_available
+                COALESCE(spo.is_available, true) as store_is_available${isBatchesActive ? `,
+                CASE WHEN ibs.product_id IS NULL THEN NULL ELSE jsonb_build_object(
+                  'is_batch_tracked', ibs.is_batch_tracked,
+                  'dispatch_strategy', ibs.dispatch_strategy,
+                  'require_batch_selection', ibs.require_batch_selection,
+                  'block_expired_sales', ibs.block_expired_sales,
+                  'alert_days_before_expiry', ibs.alert_days_before_expiry
+                ) END as batch_settings` : ', NULL::jsonb as batch_settings'}
          FROM products p
          LEFT JOIN categories c ON c.id = p.category_id
          LEFT JOIN inventory i ON i.product_id = p.id AND i.variant_id IS NULL AND i.store_id = $2
          LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $2
+         ${isBatchesActive ? 'LEFT JOIN ib_product_settings ibs ON ibs.product_id = p.id' : ''}
          WHERE p.id = $1`,
         [id, activeStoreId]
       );
@@ -117,7 +126,7 @@ export async function GET(
       return NextResponse.json({ error: 'Producto no encontrado' }, { status: 404 });
     }
 
-    return NextResponse.json(product);
+    return NextResponse.json({ ...product, is_inventory_batches_active: isBatchesActive });
   } catch (error) {
     if (error instanceof TenantAuthError) {
       return NextResponse.json(
@@ -233,7 +242,54 @@ export async function PATCH(
 
     values.push(id);
 
+    const isBatchesActive = ctx.activePlugins.includes('inventory_batches');
+
     await withTenantDb(schema, null, async (client) => {
+      let isBatchTrackedSku = false;
+      if (isBatchesActive) {
+        const ibCfg = await client.query(
+          `SELECT is_batch_tracked FROM ib_product_settings WHERE product_id = $1 LIMIT 1`,
+          [id]
+        ).catch(() => ({ rows: [] as Array<{ is_batch_tracked: boolean }> }));
+        isBatchTrackedSku = Boolean(ibCfg.rows[0]?.is_batch_tracked);
+      }
+
+      if (isBatchTrackedSku && targetStoreId) {
+        if (variants === undefined && requestedBranchStock !== undefined) {
+          const curInv = await client.query(
+            `SELECT COALESCE(quantity, 0)::numeric AS qty FROM inventory
+             WHERE store_id = $1 AND product_id = $2 AND variant_id IS NULL LIMIT 1`,
+            [targetStoreId, id]
+          );
+          const curQty = Number(curInv.rows[0]?.qty ?? 0);
+          if (Math.abs(Number(requestedBranchStock) - curQty) > 0.0005) {
+            throw new TenantAuthError(
+              'Este producto controla existencias por Lotes. Registre un Lote Manual, Cuarentena o Merma en lugar de editar el stock directo.',
+              409,
+              'BATCH_TRACKED_STOCK_LOCKED'
+            );
+          }
+        } else if (variants !== undefined && variants.length > 0) {
+          for (const v of variants) {
+            if (v.id && UUID_REGEX.test(v.id) && v.stock !== undefined) {
+              const curVInv = await client.query(
+                `SELECT COALESCE(quantity, 0)::numeric AS qty FROM inventory
+                 WHERE store_id = $1 AND product_id = $2 AND variant_id = $3 LIMIT 1`,
+                [targetStoreId, id, v.id]
+              );
+              const curVQty = Number(curVInv.rows[0]?.qty ?? 0);
+              if (Math.abs(Number(v.stock) - curVQty) > 0.0005) {
+                throw new TenantAuthError(
+                  `La variante "${v.name}" controla existencias por Lotes. Gestione sus unidades desde Lotes, CxP, Cuarentena o Mermas.`,
+                  409,
+                  'BATCH_TRACKED_STOCK_LOCKED'
+                );
+              }
+            }
+          }
+        }
+      }
+
       if (fields.length > 0) {
         await client.query(
           `UPDATE products SET ${fields.join(', ')}, updated_at = now() WHERE id = $${paramIndex}`,
@@ -282,8 +338,8 @@ export async function PATCH(
             }
             keptVariantIds.push(variantId);
 
-            // Actualizar stock SOLO en la sucursal objetivo, preservando otras sedes intactas
-            if (targetStoreId) {
+            // Actualizar stock SOLO en la sucursal objetivo, preservando otras sedes intactas (salvo SKUs con lotes)
+            if (targetStoreId && !isBatchTrackedSku) {
               await client.query(
                 `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
                  VALUES ($1, $2, $3, $4, 5.000)
@@ -359,7 +415,7 @@ export async function PATCH(
             id,
             requestedBranchStock ?? 0,
             requestedMinAlert ?? 5,
-            requestedBranchStock !== undefined,
+            requestedBranchStock !== undefined && !isBatchTrackedSku,
             requestedMinAlert !== undefined,
           ]
         );

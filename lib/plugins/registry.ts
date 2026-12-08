@@ -10,6 +10,7 @@ export const CANONICAL_PLUGIN_IDS = [
   'credit_cxc',
   'payables_cxp',
   'payroll_hr',
+  'inventory_batches',
 ] as const;
 
 export type PluginId = (typeof CANONICAL_PLUGIN_IDS)[number];
@@ -31,6 +32,8 @@ export const PLUGIN_ID_ALIASES: Record<string, PluginId> = {
   'payroll-hr': 'payroll_hr',
   payroll_personal: 'payroll_hr',
   'payroll-personal': 'payroll_hr',
+  'inventory-batches': 'inventory_batches',
+  batches: 'inventory_batches',
 };
 
 export function normalizePluginId(raw: string | null | undefined): PluginId | null {
@@ -185,6 +188,27 @@ export const PLUGIN_REGISTRY: Record<PluginId, PluginDefinition> = {
     adminPath: '/admin/payroll',
     adminLabel: 'Nómina',
     configSchema: GenericRecordSchema,
+  },
+  inventory_batches: {
+    id: 'inventory_batches',
+    name: 'Lotes, Vencimientos y Costeo PEPS',
+    category: 'logistics',
+    description:
+      'Trazabilidad por lotes y variantes, vencimientos FIFO/FEFO, cuarentena parcial 3D, valuación histórica multimoneda y margen bruto real.',
+    highlights: [
+      'Asignación FIFO, FEFO o selección manual en POS y Facturación',
+      'Kardex valorizado histórico, cuarentena 3D y mermas por lote',
+      'Trazabilidad inversa proveedor-lote-cliente y regularización offline',
+    ],
+    adminPath: '/admin/inventory/batches',
+    adminLabel: 'Lotes y Costos',
+    configSchema: z
+      .object({
+        default_strategy: z.enum(['FIFO', 'FEFO']).optional(),
+        default_alert_days: z.number().int().min(0).optional(),
+        block_expired_by_default: z.boolean().optional(),
+      })
+      .catchall(z.unknown()),
   },
 };
 

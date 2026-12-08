@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { useState, useEffect } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { z } from 'zod';
@@ -27,6 +28,11 @@ import { ArrowLeft, Loader2, Save, Package } from 'lucide-react';
 import { toast } from 'sonner';
 import { ImageUploader } from '@/components/admin/image-uploader';
 import { CategoryCombobox } from '@/components/admin/category-combobox';
+import type { ProductBatchSettings } from './product-batches-tab';
+
+const ProductBatchesTab = dynamic(() =>
+  import('./product-batches-tab').then((m) => m.ProductBatchesTab)
+);
 
 const productSchema = z.object({
   name: z.string().min(2, 'Nombre requerido').max(200),
@@ -53,6 +59,8 @@ export default function ProductFormPage() {
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(true);
   const [categories, setCategories] = useState<{ id: string; name: string }[]>([]);
+  const [isBatchesActive, setIsBatchesActive] = useState(false);
+  const [batchSettings, setBatchSettings] = useState<ProductBatchSettings | null>(null);
   const isEditing = params.id !== 'new';
 
   const form = useForm<ProductForm>({
@@ -97,6 +105,8 @@ export default function ProductFormPage() {
     try {
       const res = await fetch(`/api/admin/${params.slug}/products/${params.id}`);
       const data = await res.json();
+      setIsBatchesActive(Boolean(data.is_inventory_batches_active));
+      setBatchSettings(data.batch_settings || null);
 
       form.reset({
         name: data.name,
@@ -179,6 +189,9 @@ export default function ProductFormPage() {
             <TabsTrigger value="general" className="rounded-xl text-xs font-bold cursor-pointer">General & Multimedia</TabsTrigger>
             <TabsTrigger value="pricing" className="rounded-xl text-xs font-bold cursor-pointer">Precios</TabsTrigger>
             <TabsTrigger value="inventory" className="rounded-xl text-xs font-bold cursor-pointer">Inventario</TabsTrigger>
+            {isEditing && isBatchesActive && (
+              <TabsTrigger value="batches" className="rounded-xl text-xs font-bold cursor-pointer">Lotes & Vencimientos</TabsTrigger>
+            )}
           </TabsList>
 
           {/* Tab: General */}
@@ -406,9 +419,15 @@ export default function ProductFormPage() {
                       type="number"
                       step="0.001"
                       min="0"
+                      disabled={Boolean(isEditing && batchSettings?.is_batch_tracked)}
                       {...form.register('current_stock', { valueAsNumber: true })}
-                      className="text-xs h-10 rounded-xl font-mono font-bold"
+                      className="text-xs h-10 rounded-xl font-mono font-bold disabled:opacity-60"
                     />
+                    {isEditing && batchSettings?.is_batch_tracked && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                        Controlado por Lotes: registre nuevos lotes, cuarentena o mermas en la pestaña Lotes.
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-2">
@@ -433,6 +452,18 @@ export default function ProductFormPage() {
               </CardContent>
             </Card>
           </TabsContent>
+
+          {isEditing && isBatchesActive && (
+            <TabsContent value="batches">
+              <ProductBatchesTab
+                slug={params.slug}
+                productId={params.id}
+                productName={form.watch('name') || 'Producto'}
+                productCost={form.watch('cost_price') || 0}
+                onSettingsUpdated={setBatchSettings}
+              />
+            </TabsContent>
+          )}
         </Tabs>
 
         {/* Acciones */}
