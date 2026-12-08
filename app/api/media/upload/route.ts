@@ -21,6 +21,7 @@ const ALLOWED_FOLDERS = new Set([
   'payment-proofs',
   'shrinkages',
   'treasury',
+  'fiscal',
   'branding',
   'general',
 ]);
@@ -28,9 +29,14 @@ const ALLOWED_FOLDERS = new Set([
 const PRIVATE_STAFF_PERMISSIONS: Record<string, TenantPermission[]> = {
   shrinkages: ['inventory'],
   treasury: ['finance', 'pos'],
+  fiscal: ['finance', 'orders', 'pos'],
 };
 
-function detectImageFormat(buf: Buffer): 'jpeg' | 'png' | 'webp' | 'gif' | null {
+function detectImageFormat(buf: Buffer): 'jpeg' | 'png' | 'webp' | 'gif' | 'pdf' | null {
+  if (buf.length < 5) return null;
+  if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46 && buf[4] === 0x2d) {
+    return 'pdf';
+  }
   if (buf.length < 12) return null;
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
   if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
@@ -120,11 +126,15 @@ export async function POST(request: NextRequest) {
     const bytes = await file.arrayBuffer();
     const rawBuffer = Buffer.from(bytes);
 
-    // S-03: Validación criptográfica por magic bytes (prohibido SVG/HTML/ejecutables/GIF en privadas)
+    // S-03: Validación criptográfica por magic bytes (prohibido SVG/HTML/ejecutables/GIF en privadas; PDF solo en 'fiscal')
     const detectedFormat = detectImageFormat(rawBuffer);
-    if (!detectedFormat || (isPrivateFolder && detectedFormat === 'gif')) {
+    if (
+      !detectedFormat ||
+      (isPrivateFolder && detectedFormat === 'gif') ||
+      (detectedFormat === 'pdf' && folder !== 'fiscal')
+    ) {
       return NextResponse.json(
-        { error: 'Formato de imagen inválido. Solo se aceptan imágenes reales JPG, PNG o WebP.' },
+        { error: 'Formato inválido. Solo se aceptan imágenes JPG/PNG/WebP (o PDF en documentos fiscales).' },
         { status: 415 }
       );
     }
@@ -132,12 +142,12 @@ export async function POST(request: NextRequest) {
     const sanitizedName = file.name.toLowerCase().replace(/[^a-z0-9.-]/g, '_');
     const baseName = sanitizedName.replace(/\.[^.]+$/, '') || 'asset';
     let finalBuffer: Buffer = rawBuffer;
-    let finalContentType = `image/${detectedFormat}`;
+    let finalContentType = detectedFormat === 'pdf' ? 'application/pdf' : `image/${detectedFormat}`;
     let filename = `${Date.now()}-${baseName}.${detectedFormat === 'jpeg' ? 'jpg' : detectedFormat}`;
 
-    // Evitar doble/triple compresión WebP cuando el cliente ya envió un WebP optimizado (<= 512 KB)
+    // Evitar doble/triple compresión WebP o pasar PDF a sharp
     const alreadyCompactWebp = detectedFormat === 'webp' && rawBuffer.length <= 512 * 1024;
-    if (detectedFormat !== 'gif' && !alreadyCompactWebp) {
+    if (detectedFormat !== 'gif' && detectedFormat !== 'pdf' && !alreadyCompactWebp) {
       const isBanner = folder === 'banners';
       const maxDimension = isPrivateFolder ? 1280 : isBanner ? 2048 : 1600;
       const quality = isPrivateFolder ? 80 : isBanner ? 92 : 85;

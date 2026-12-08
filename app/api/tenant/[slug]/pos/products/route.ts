@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
 import { fetchTenantPaymentMethods } from '@/lib/payment-methods';
 import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { DEFAULT_BILLING_POLICY } from '@/lib/fiscal/types';
 
 export async function GET(
   request: NextRequest,
@@ -265,6 +266,10 @@ export async function GET(
       discount_settings: data.settings?.value?.discounts || {
         allow_stacked: false,
         presets: [],
+      },
+      billing_policy: {
+        ...DEFAULT_BILLING_POLICY,
+        ...(data.settings?.value?.billing_policy || {}),
       },
       tables_enabled: data.settings?.value?.features?.tables_enabled !== false,
       features: data.settings?.value?.features || {

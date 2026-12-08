@@ -1282,8 +1282,18 @@ function PaymentModal({
   const currentBalance = bill.balance_primary ?? bill.balance_usd;
   const [amountInput, setAmountInput] = useState(String(currentBalance));
   const [notes, setNotes] = useState('');
+  const [concepts, setConcepts] = useState<Array<{ id: string; name: string; rate_percent: string | number }>>([]);
+  const [selectedConceptId, setSelectedConceptId] = useState('');
+  const [controlCodeInput, setControlCodeInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetch(`/api/tenant/${slug}/fiscal/taxes`)
+      .then((r) => r.json())
+      .then((d) => d.success && setConcepts(d.withholding_concepts || []))
+      .catch(() => {});
+  }, [slug]);
 
   const numAmount = parseDecimalForDb(amountInput);
   const isVes = currency === 'VES';
@@ -1292,7 +1302,7 @@ function PaymentModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (numAmount <= 0) {
+    if (numAmount <= 0 && !selectedConceptId) {
       setError('El monto a abonar debe ser mayor a 0');
       return;
     }
@@ -1317,6 +1327,12 @@ function PaymentModal({
           amount_usd: equivalentPrimary,
           exchange_rate: exchangeRate,
           notes: notes.trim() || undefined,
+          withholding: selectedConceptId
+            ? {
+                concept_id: selectedConceptId,
+                control_code: controlCodeInput.trim() || undefined,
+              }
+            : undefined,
         }),
       });
 
@@ -1475,13 +1491,41 @@ function PaymentModal({
             />
           </div>
 
+          {concepts.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-zinc-800 p-3 space-y-2 bg-slate-50/70 dark:bg-zinc-950/50">
+              <Label className="text-xs font-bold text-slate-700 dark:text-zinc-300 block">
+                Aplicar Comprobante de Retención (Opcional)
+              </Label>
+              <select
+                value={selectedConceptId}
+                onChange={(e) => setSelectedConceptId(e.target.value)}
+                className="w-full h-9 px-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
+              >
+                <option value="">Sin retención en este pago</option>
+                {concepts.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({Number(c.rate_percent)}%)
+                  </option>
+                ))}
+              </select>
+              {selectedConceptId && (
+                <Input
+                  value={controlCodeInput}
+                  onChange={(e) => setControlCodeInput(e.target.value)}
+                  placeholder="N° Control de factura proveedor (ej. 00-001234)"
+                  className="h-9 text-xs"
+                />
+              )}
+            </div>
+          )}
+
           <div className="pt-2 flex items-center justify-end gap-2">
             <Button type="button" variant="outline" onClick={onClose} className="h-11 px-4 text-xs font-semibold">
               Cancelar
             </Button>
             <Button
               type="submit"
-              disabled={isSubmitting || numAmount <= 0}
+              disabled={isSubmitting || (numAmount <= 0 && !selectedConceptId)}
               className="h-11 px-5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs"
             >
               {isSubmitting ? 'Procesando...' : `Confirmar Pago de ${currency === 'USD' ? currencySymbol : `${secondaryCurrency} `}${numAmount.toFixed(2)}`}

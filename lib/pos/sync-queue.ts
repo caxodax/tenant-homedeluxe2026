@@ -197,6 +197,9 @@ function serializeSaleForApi(sale: OfflineSale) {
     store_id: sale.store_id,
     customer_name: sale.customer_name,
     customer_phone: sale.customer_phone,
+    fiscal_document_type: sale.fiscal_document_type,
+    customer_tax_id_type: sale.customer_tax_id_type ?? null,
+    customer_tax_id_number: sale.customer_tax_id_number ?? null,
     items: sale.items.map((item) => {
       const unitPricePrimary = item.unit_price_primary ?? item.unit_price_usd ?? 0;
       const totalPricePrimary =

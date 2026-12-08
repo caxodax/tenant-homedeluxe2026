@@ -20,12 +20,16 @@ import {
 } from 'lucide-react';
 import { ModalPortal } from '@/components/ui/modal-portal';
 import { FormattedDescription } from '@/components/ui/formatted-description';
+import dynamic from 'next/dynamic';
+import { DEFAULT_BILLING_POLICY, type AutoEmitDocMode, type TenantBillingPolicy } from '@/lib/fiscal/types';
 import { PosPreordersModal } from './pos-preorders-modal';
 import {
   PosShiftMovementsModal,
   type ShiftMovementRow,
   type ShiftMovementType,
 } from './pos-shift-movements-modal';
+
+const PosFiscalModal = dynamic(() => import('./pos-fiscal-modal').then((m) => m.PosFiscalModal));
 import {
   FoodProductCustomizerModal,
   type ProductVariant,
@@ -73,6 +77,7 @@ interface PosSettings {
       is_active: boolean;
     }>;
   };
+  billing_policy?: TenantBillingPolicy;
 }
 
 interface TicketItem {
@@ -259,6 +264,7 @@ export default function PosPage({ params }: PosPageProps) {
   const [activeShift, setActiveShift] = useState<ActiveShift | null>(null);
   const [shiftSummary, setShiftSummary] = useState<ShiftSummary | null>(null);
   const [shiftModalMode, setShiftModalMode] = useState<'open' | 'close' | null>(null);
+  const [showFiscalModal, setShowFiscalModal] = useState(false);
   const [openingBalance, setOpeningBalance] = useState('0.00');
   const [openingBalanceSecondary, setOpeningBalanceSecondary] = useState('0.00');
   const [shiftMovements, setShiftMovements] = useState<ShiftMovementRow[]>([]);
@@ -276,6 +282,11 @@ export default function PosPage({ params }: PosPageProps) {
   const [ticket, setTicket] = useState<TicketItem[]>([]);
   const [customerName, setCustomerName] = useState('Cliente Mostrador');
   const [customerPhone, setCustomerPhone] = useState('');
+
+  // Emisión fiscal / comprobante configurable en POS
+  const [posDocType, setPosDocType] = useState<AutoEmitDocMode>('DELIVERY_NOTE');
+  const [posTaxIdType, setPosTaxIdType] = useState('V');
+  const [posTaxIdNumber, setPosTaxIdNumber] = useState('');
 
   // Estado del modal de cobro
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
@@ -395,6 +406,7 @@ export default function PosPage({ params }: PosPageProps) {
     items: { name: string; quantity: number; unitPrice: number; subtotal: number }[];
     timestamp: string;
     syncStatus: 'synced' | 'pending' | 'error';
+    fiscalDocument?: { id: string; document_number: string; document_type: string };
     cxcInfo?: {
       accountType: 'LAYAWAY' | 'BNPL_FINANCING' | 'DIRECT_CREDIT';
       downPaymentUsd: number;
@@ -611,6 +623,7 @@ export default function PosPage({ params }: PosPageProps) {
             allow_stacked: false,
             presets: [],
           },
+          billing_policy: data.billing_policy || DEFAULT_BILLING_POLICY,
         };
         const resolvedCacheKey = buildPosCatalogCacheKey(slug, nextSettings.store_id);
         setSettings(nextSettings);
@@ -667,9 +680,22 @@ export default function PosPage({ params }: PosPageProps) {
     });
   }, [products, searchQuery, selectedCategory]);
 
-  // Cálculos tributarios canónicos (Core + Plugin)
+  useEffect(() => {
+    const bp = settings.billing_policy;
+    if (!bp || isCheckoutOpen) return;
+    setPosDocType(bp.pos_default_document);
+    setCxcDocumentType(bp.credit_sale_document === 'INVOICE' ? 'FISCAL_INVOICE' : 'COMMERCIAL_NOTE');
+  }, [settings.billing_policy, isCheckoutOpen]);
+
+  // Cálculos tributarios canónicos (Core + Plugin: Nota de Entrega jamás calcula IVA ni IGTF)
   const taxCalculations = useMemo(() => {
-    const isTaxActive = settings.tax_enabled ?? true;
+    const effectiveDocType: AutoEmitDocMode =
+      saleCategory === 'CREDIT_CARTERA'
+        ? cxcDocumentType === 'FISCAL_INVOICE'
+          ? 'INVOICE'
+          : 'DELIVERY_NOTE'
+        : posDocType;
+    const isTaxActive = effectiveDocType === 'INVOICE' && Boolean(settings.tax_enabled ?? true);
     const taxRatePercent = Number(settings.tax_rate ?? 16);
     const taxRate = taxRatePercent / 100;
     const pricesIncludeTax = Boolean(settings.prices_include_tax);
@@ -741,7 +767,7 @@ export default function PosPage({ params }: PosPageProps) {
       pricesIncludeTax,
       isTaxActive,
     };
-  }, [ticket, settings, paymentMethod, posDeliveryRate, appliedDiscounts]);
+  }, [ticket, settings, paymentMethod, posDeliveryRate, appliedDiscounts, saleCategory, cxcDocumentType, posDocType]);
 
   const totalUsd = taxCalculations.finalTotal;
 
@@ -1151,12 +1177,23 @@ export default function PosPage({ params }: PosPageProps) {
             : `💳 CRÉDITO DIRECTO (PLAZO: ${cxcTermDays}d)`
         : null;
 
+      const effectiveDocType: AutoEmitDocMode = isCredit
+        ? cxcDocumentType === 'FISCAL_INVOICE'
+          ? 'INVOICE'
+          : 'DELIVERY_NOTE'
+        : posDocType;
+
       const saleRecord = {
         offline_ticket_ref: ticketRef,
         offline_timestamp: Date.now(),
         store_id: settings.store_id || 'default',
         customer_name: customerName.trim() || 'Cliente Mostrador',
         customer_phone: safePhone,
+        fiscal_document_type: effectiveDocType,
+        customer_tax_id_type:
+          effectiveDocType === 'INVOICE' ? (isCredit ? cxcDocType : posTaxIdType.trim() || null) : null,
+        customer_tax_id_number:
+          effectiveDocType === 'INVOICE' ? ((isCredit ? cxcDocNumber : posTaxIdNumber).trim() || null) : null,
         items: ticket.map((i) => {
           const itemPrice = i.unit_price ?? parseFloat(i.product.price_usd);
           return {
@@ -1215,11 +1252,21 @@ export default function PosPage({ params }: PosPageProps) {
 
       // 2. Reconciliar inmediatamente con PostgreSQL si hay conexión y actualizar inventario en pantalla
       let syncStatus: 'synced' | 'pending' | 'error' = 'pending';
+      let issuedFiscalDoc: { id: string; document_number: string; document_type: string } | undefined;
       if (typeof navigator !== 'undefined' && navigator.onLine) {
         try {
           const syncRes = await processSyncQueue(slug);
           if (syncRes.success && syncRes.failed === 0) {
             syncStatus = 'synced';
+            if (Array.isArray(syncRes.details)) {
+              for (const batchRes of syncRes.details as Array<{ details?: Array<{ offline_ref?: string; fiscal_document?: { id: string; document_number: string; document_type: string } }> }>) {
+                const matched = batchRes?.details?.find((d) => d.offline_ref === ticketRef && d.fiscal_document);
+                if (matched?.fiscal_document) {
+                  issuedFiscalDoc = matched.fiscal_document;
+                  break;
+                }
+              }
+            }
             await Promise.all([loadProducts(true), loadShift()]);
           } else {
             syncStatus = 'error';
@@ -1239,6 +1286,7 @@ export default function PosPage({ params }: PosPageProps) {
         itemsCount: ticket.reduce((s, i) => s + i.quantity, 0),
         customerName: customerName.trim() || 'Cliente Mostrador',
         paymentMethod: actualPaymentMethod,
+        fiscalDocument: issuedFiscalDoc,
         cxcInfo: isCredit ? {
           accountType: cxcAccountType,
           downPaymentUsd,
@@ -1271,6 +1319,7 @@ export default function PosPage({ params }: PosPageProps) {
       setCxcExternalRef('');
       setCxcNotes('');
       setCxcDocNumber('');
+      setPosTaxIdNumber('');
       setActiveQuoteId(null);
       setActiveQuoteNumber(null);
       setSelectedSalesRepId('');
@@ -3320,18 +3369,100 @@ export default function PosPage({ params }: PosPageProps) {
                 })()}
               </div>
 
-              {/* Datos del Cliente */}
-              <div className="space-y-2">
-                <label className="text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                  Nombre del Cliente
-                </label>
-                <input
-                  type="text"
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  className="w-full px-3.5 py-2 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
-                  placeholder="Cliente Mostrador"
-                />
+              {/* Comprobante a Emitir Automáticamente + Datos del Cliente */}
+              <div className="space-y-2.5 p-3 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-slate-800 dark:text-zinc-200">
+                    Comprobante ERP
+                  </label>
+                  <span className="text-[10px] font-semibold text-slate-500 dark:text-zinc-400">
+                    {posDocType === 'DELIVERY_NOTE' ? 'Sin IVA (0%)' : posDocType === 'INVOICE' ? 'Aplica IVA configurado' : 'Solo ticket POS'}
+                  </span>
+                </div>
+                {settings.billing_policy?.pos_allow_cashier_switch !== false ? (
+                  <div className={`grid gap-1.5 ${settings.billing_policy?.pos_default_document === 'NONE' ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                    <button
+                      type="button"
+                      onClick={() => setPosDocType('DELIVERY_NOTE')}
+                      className={`py-2 px-2.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                        posDocType === 'DELIVERY_NOTE'
+                          ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                          : 'bg-white dark:bg-zinc-950 border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300'
+                      }`}
+                    >
+                      Nota de Entrega (0%)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPosDocType('INVOICE')}
+                      className={`py-2 px-2.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                        posDocType === 'INVOICE'
+                          ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                          : 'bg-white dark:bg-zinc-950 border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300'
+                      }`}
+                    >
+                      Factura Fiscal
+                    </button>
+                    {settings.billing_policy?.pos_default_document === 'NONE' && (
+                      <button
+                        type="button"
+                        onClick={() => setPosDocType('NONE')}
+                        className={`py-2 px-2.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                          posDocType === 'NONE'
+                            ? 'bg-slate-800 border-slate-800 text-white shadow-xs'
+                            : 'bg-white dark:bg-zinc-950 border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300'
+                        }`}
+                      >
+                        Solo Ticket
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 text-xs font-bold text-slate-700 dark:text-zinc-200">
+                    {posDocType === 'DELIVERY_NOTE'
+                      ? 'Nota de Entrega (Sin IVA) · Configurado'
+                      : posDocType === 'INVOICE'
+                        ? 'Factura Fiscal · Configurado'
+                        : 'Solo Ticket POS · Configurado'}
+                  </div>
+                )}
+
+                <div className="space-y-1.5 pt-1">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                    Nombre / Razón Social
+                  </label>
+                  <input
+                    type="text"
+                    value={customerName}
+                    onChange={(e) => setCustomerName(e.target.value)}
+                    className="w-full px-3.5 py-2 bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-lime-500/20 focus:border-lime-500"
+                    placeholder="Cliente Mostrador"
+                  />
+                </div>
+
+                {posDocType === 'INVOICE' && (
+                  <div className="grid grid-cols-3 gap-2">
+                    <select
+                      value={posTaxIdType}
+                      onChange={(e) => setPosTaxIdType(e.target.value)}
+                      aria-label="Tipo documento fiscal"
+                      className="h-9 px-2 bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-bold text-slate-900 dark:text-white"
+                    >
+                      <option value="V">V</option>
+                      <option value="J">J</option>
+                      <option value="E">E</option>
+                      <option value="G">G</option>
+                      <option value="TAX">TAX</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={posTaxIdNumber}
+                      onChange={(e) => setPosTaxIdNumber(e.target.value)}
+                      placeholder="RIF / Cédula / Tax ID (opcional)"
+                      className="col-span-2 h-9 px-3 bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                    />
+                  </div>
+                )}
               </div>
 
               {/* Selección de Método de Pago (Administrables por el comercio) */}
@@ -3695,10 +3826,11 @@ export default function PosPage({ params }: PosPageProps) {
                         </label>
                         <select
                           value={cxcDocumentType}
-                          onChange={(e) => setCxcDocumentType(e.target.value as any)}
-                          className="w-full px-3 py-2 bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-semibold"
+                          onChange={(e) => setCxcDocumentType(e.target.value as 'COMMERCIAL_NOTE' | 'FISCAL_INVOICE')}
+                          disabled={settings.billing_policy?.pos_allow_cashier_switch === false}
+                          className="w-full px-3 py-2 bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs font-semibold disabled:opacity-60"
                         >
-                          <option value="COMMERCIAL_NOTE">Nota Comercial</option>
+                          <option value="COMMERCIAL_NOTE">Nota de Entrega (Sin IVA)</option>
                           <option value="FISCAL_INVOICE">Factura Fiscal</option>
                         </select>
                       </div>
@@ -3923,7 +4055,12 @@ export default function PosPage({ params }: PosPageProps) {
                   )}
                 </div>
               )}
-              <div className="pt-1 flex justify-end">
+              <div className="pt-1 flex flex-wrap justify-end gap-1.5">
+                {completedSale.fiscalDocument && (
+                  <span className="text-[11px] font-bold text-blue-700 dark:text-blue-300 bg-blue-500/10 border border-blue-500/20 px-2 py-0.5 rounded-md font-mono">
+                    ✓ {completedSale.fiscalDocument.document_type === 'INVOICE' ? 'Factura' : 'Nota de Entrega'}: {completedSale.fiscalDocument.document_number}
+                  </span>
+                )}
                 {completedSale.syncStatus === 'synced' ? (
                   <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-md">
                     ✓ Inventario descontado y sincronizado
@@ -3940,7 +4077,17 @@ export default function PosPage({ params }: PosPageProps) {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {completedSale.syncStatus === 'synced' && (
+                <button
+                  type="button"
+                  onClick={() => setShowFiscalModal(true)}
+                  className="py-3 px-3 rounded-xl border border-blue-200 dark:border-blue-800 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>{completedSale.fiscalDocument ? 'Retención / Facturar' : 'Factura / Nota'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => window.print()}
@@ -3951,13 +4098,26 @@ export default function PosPage({ params }: PosPageProps) {
               </button>
               <button
                 type="button"
-                onClick={() => setCompletedSale(null)}
+                onClick={() => {
+                  setShowFiscalModal(false);
+                  setCompletedSale(null);
+                }}
                 className="flex-1 py-3 px-4 rounded-xl font-bold text-xs bg-lime-500 hover:bg-lime-600 text-black shadow-sm transition cursor-pointer"
               >
                 Nuevo Ticket
               </button>
             </div>
           </div>
+          {showFiscalModal && completedSale && (
+            <PosFiscalModal
+              slug={slug}
+              offlineTicketRef={completedSale.ticketRef}
+              storeId={settings.store_id ?? undefined}
+              shiftId={activeShift?.id}
+              customerName={completedSale.customerName}
+              onClose={() => setShowFiscalModal(false)}
+            />
+          )}
         </div>
       )}
 

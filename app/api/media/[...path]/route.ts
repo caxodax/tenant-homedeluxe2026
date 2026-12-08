@@ -31,6 +31,7 @@ const PRIVATE_FOLDER_PERMISSIONS: Record<string, TenantPermission[]> = {
   payroll: ['finance'],
   treasury: ['finance', 'pos'],
   shrinkages: ['inventory'],
+  fiscal: ['finance', 'orders', 'pos'],
 };
 
 function getContentType(key: string, reportedType?: string): string {
@@ -40,6 +41,8 @@ function getContentType(key: string, reportedType?: string): string {
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.gif')) return 'image/gif';
   if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.xml')) return 'application/xml; charset=utf-8';
+  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
   if (
     reportedType &&
     reportedType !== 'application/octet-stream' &&

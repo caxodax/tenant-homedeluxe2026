@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
 import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
+import { DEFAULT_BILLING_POLICY } from '@/lib/fiscal/types';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -44,6 +45,12 @@ const settingsUpdateSchema = z.object({
     recipes_enabled: z.boolean().default(false),
     banner_style: z.enum(['clean', 'card']).default('clean'),
   }).optional(),
+  billing_policy: z.object({
+    pos_default_document: z.enum(['DELIVERY_NOTE', 'INVOICE', 'NONE']).default('DELIVERY_NOTE'),
+    pos_allow_cashier_switch: z.boolean().default(true),
+    credit_sale_document: z.enum(['DELIVERY_NOTE', 'INVOICE']).default('DELIVERY_NOTE'),
+    web_order_auto_document: z.enum(['DELIVERY_NOTE', 'INVOICE', 'NONE']).default('DELIVERY_NOTE'),
+  }).optional(),
 });
 
 export async function GET(
@@ -79,6 +86,7 @@ export async function GET(
     const discounts = settings.value?.discounts || { allow_stacked: false, presets: [] };
     const features = settings.value?.features || { tables_enabled: true, recipes_enabled: false, banner_style: 'clean' };
     if (!features.banner_style) features.banner_style = 'clean';
+    const billingPolicy = { ...DEFAULT_BILLING_POLICY, ...(settings.value?.billing_policy || {}) };
     const activePlugins = pluginsRes.rows.map((r: { plugin_id: string }) => r.plugin_id);
 
     return NextResponse.json({ 
@@ -89,6 +97,7 @@ export async function GET(
         taxes,
         discounts,
         features,
+        billing_policy: billingPolicy,
       },
       active_plugins: activePlugins,
       is_super_admin: Boolean(ctx.isSuperAdmin),
@@ -135,9 +144,12 @@ export async function PATCH(
     if (data.features !== undefined) {
       jsonPatch.features = data.features;
     }
+    if (data.billing_policy !== undefined) {
+      jsonPatch.billing_policy = data.billing_policy;
+    }
 
     for (const [key, value] of Object.entries(data)) {
-      if (value !== undefined && key !== 'social_media' && key !== 'taxes' && key !== 'discounts' && key !== 'features' && key !== 'business_hours') {
+      if (value !== undefined && key !== 'social_media' && key !== 'taxes' && key !== 'discounts' && key !== 'features' && key !== 'business_hours' && key !== 'billing_policy') {
         fields.push(`${key} = $${paramIndex}`);
         values.push(value);
         paramIndex++;

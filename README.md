@@ -1,4 +1,4 @@
-# 🏛️ MarketOS v4.0.0-PRODUCCIÓN
+# 🏛️ MarketOS v4.3.0-PRODUCCIÓN
 
 Plataforma SaaS Multi-Tenant de Comercio Universal (Minimarkets, Retail, Restaurantes, Servicios).
 
@@ -8,7 +8,7 @@ Plataforma SaaS Multi-Tenant de Comercio Universal (Minimarkets, Retail, Restaur
 
 1. **Blast Radius = 0**: Cada comercio opera en su propio esquema PostgreSQL aislado (`tenant_<slug>`). Una falla o transacción en un comercio jamás afecta a otro.
 2. **Core Agnóstico**: El núcleo del sistema no asume rubros, localidades geográficas ni monedas locales.
-3. **USD como Moneda Base Canónica**: Todos los precios, cálculos de órdenes y métricas financieras maestras residen en USD ($). Los plugins de localización (ej. `local_venezuela`) se acoplan modularmente sin contaminar el Core.
+3. **Multimoneda Agnóstica Universal (`_primary` / `_secondary` / `_original`)**: Todos los montos maestros se expresan en la divisa primaria seleccionada por cada comercio (`settings.primary_currency`: `USD`, `EUR`, etc.) con tasa congelada por operación y contravalor secundario configurable, sin hardcodear monedas de un país.
 4. **Cálculos Transaccionales en RPC Atómicos**: La creación de órdenes, control de stock y cierre de caja residen en procedimientos PL/pgSQL (`platform.rpc_core_*`) con bloqueos `FOR UPDATE`.
 5. **Offline-First Resilience**: La terminal de Punto de Venta (POS) despacha con persistencia local en Dexie.js (IndexedDB) y reconcilia en lotes atómicos al recuperar conectividad.
 
@@ -273,6 +273,31 @@ Plataforma SaaS Multi-Tenant de Comercio Universal (Minimarkets, Retail, Restaur
   - Rediseño del modal de cobro bajo patrón Sheet/Dialog con Header fijo, Cuerpo con scroll táctil (`max-h-[92dvh]`, `overflow-y-auto`) y Footer fijo con botones de acción siempre visibles.
   - Limpieza visual: retiro de badges redundantes (`Vitrina Digital`, `Plan INTERNAL_DEMO`, `Retiro inmediato`, indicador flotante de conectividad).
 
+---
+
+### ✅ FASE 16: Plugin Canónico `credit_cxc` (Cartera, Crédito y Apartados)
+- Tablas `cxc_customer_profiles`, `cxc_accounts`, `cxc_financing_tranches`, `cxc_payments` en estándar multimoneda `_primary` / `_secondary` / `_original` (migración `025`).
+- Registro de abonos e iniciales en Admin (`/admin/cxc`) y desde la caja POS (`shift_id` e `is_down_payment` para arqueo ciego sin duplicar ingresos).
+
+### ✅ FASE 17: Plugin Canónico `payables_cxp` (Proveedores, Recepciones & Cuentas por Pagar)
+- Tablas `cxp_suppliers`, `cxp_goods_receipts`, `cxp_goods_receipt_items`, `cxp_bills`, `cxp_advances`, `cxp_advance_applications`, `cxp_payments`, `cxp_compensations` con entrada automática al Kardex Core (`rpc_cxp_confirm_goods_receipt`) y enganche `'PLUGIN_OUT'` al ledger de tesorería.
+
+### ✅ FASE 18: Plugin Canónico `payroll_hr` (Nómina, Adelantos, Comisiones & Dispersión)
+- Tablas `pay_employees`, `pay_periods`, `pay_concepts`, `pay_advances`, `pay_runs`, `pay_run_lines`, `pay_disbursements`, `pay_cash_shift_refs` con generación de corridas, importación de comisiones desde `sales_team` y dispersión auditada (`rpc_pay_disburse_run` con `p_shift_id` multi-caja y ledger de tesorería).
+
+### ✅ FASE 19 & Hardening (`033..039`): Red Multi-Sucursal & Blindaje de Plataforma
+- Scoping operativo estricto por sede (`resolveOperationalStoreId`, `Zero Data Bleed`), precios/alcance de catálogo por tienda (`store_product_scopes`, `store_product_overrides`), traslados entre sedes, endurecimiento de seguridad SQL (`034..038`) y `hidden_modules` por comercio (`039`).
+
+### ✅ FASE 21 (`4.2.0-core` / Migración `040`): Multi-Sucursal Jerárquica, Vector 3D, Mermas, POS Bimonetario & Tesorería Core
+- **Jerarquía de Sedes & Supervisión Regional:** `STORE` / `WAREHOUSE_HUB` / `DARK_STORE`, `resupply_from_store_id` con Smart Pull (`rpc_core_generate_resupply_requests`), `accessible_store_ids` regional, promociones programadas (`fn_effective_product_price`) y `?mode=branch_delta` (`< 8 KB`).
+- **Inventario 3D & Mermas:** `quantity`, `in_transit_quantity`, `quarantine_quantity`, `location_bin` + `stock_shrinkages` con foto en R2 privado (`{slug}/shrinkages`), actualización `O(1)` y trigger unificado `fn_sync_product_stock`.
+- **POS Bimonetario Offline (`Dexie v3`) & Tesorería Core:** `opening_balance_secondary`, `cash_shift_movements` (`CASH_IN`, `CASH_OUT_EXPENSE`, `SAFE_DROP`, `PLUGIN_DISBURSEMENT`), fuente única `rpc_core_compute_shift_expected`, `cxp_payment_accounts` promovida al Core, remesas `SHIFT_TO_VAULT` / `VAULT_TO_BANK` / `FX_EXCHANGE` en `/admin/treasury`, ledger `treasury_account_ledger`, R2 privado (`{slug}/treasury`) y `/admin/reports` agnóstico `_primary`/`_secondary`.
+
+### ✅ FASE 22 (`4.3.0-core` / Migración `041`): Motor ERP Internacional de Facturación, Notas de Entrega (0% IVA), Retenciones, Guías & Gateway EDI
+- **11 Tablas Fiscales Agnósticas (`35` Tablas Core):** `tax_rates`, `document_series`, `commercial_documents`, `commercial_document_lines`, `withholding_concepts`, `tax_withholding_vouchers`, `tax_withholding_lines`, `dispatch_waybills`, `dispatch_waybill_lines`, `edi_provider_configs` y `edi_dispatches`, **100% libres de acople a país o moneda** (`*_primary` / `*_secondary` / `currency`).
+- **Cálculo SQL Exacto & Inmutabilidad:** `fn_compute_document_totals` (`NUMERIC`, ajuste residual determinístico `_secondary`) + triggers `trg_protect_issued_*` (`content_sha256` e `idempotency_key`). Las **Notas de Entrega (`DELIVERY_NOTE`)** calculan estrictamente **0% IVA y 0% recargo** (`tax_breakdown = []`, excluidas de libros fiscales) y se convierten **1:1 / N:1** a `INVOICE` aplicando tarifas vigentes sin doble rebaja de inventario.
+- **Emisión Configurable POS/CxC/Web (`billing_policy`):** configurable en **Configuración → Facturación & Emisión** y **Facturación → Reglas, Series & EDI**; auto-emisión idempotente desde `api/pos/sync` y confirmación de pedidos web en `/admin/orders/[id]`.
+- **Ciclo Completo ERP & Gateway EDI:** Notas de Crédito con reingreso 3D (`AVAILABLE`/`QUARANTINE`), Notas de Débito, Anulación controlada, Retenciones maestro-detalle (`CF-04` fuera de gaveta POS) en CxP/CxC/POS, Guías de Despacho valorizadas en traslados/despachos, carpeta R2 privada `{slug}/fiscal`, cifrado `AES-256-GCM` y adaptadores `EdiProviderAdapter`.
 
 ---
 

@@ -3,6 +3,8 @@ import { pool, withTenantDb } from '@/lib/db';
 import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { broadcastTenantOrderEvent } from '@/lib/realtime/tenant-orders-channel';
 import { invalidateTenantCache } from '@/lib/tenant';
+import { deterministicFiscalUuid } from '@/lib/fiscal/crypto';
+import { DEFAULT_BILLING_POLICY, type TenantBillingPolicy } from '@/lib/fiscal/types';
 import { z } from 'zod';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -40,6 +42,9 @@ const saleSchema = z.object({
   exchange_rate_applied: z.number().positive().default(1.0),
   offline_ticket_ref: z.string().min(1),
   is_offline_sale: z.literal(true),
+  fiscal_document_type: z.enum(['DELIVERY_NOTE', 'INVOICE', 'NONE']).optional(),
+  customer_tax_id_type: z.string().max(16).optional().nullable(),
+  customer_tax_id_number: z.string().max(40).optional().nullable(),
   payment: z.object({
     method: z.string().min(2),
     amount: z.number().nonnegative(),
@@ -125,7 +130,8 @@ export async function POST(request: NextRequest) {
         client.query(
           `SELECT COALESCE(NULLIF(primary_currency, ''), 'USD') AS primary_currency,
                   COALESCE(NULLIF(secondary_currency, ''), 'VES') AS secondary_currency,
-                  COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate
+                  COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate,
+                  value
            FROM settings WHERE key = 'general' LIMIT 1`
         ),
         client.query(`SELECT code, currency FROM payment_methods`),
@@ -133,6 +139,10 @@ export async function POST(request: NextRequest) {
       const pCur = String(setRes.rows[0]?.primary_currency || 'USD').toUpperCase();
       const sCur = String(setRes.rows[0]?.secondary_currency || 'VES').toUpperCase();
       const defaultRate = Math.max(Number(setRes.rows[0]?.exchange_rate || 1), 0.0001);
+      const billingPolicy: TenantBillingPolicy = {
+        ...DEFAULT_BILLING_POLICY,
+        ...(setRes.rows[0]?.value?.billing_policy || {}),
+      };
       const methodCurrencies: Record<string, string> = {};
       for (const r of pmRes.rows) {
         const raw = String(r.currency || pCur).toUpperCase();
@@ -143,12 +153,13 @@ export async function POST(request: NextRequest) {
         primaryCurrency: pCur,
         secondaryCurrency: sCur,
         defaultRate,
+        billingPolicy,
         methodCurrencies,
       };
     });
 
     const isCxcActive = ctx.activePlugins.includes('credit_cxc');
-    const { defaultStoreId, primaryCurrency, secondaryCurrency, defaultRate, methodCurrencies } = metaInfo;
+    const { defaultStoreId, primaryCurrency, secondaryCurrency, defaultRate, billingPolicy, methodCurrencies } = metaInfo;
 
     let syncResult: Record<string, unknown> = {
       success: true,
@@ -405,6 +416,77 @@ export async function POST(request: NextRequest) {
           needsVerification: false,
           count: reconciledCount,
         });
+
+        // Emisión automática configurable en Facturación ERP (Nota de Entrega / Factura Fiscal)
+        const rawSaleMap = new Map(sales_batch.map((s) => [s.offline_ticket_ref, s]));
+        const docEligibleDetails = details.filter(
+          (d: { status?: string; order_id?: string }) => d.status === 'RECONCILED' && Boolean(d.order_id)
+        );
+        if (docEligibleDetails.length > 0) {
+          await withTenantDb(schemaName, ctx.staffProfileId, async (client) => {
+            const hasDocTable = await client.query(`SELECT to_regclass('commercial_documents') AS tbl`);
+            if (!hasDocTable.rows[0]?.tbl) return;
+
+            for (let idx = 0; idx < docEligibleDetails.length; idx++) {
+              const d = docEligibleDetails[idx] as {
+                offline_ref?: string;
+                order_id?: string;
+                fiscal_document?: Record<string, unknown>;
+                fiscal_error?: string;
+              };
+              const rawSale = d.offline_ref ? rawSaleMap.get(d.offline_ref) : undefined;
+              const normSale = normalizedBatch.find((s) => s.offline_ticket_ref === d.offline_ref);
+              if (!normSale || !d.order_id) continue;
+
+              const targetDocType = normSale.cxc_data
+                ? rawSale?.fiscal_document_type && rawSale.fiscal_document_type !== 'NONE'
+                  ? rawSale.fiscal_document_type
+                  : normSale.cxc_data.document_type === 'FISCAL_INVOICE'
+                    ? 'INVOICE'
+                    : billingPolicy.credit_sale_document
+                : (rawSale?.fiscal_document_type ?? billingPolicy.pos_default_document);
+
+              if (targetDocType !== 'DELIVERY_NOTE' && targetDocType !== 'INVOICE') continue;
+
+              const spName = `sp_pos_fiscal_${idx}`;
+              await client.query(`SAVEPOINT ${spName}`);
+              try {
+                const rpcPayload: Record<string, unknown> = {
+                  idempotency_key: deterministicFiscalUuid(`pos-auto-doc:${normSale.offline_ticket_ref}`),
+                  direction: 'SALE',
+                  document_type: targetDocType,
+                  channel: 'POS',
+                  source_order_id: d.order_id,
+                  store_id: normSale.store_id,
+                  party_name: normSale.customer_name,
+                  party_tax_id_type: rawSale?.customer_tax_id_type || null,
+                  party_tax_id_number:
+                    rawSale?.customer_tax_id_number?.trim() ||
+                    normSale.cxc_data?.customer_id_number ||
+                    undefined,
+                };
+                const docRes = await client.query(
+                  `SELECT platform.rpc_core_issue_document($1, $2::jsonb, $3) AS res`,
+                  [schemaName, JSON.stringify(rpcPayload), ctx.staffProfileId]
+                );
+                await client.query(`RELEASE SAVEPOINT ${spName}`);
+                const issuedDoc = docRes.rows[0]?.res?.document;
+                if (issuedDoc) {
+                  d.fiscal_document = {
+                    id: issuedDoc.id,
+                    document_number: issuedDoc.document_number,
+                    document_type: issuedDoc.document_type,
+                    total_primary: issuedDoc.total_primary,
+                  };
+                }
+              } catch (docErr) {
+                await client.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+                d.fiscal_error = docErr instanceof Error ? docErr.message : 'Error emitiendo comprobante POS';
+                console.warn('POS auto fiscal doc warning:', d.fiscal_error);
+              }
+            }
+          });
+        }
       }
     }
 

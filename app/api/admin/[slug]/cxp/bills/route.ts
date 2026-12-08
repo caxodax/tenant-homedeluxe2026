@@ -8,10 +8,14 @@ export const dynamic = 'force-dynamic';
 const manualBillSchema = z.object({
   supplier_id: z.string().uuid('ID de proveedor requerido'),
   supplier_bill_number: z.string().trim().optional().nullable(),
+  control_code: z.string().trim().max(64).optional().nullable(),
   issue_date: z.string().optional().nullable(),
   term_days: z.number().int().min(0).default(15),
   total_primary: z.number().positive('El monto total debe ser mayor a 0').optional(),
   total_usd: z.number().positive('El monto total debe ser mayor a 0').optional(),
+  subtotal_exempt_primary: z.number().min(0).optional(),
+  subtotal_taxable_primary: z.number().min(0).optional(),
+  tax_rate_percent: z.number().min(0).max(100).optional(),
   notes: z.string().trim().optional().nullable(),
 }).refine(data => (data.total_primary ?? data.total_usd) !== undefined, {
   message: 'El monto total es requerido',
@@ -228,9 +232,64 @@ export async function POST(
         staffProfileId,
       ]);
 
+      const bill = res.rows[0];
+      const purchaseLines: Array<Record<string, unknown>> = [];
+      const exemptAmt = Number(data.subtotal_exempt_primary || 0);
+      const taxableAmt = Number(data.subtotal_taxable_primary || 0);
+      const taxPct = Number(data.tax_rate_percent ?? (taxableAmt > 0 ? 16 : 0));
+
+      if (exemptAmt > 0) {
+        purchaseLines.push({
+          description: `Base Exenta (${data.supplier_bill_number || billNumber})`,
+          quantity: 1,
+          unit_price_primary: exemptAmt,
+          tax_rate_percent: 0,
+          tax_category: 'EXEMPT',
+          is_exempt: true,
+        });
+      }
+      if (taxableAmt > 0) {
+        purchaseLines.push({
+          description: `Base Gravada (${data.supplier_bill_number || billNumber})`,
+          quantity: 1,
+          unit_price_primary: taxableAmt,
+          tax_rate_percent: taxPct,
+          tax_category: 'STANDARD',
+          is_exempt: false,
+        });
+      }
+      if (purchaseLines.length === 0) {
+        purchaseLines.push({
+          description: `Factura Proveedor (${data.supplier_bill_number || billNumber})`,
+          quantity: 1,
+          unit_price_primary: totalAmount,
+          tax_rate_percent: 0,
+          tax_category: 'EXEMPT',
+          is_exempt: true,
+        });
+      }
+
+      const docRes = await client.query(
+        `SELECT platform.rpc_core_issue_document($1, $2::jsonb, $3) AS res`,
+        [
+          tenant.db_schema_name,
+          JSON.stringify({
+            direction: 'PURCHASE',
+            document_type: 'INVOICE',
+            source_cxp_bill_id: bill.id,
+            document_number: data.supplier_bill_number || billNumber,
+            control_code: data.control_code || null,
+            issue_date: issueDate,
+            lines: purchaseLines,
+          }),
+          staffProfileId,
+        ]
+      );
+
       return NextResponse.json({
         success: true,
-        bill: res.rows[0],
+        bill,
+        commercial_document: docRes.rows[0]?.res?.document || null,
       }, { status: 201 });
     });
   } catch (err: unknown) {

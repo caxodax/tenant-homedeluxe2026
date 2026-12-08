@@ -1,12 +1,17 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { toast } from 'sonner';
-import { ArrowLeftRight, Plus, Send, PackageCheck, X, Trash2, Sparkles } from 'lucide-react';
+import { ArrowLeftRight, Plus, Send, PackageCheck, Truck, X, Trash2, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { TransferReceiveModal } from './transfer-receive-modal';
+
+const WaybillIssueModal = dynamic(() =>
+  import('@/components/fiscal/waybill-issue-modal').then((m) => m.WaybillIssueModal)
+);
 
 interface StoreOption {
   id: string;
@@ -86,6 +91,7 @@ export default function TransfersAdminPage() {
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [receivingTransfer, setReceivingTransfer] = useState<TransferRow | null>(null);
+  const [waybillTransfer, setWaybillTransfer] = useState<TransferRow | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const [originId, setOriginId] = useState('');
@@ -380,6 +386,11 @@ export default function TransfersAdminPage() {
                       <PackageCheck className="h-3.5 w-3.5" /> Confirmar Recepción
                     </Button>
                   )}
+                  {['DISPATCHED', 'RECEIVED_PARTIAL', 'RECEIVED'].includes(tr.status) && (
+                    <Button size="sm" variant="outline" onClick={() => setWaybillTransfer(tr)} className="gap-1.5">
+                      <Truck className="h-3.5 w-3.5" /> Emitir Guía
+                    </Button>
+                  )}
                 </div>
               </div>
             );
@@ -396,6 +407,16 @@ export default function TransfersAdminPage() {
             setReceivingTransfer(null);
             loadData();
           }}
+        />
+      )}
+
+      {waybillTransfer && (
+        <WaybillIssueModal
+          slug={slug}
+          stockTransferId={waybillTransfer.id}
+          defaultRecipientName={waybillTransfer.destination_store_name}
+          onClose={() => setWaybillTransfer(null)}
+          onIssued={() => setWaybillTransfer(null)}
         />
       )}
 

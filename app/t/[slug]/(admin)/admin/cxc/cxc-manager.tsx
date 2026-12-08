@@ -1029,6 +1029,9 @@ function PaymentModal({
     setError(null);
 
     try {
+      if (paymentMethod === 'WITHHOLDING_CERT' && !reference.trim()) {
+        throw new Error('Ingresa el número de comprobante de retención en Referencia');
+      }
       const res = await fetch(`/api/admin/${slug}/cxc/payments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1042,6 +1045,10 @@ function PaymentModal({
           tranche_id: selectedTrancheId || undefined,
           fee_amount_usd: parseDecimalForDb(feeAmountUsd),
           notes: notes.trim() || undefined,
+          withholding:
+            paymentMethod === 'WITHHOLDING_CERT'
+              ? { certificate_number: reference.trim() }
+              : undefined,
         }),
       });
 
@@ -1230,6 +1237,7 @@ function PaymentModal({
                 <option value="PAGO_MOVIL">Pago Móvil (Bolívares BCV)</option>
                 <option value="TRANSFERENCIA_VES">Transferencia Bancaria (Bs)</option>
                 <option value="PUNTO_VENTA">Punto de Venta / Tarjeta Débito</option>
+                <option value="WITHHOLDING_CERT">Comprobante de Retención Fiscal</option>
                 {account.account_type === 'BNPL_FINANCING' && (
                   <option value="CASHEA_SETTLEMENT">Liquidación Banco Cashea</option>
                 )}

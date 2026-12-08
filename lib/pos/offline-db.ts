@@ -1,4 +1,5 @@
 import Dexie, { Table } from 'dexie';
+import type { AutoEmitDocMode, TenantBillingPolicy } from '@/lib/fiscal/types';
 
 export interface OfflineSale {
   id?: number;
@@ -7,6 +8,9 @@ export interface OfflineSale {
   store_id: string;
   customer_name: string;
   customer_phone: string;
+  fiscal_document_type?: AutoEmitDocMode;
+  customer_tax_id_type?: string | null;
+  customer_tax_id_number?: string | null;
   items: Array<{
     product_id: string;
     product_name: string;
@@ -107,6 +111,7 @@ export interface CachedPosCatalog {
         is_active: boolean;
       }>;
     };
+    billing_policy?: TenantBillingPolicy;
   };
   updated_at: number;
 }

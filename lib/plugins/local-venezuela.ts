@@ -3,6 +3,7 @@
  * Módulo de dominio bimonetario, fiscal y bancario nacional (VET).
  * Principio Ponytail: Cero dependencias externas pesadas, funciones puras y tipado estricto.
  */
+import type { LocalizationFiscalPreset } from '@/lib/fiscal/types';
 
 // ============================================================================
 // 1. BANCOS NACIONALES (SUDEBAN)
@@ -582,4 +583,225 @@ export function generateSeniatSalesBookCsv(options: {
   lines.push(totalRow.join(','));
 
   return lines.join('\r\n');
+}
+
+
+// ============================================================================
+// 6. PRESET FISCAL INTERNACIONAL Y EXPORTADORES SENIAT (FASE 22)
+// ============================================================================
+
+export const VENEZUELA_FISCAL_PRESET: LocalizationFiscalPreset = {
+  countryCode: 'VE',
+  defaultTaxRates: [
+    { code: 'EXEMPT_0', name: 'Exento / No Sujeto (0%)', taxScope: 'LINE_TAX', taxCategory: 'EXEMPT', ratePercent: 0, isExempt: true },
+    { code: 'VAT_GENERAL_16', name: 'IVA General (16%)', taxScope: 'LINE_TAX', taxCategory: 'STANDARD', ratePercent: 16 },
+    { code: 'VAT_REDUCED_8', name: 'IVA Reducido (8%)', taxScope: 'LINE_TAX', taxCategory: 'REDUCED', ratePercent: 8 },
+    { code: 'VAT_LUXURY_31', name: 'IVA Suntuario (31%)', taxScope: 'LINE_TAX', taxCategory: 'ADDITIONAL', ratePercent: 31 },
+    {
+      code: 'FX_CASH_SURCHARGE_3',
+      name: 'Recargo Divisas Efectivo IGTF (3%)',
+      taxScope: 'PAYMENT_METHOD_TAX',
+      taxCategory: 'SURCHARGE',
+      ratePercent: 3,
+      appliesToCurrencies: ['USD', 'EUR'],
+      appliesToMethods: ['CASH_USD', 'CASH_EUR'],
+    },
+  ],
+  defaultWithholdingConcepts: [
+    { code: 'WHT_VAT_75', name: 'Retención IVA Contribuyente 75%', taxCategory: 'INDIRECT_TAX', externalConceptCode: 'IVA-75', voucherTypeCode: 'IVA', baseType: 'TAX_AMOUNT', minBasePrimary: 0, ratePercent: 75 },
+    { code: 'WHT_VAT_100', name: 'Retención IVA Total 100%', taxCategory: 'INDIRECT_TAX', externalConceptCode: 'IVA-100', voucherTypeCode: 'IVA', baseType: 'TAX_AMOUNT', minBasePrimary: 0, ratePercent: 100 },
+    { code: 'WHT_ISLR_NAT_1', name: 'Retención ISLR Servicios PN (1%)', taxCategory: 'INCOME_TAX', externalConceptCode: '001', voucherTypeCode: 'ISLR', baseType: 'TAXABLE_SUBTOTAL', minBasePrimary: 0, ratePercent: 1 },
+    { code: 'WHT_ISLR_JUR_2', name: 'Retención ISLR Servicios PJ (2%)', taxCategory: 'INCOME_TAX', externalConceptCode: '055', voucherTypeCode: 'ISLR', baseType: 'TAXABLE_SUBTOTAL', minBasePrimary: 0, ratePercent: 2 },
+    { code: 'WHT_ISLR_HON_3', name: 'Retención ISLR Honorarios PN (3%)', taxCategory: 'INCOME_TAX', externalConceptCode: '003', voucherTypeCode: 'ISLR', baseType: 'TAXABLE_SUBTOTAL', minBasePrimary: 0, ratePercent: 3 },
+    { code: 'WHT_ISLR_HON_5', name: 'Retención ISLR Honorarios PJ (5%)', taxCategory: 'INCOME_TAX', externalConceptCode: '053', voucherTypeCode: 'ISLR', baseType: 'TAXABLE_SUBTOTAL', minBasePrimary: 0, ratePercent: 5 },
+  ],
+  validateTaxId: (_type, value) => isValidCedulaOrRif(value),
+  exporters: [
+    { id: 'sales_csv', label: 'Libro de Ventas SENIAT (CSV)', mimeType: 'text/csv' },
+    { id: 'purchases_csv', label: 'Libro de Compras SENIAT (CSV)', mimeType: 'text/csv' },
+    { id: 'iva_txt', label: 'TXT Quincenal Retenciones IVA', mimeType: 'text/plain' },
+    { id: 'islr_xml', label: 'XML Mensual Retenciones ISLR', mimeType: 'application/xml' },
+  ],
+};
+
+export interface CommercialDocForLedger {
+  id: string;
+  direction: 'SALE' | 'PURCHASE';
+  document_type: string;
+  document_number: string;
+  control_code?: string | null;
+  origin_document_number?: string | null;
+  issue_date: string;
+  status: string;
+  party_name: string;
+  party_tax_id_type?: string | null;
+  party_tax_id_number: string;
+  exchange_rate_applied: number | string;
+  subtotal_exempt_primary: number | string;
+  subtotal_taxable_primary: number | string;
+  line_tax_total_primary: number | string;
+  payment_surcharge_base_primary?: number | string;
+  payment_surcharge_tax_primary?: number | string;
+  total_primary: number | string;
+  total_secondary?: number | string;
+}
+
+function toIsoDate(val: unknown): string {
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  return String(val || '').slice(0, 10);
+}
+
+export function generateLedgerCsvFromCommercialDocs(options: {
+  direction: 'SALE' | 'PURCHASE';
+  docs: CommercialDocForLedger[];
+  businessName: string;
+  rif: string;
+  periodLabel: string;
+}): string {
+  const { direction, docs, businessName, rif, periodLabel } = options;
+  const title = direction === 'SALE'
+    ? 'LIBRO DE VENTAS E INGRESOS (Providencia SNAT/2011/00071)'
+    : 'LIBRO DE COMPRAS FISCAL (Providencia SNAT/2011/00071)';
+
+  const out: string[] = [
+    `"${title}"`,
+    `"CONTRIBUYENTE:","${businessName.replace(/"/g, '""')}"`,
+    `"RIF:","${rif}"`,
+    `"PERIODO:","${periodLabel}"`,
+    '',
+    [
+      'Nro Operación', 'Fecha', 'RIF Tercero', 'Nombre / Razón Social', 'Tipo Doc.',
+      'Nro Documento', 'Nro Control', 'Doc. Afectado', 'Estado',
+      'Exento (Bs.)', 'Base Imponible (Bs.)', 'IVA (Bs.)', 'IGTF (Bs.)', 'Total (Bs.)', 'Total Divisa', 'Tasa',
+    ].map((h) => `"${h}"`).join(','),
+  ];
+
+  docs.forEach((d, idx) => {
+    const rate = Math.max(Number(d.exchange_rate_applied || 1), 1);
+    const sign = d.status === 'VOIDED' ? 0 : d.document_type === 'CREDIT_NOTE' ? -1 : 1;
+    const exemptSec = Number(d.subtotal_exempt_primary || 0) * rate * sign;
+    const taxableSec = Number(d.subtotal_taxable_primary || 0) * rate * sign;
+    const taxSec = Number(d.line_tax_total_primary || 0) * rate * sign;
+    const surSec = Number(d.payment_surcharge_tax_primary || 0) * rate * sign;
+    const totSec = (Number(d.total_secondary || 0) > 0 ? Number(d.total_secondary) : Number(d.total_primary || 0) * rate) * sign;
+    const totPri = Number(d.total_primary || 0) * sign;
+    const partyDoc = d.party_tax_id_type ? `${d.party_tax_id_type}-${d.party_tax_id_number}` : d.party_tax_id_number;
+    const docTag =
+      d.document_type === 'INVOICE' ? 'FAC'
+      : d.document_type === 'CREDIT_NOTE' ? 'NC'
+      : d.document_type === 'DEBIT_NOTE' ? 'ND'
+      : 'NE';
+
+    out.push([
+      idx + 1,
+      `"${toIsoDate(d.issue_date)}"`,
+      `"${partyDoc}"`,
+      `"${String(d.party_name || '').replace(/"/g, '""')}"`,
+      `"${docTag}"`,
+      `"${d.document_number}"`,
+      `"${d.control_code || ''}"`,
+      `"${d.origin_document_number || ''}"`,
+      `"${d.status}"`,
+      exemptSec.toFixed(2),
+      taxableSec.toFixed(2),
+      taxSec.toFixed(2),
+      surSec.toFixed(2),
+      totSec.toFixed(2),
+      totPri.toFixed(2),
+      rate.toFixed(4),
+    ].join(','));
+  });
+
+  return out.join('\r\n');
+}
+
+export interface WithholdingExportLine {
+  certificate_number: string;
+  tax_period: string;
+  issued_at: string;
+  party_tax_id_type?: string | null;
+  party_tax_id_number: string;
+  referenced_doc_type: string;
+  referenced_doc_sequence: string;
+  referenced_doc_control_code?: string | null;
+  referenced_doc_date: string;
+  doc_total_primary: number | string;
+  doc_exempt_primary: number | string;
+  taxable_base_primary: number | string;
+  doc_tax_rate_percent: number | string;
+  doc_tax_amount_primary: number | string;
+  withholding_rate_percent: number | string;
+  withheld_amount_primary: number | string;
+  external_concept_code?: string | null;
+  exchange_rate_applied: number | string;
+}
+
+export function generateSeniatIvaWithholdingTxt(options: {
+  agentRif: string;
+  lines: WithholdingExportLine[];
+}): string {
+  const cleanAgent = options.agentRif.toUpperCase().replace(/[^VEJG0-9]/g, '');
+  return options.lines
+    .map((l) => {
+      const rate = Math.max(Number(l.exchange_rate_applied || 1), 1);
+      const supplierRif = `${l.party_tax_id_type || 'J'}${l.party_tax_id_number}`.replace(/[^VEJG0-9]/g, '');
+      const docType = l.referenced_doc_type === 'CREDIT_NOTE' ? '03' : l.referenced_doc_type === 'DEBIT_NOTE' ? '02' : '01';
+      return [
+        cleanAgent,
+        String(l.tax_period).replace('-', ''),
+        toIsoDate(l.referenced_doc_date),
+        'C',
+        docType,
+        supplierRif,
+        l.referenced_doc_sequence,
+        l.referenced_doc_control_code || '00',
+        (Number(l.doc_total_primary) * rate).toFixed(2),
+        (Number(l.taxable_base_primary) * rate).toFixed(2),
+        (Number(l.withheld_amount_primary) * rate).toFixed(2),
+        '0',
+        l.certificate_number,
+        (Number(l.doc_exempt_primary || 0) * rate).toFixed(2),
+        Number(l.doc_tax_rate_percent || 0).toFixed(2),
+        '0',
+      ].join('\t');
+    })
+    .join('\r\n');
+}
+
+function escapeXml(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function generateSeniatIslrWithholdingXml(options: {
+  agentRif: string;
+  periodYYYYMM: string;
+  lines: WithholdingExportLine[];
+}): string {
+  const cleanAgent = escapeXml(options.agentRif.toUpperCase().replace(/[^VEJG0-9]/g, ''));
+  const details = options.lines
+    .map((l) => {
+      const rate = Math.max(Number(l.exchange_rate_applied || 1), 1);
+      const rifRetenido = escapeXml(`${l.party_tax_id_type || 'J'}${l.party_tax_id_number}`.replace(/[^VEJG0-9]/g, ''));
+      const fechaIso = toIsoDate(l.referenced_doc_date);
+      const fechaFmt = `${fechaIso.slice(8, 10)}/${fechaIso.slice(5, 7)}/${fechaIso.slice(0, 4)}`;
+      return [
+        '  <DetalleRetencion>',
+        `    <RifRetenido>${rifRetenido}</RifRetenido>`,
+        `    <NumeroFactura>${escapeXml(l.referenced_doc_sequence)}</NumeroFactura>`,
+        `    <NumeroControl>${escapeXml(l.referenced_doc_control_code || '00')}</NumeroControl>`,
+        `    <FechaOperacion>${fechaFmt}</FechaOperacion>`,
+        `    <CodigoConcepto>${escapeXml(l.external_concept_code || '055')}</CodigoConcepto>`,
+        `    <MontoOperacion>${(Number(l.taxable_base_primary) * rate).toFixed(2)}</MontoOperacion>`,
+        `    <PorcentajeRetencion>${Number(l.withholding_rate_percent).toFixed(2)}</PorcentajeRetencion>`,
+        `    <MontoRetenido>${(Number(l.withheld_amount_primary) * rate).toFixed(2)}</MontoRetenido>`,
+        '  </DetalleRetencion>',
+      ].join('\n');
+    })
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<RelacionRetencionesISLR RifAgente="${cleanAgent}" Periodo="${escapeXml(options.periodYYYYMM)}">\n${details}\n</RelacionRetencionesISLR>\n`;
 }

@@ -16,6 +16,7 @@ import {
   UtensilsCrossed,
   ChefHat,
   FileText,
+  FileCheck2,
   Briefcase,
   Receipt,
   Truck,
@@ -51,6 +52,7 @@ export const NAV_SECTIONS: NavSection[] = [
     items: [
       { label: 'Dashboard', href: '', icon: LayoutDashboard, permission: 'dashboard', badgeColor: 'emerald' },
       { label: 'Pedidos', href: '/orders', icon: ShoppingCart, permission: 'orders', badgeColor: 'blue' },
+      { label: 'Facturación', href: '/billing', icon: FileCheck2, permission: 'orders', badgeColor: 'emerald' },
       { label: 'Cotizaciones', href: '/sales/quotes', icon: FileText, permission: 'quotes', badgeColor: 'blue', plugin: 'sales_team' },
       { label: 'CxC / Crédito', href: '/cxc', icon: Receipt, permission: 'cxc', badgeColor: 'blue', plugin: 'credit_cxc' },
       { label: 'CxP / Proveedores', href: '/cxp', icon: Truck, permission: 'finance', badgeColor: 'purple', plugin: 'payables_cxp' },
@@ -115,7 +117,8 @@ export function getVisibleNavSections(opts: {
         !(item.href === '/food-service' && tablesEnabled === false) &&
         !(item.href === '/stores' && !canManageStores) &&
         !(item.href === '/transfers' && !canManageTransfers) &&
-        !(item.href === '/treasury' && !canManageTreasury)
+        !(item.href === '/treasury' && !canManageTreasury) &&
+        !(item.href === '/billing' && (role === 'KITCHEN' || role === 'DELIVERY'))
     ),
   })).filter((section) => section.items.length > 0);
 }

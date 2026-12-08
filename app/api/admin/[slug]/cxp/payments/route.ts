@@ -8,14 +8,22 @@ export const dynamic = 'force-dynamic';
 const payBillSchema = z.object({
   bill_id: z.string().uuid('ID de factura requerido'),
   account_id: z.string().uuid('ID de cuenta de pago requerido'),
-  amount_primary: z.number().positive().optional(),
-  amount_usd: z.number().positive().optional(),
+  amount_primary: z.number().min(0).optional(),
+  amount_usd: z.number().min(0).optional(),
   currency: z.string().default('USD'),
-  original_amount: z.number().positive('El monto debe ser mayor a 0'),
+  original_amount: z.number().min(0, 'El monto no puede ser negativo'),
   exchange_rate: z.number().positive('La tasa debe ser mayor a 0').default(1.0),
   rate_override_reason: z.string().trim().optional().nullable(),
   notes: z.string().trim().optional().nullable(),
   voucher_r2_key: z.string().trim().optional().nullable(),
+  withholding: z
+    .object({
+      concept_id: z.string().uuid(),
+      control_code: z.string().trim().max(64).optional().nullable(),
+      certificate_number: z.string().trim().max(48).optional().nullable(),
+    })
+    .optional()
+    .nullable(),
 });
 
 export async function GET(
@@ -123,29 +131,97 @@ export async function POST(
     );
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const res = await client.query(`
-        SELECT platform.rpc_cxp_pay_bill($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) as result;
-      `, [
-        tenant.db_schema_name,
-        data.bill_id,
-        data.account_id,
-        amountPrimary,
-        data.currency,
-        data.exchange_rate,
-        data.rate_override_reason || null,
-        staffProfileId,
-        data.notes || null,
-        data.voucher_r2_key || null,
-      ]);
+      let withholdingResult: Record<string, unknown> | null = null;
+      if (data.withholding?.concept_id) {
+        const billRes = await client.query(
+          `SELECT id, internal_number, supplier_bill_number, issue_date, total_primary,
+                  control_code, commercial_document_id, subtotal_taxable_primary, tax_amount_primary
+           FROM cxp_bills WHERE id = $1 FOR UPDATE`,
+          [data.bill_id]
+        );
+        const bill = billRes.rows[0];
+        if (!bill) throw new Error('Factura CxP no encontrada');
+        let docId = bill.commercial_document_id as string | null;
+        if (!docId) {
+          const docOut = await client.query(
+            `SELECT platform.rpc_core_issue_document($1, $2::jsonb, $3) AS res`,
+            [
+              tenant.db_schema_name,
+              JSON.stringify({
+                direction: 'PURCHASE',
+                document_type: 'INVOICE',
+                source_cxp_bill_id: bill.id,
+                document_number: bill.supplier_bill_number || bill.internal_number,
+                control_code: data.withholding.control_code || bill.control_code || null,
+                issue_date: bill.issue_date,
+                lines: [
+                  {
+                    description: `Compra ${bill.supplier_bill_number || bill.internal_number}`,
+                    quantity: 1,
+                    unit_price_primary: Number(bill.total_primary),
+                    tax_rate_percent: 0,
+                    tax_category: 'EXEMPT',
+                    is_exempt: true,
+                  },
+                ],
+              }),
+              staffProfileId,
+            ]
+          );
+          docId = docOut.rows[0]?.res?.document?.id || null;
+        }
+        const whtRes = await client.query(
+          `SELECT platform.rpc_core_record_withholding($1, $2::jsonb, $3) AS res`,
+          [
+            tenant.db_schema_name,
+            JSON.stringify({
+              direction: 'OUTBOUND_PURCHASE',
+              certificate_number: data.withholding.certificate_number || undefined,
+              lines: [
+                {
+                  document_id: docId,
+                  concept_id: data.withholding.concept_id,
+                  referenced_doc_control_code: data.withholding.control_code || bill.control_code || undefined,
+                },
+              ],
+            }),
+            staffProfileId,
+          ]
+        );
+        withholdingResult = whtRes.rows[0]?.res || null;
+      }
 
-      const result = res.rows[0]?.result;
-      if (!result?.success) {
-        throw new Error(result?.message || 'Error al procesar el abono a la factura');
+      if (amountPrimary <= 0 && !withholdingResult) {
+        throw new Error('El monto del pago debe ser mayor a 0.');
+      }
+
+      let result: Record<string, unknown> | null = null;
+      if (amountPrimary > 0) {
+        const res = await client.query(`
+          SELECT platform.rpc_cxp_pay_bill($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) as result;
+        `, [
+          tenant.db_schema_name,
+          data.bill_id,
+          data.account_id,
+          amountPrimary,
+          data.currency,
+          data.exchange_rate,
+          data.rate_override_reason || null,
+          staffProfileId,
+          data.notes || null,
+          data.voucher_r2_key || null,
+        ]);
+
+        result = res.rows[0]?.result;
+        if (!result?.success) {
+          throw new Error((result?.message as string) || 'Error al procesar el abono a la factura');
+        }
       }
 
       return NextResponse.json({
         success: true,
         payment: result,
+        withholding: withholdingResult,
       }, { status: 201 });
     });
   } catch (err: unknown) {

@@ -3,6 +3,8 @@ import { assertValidTenantSchema, pool, withTenantDb } from '@/lib/db';
 import { hasPermission } from '@/lib/auth/rbac';
 import { assertValidUuid, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
+import { deterministicFiscalUuid } from '@/lib/fiscal/crypto';
+import { DEFAULT_BILLING_POLICY } from '@/lib/fiscal/types';
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { broadcastTenantOrderEvent } from '@/lib/realtime/tenant-orders-channel';
@@ -127,7 +129,7 @@ async function loadFullOrderDetail(schema: string, orderId: string) {
     if ((orderRes.rowCount || 0) === 0) return null;
     const order = orderRes.rows[0];
 
-    const [itemsRes, paymentsRes, auditRes, movementsRes, settingsRes, dispatchRes] = await Promise.all([
+    const [itemsRes, paymentsRes, auditRes, movementsRes, settingsRes, dispatchRes, fiscalDocsRes, waybillsRes] = await Promise.all([
       client.query(
         `SELECT oi.*, oi.unit_price_primary as unit_price_usd, oi.total_price_primary as total_price_usd, p.sku, p.image_url
          FROM order_items oi
@@ -172,6 +174,20 @@ async function loadFullOrderDetail(schema: string, orderId: string) {
          LIMIT 1`,
         [orderId]
       ).catch(() => ({ rows: [] })),
+      client.query(
+        `SELECT id, document_type, document_number, control_code, status, edi_status, total_primary, total_secondary, converted_to_invoice_id, issue_date
+         FROM commercial_documents
+         WHERE source_order_id = $1
+         ORDER BY created_at DESC`,
+        [orderId]
+      ).catch(() => ({ rows: [] })),
+      client.query(
+        `SELECT id, waybill_number, control_code, status, edi_status, driver_name, vehicle_plate, departure_at
+         FROM dispatch_waybills
+         WHERE order_id = $1
+         ORDER BY created_at DESC`,
+        [orderId]
+      ).catch(() => ({ rows: [] })),
     ]);
 
     const settings = settingsRes.rows[0] || null;
@@ -193,6 +209,8 @@ async function loadFullOrderDetail(schema: string, orderId: string) {
       audit_logs: auditRes.rows,
       inventory_movements: movementsRes.rows,
       dispatch: dispatchRes.rows[0] || null,
+      fiscal_documents: fiscalDocsRes.rows || [],
+      waybills: waybillsRes.rows || [],
       settings,
     };
   });
@@ -267,6 +285,89 @@ export async function PATCH(
       orderDeliveryType = order.delivery_type || null;
 
       if (payload.action === 'UPDATE_STATUS') {
+        if (payload.status === 'CANCELLED' && order.status !== 'CANCELLED') {
+          const activeFiscalDocs = await client.query(
+            `SELECT id FROM commercial_documents
+             WHERE source_order_id = $1 AND status = 'ISSUED'
+             ORDER BY (document_type IN ('CREDIT_NOTE', 'DEBIT_NOTE', 'INVOICE')) DESC, created_at DESC`,
+            [id]
+          ).catch(() => ({ rows: [] as Array<{ id: string }> }));
+
+          for (const fd of activeFiscalDocs.rows) {
+            try {
+              await client.query(`SELECT platform.rpc_core_void_document($1, $2, $3, $4)`, [
+                tenant.db_schema_name,
+                fd.id,
+                payload.note || `Cancelación de pedido #${order.order_number}`,
+                staffUuid,
+              ]);
+            } catch (voidErr) {
+              throw new TenantAuthError(
+                voidErr instanceof Error
+                  ? voidErr.message
+                  : 'Este pedido posee documentos fiscales cerrados; emita una Nota de Crédito en Facturación.',
+                409
+              );
+            }
+          }
+
+          // F-02: Reingresar inventario neto descontado una sola vez (Products -> Variants -> Inventory)
+          const netOutRes = await client.query(
+            `SELECT im.store_id, im.product_id, im.variant_id, SUM(im.quantity_change) AS net_change
+             FROM inventory_movements im
+             JOIN products p ON p.id = im.product_id
+             WHERE im.reference_id = $1 AND p.track_inventory = true
+             GROUP BY im.store_id, im.product_id, im.variant_id
+             HAVING SUM(im.quantity_change) < -0.0005
+             ORDER BY im.product_id ASC, im.variant_id ASC NULLS FIRST`,
+            [order.order_number]
+          );
+
+          if ((netOutRes.rowCount || 0) > 0) {
+            const pIds = Array.from(new Set(netOutRes.rows.map((r) => r.product_id))).sort();
+            await client.query(`SELECT id FROM products WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`, [pIds]);
+            const vIds = Array.from(new Set(netOutRes.rows.map((r) => r.variant_id).filter(Boolean))).sort();
+            if (vIds.length > 0) {
+              await client.query(`SELECT id FROM product_variants WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`, [vIds]);
+            }
+
+            for (const row of netOutRes.rows) {
+              const qtyReturn = Math.abs(Number(row.net_change));
+              const invRes = await client.query(
+                `SELECT id, quantity FROM inventory
+                 WHERE store_id = $1 AND product_id = $2 AND variant_id IS NOT DISTINCT FROM $3
+                 FOR UPDATE`,
+                [row.store_id, row.product_id, row.variant_id || null]
+              );
+              if ((invRes.rowCount || 0) > 0) {
+                const prevQty = Number(invRes.rows[0].quantity);
+                const newQty = Number((prevQty + qtyReturn).toFixed(3));
+                await client.query(`UPDATE inventory SET quantity = $1, updated_at = now() WHERE id = $2`, [
+                  newQty,
+                  invRes.rows[0].id,
+                ]);
+                await client.query(
+                  `INSERT INTO inventory_movements (
+                     store_id, product_id, variant_id, quantity_change, previous_quantity,
+                     new_quantity, movement_type, reference_id, notes, created_by
+                   ) VALUES ($1, $2, $3, $4, $5, $6, 'RETURN_IN', $7, $8, $9)`,
+                  [
+                    row.store_id,
+                    row.product_id,
+                    row.variant_id || null,
+                    qtyReturn,
+                    prevQty,
+                    newQty,
+                    order.order_number,
+                    payload.note || `Reverso automático por cancelación de orden #${order.order_number}`,
+                    staffUuid,
+                  ]
+                );
+              }
+            }
+          }
+        }
+
         resultingOrderStatus = payload.status;
         await client.query(
           `UPDATE orders SET status = $1, updated_at = now() WHERE id = $2`,
@@ -537,6 +638,51 @@ export async function PATCH(
           oldData: null,
           newData: { driver_id: payload.driver_id, dispatch_id: dispatchId },
         });
+      }
+
+      // Emisión automática en Pedidos Web/Admin al verificar pago o confirmar/entregar pedido
+      const shouldAutoEmitWebDoc =
+        payload.action === 'VERIFY_PAYMENT' ||
+        (payload.action === 'UPDATE_STATUS' && (payload.status === 'CONFIRMED' || payload.status === 'DELIVERED'));
+      if (shouldAutoEmitWebDoc && resultingOrderStatus !== 'CANCELLED') {
+        const spName = 'sp_web_auto_fiscal';
+        await client.query(`SAVEPOINT ${spName}`);
+        try {
+          const tblCheck = await client.query(`SELECT to_regclass('commercial_documents') AS tbl`);
+          if (tblCheck.rows[0]?.tbl) {
+            const existsDoc = await client.query(
+              `SELECT 1 FROM commercial_documents WHERE source_order_id = $1 AND status = 'ISSUED' LIMIT 1`,
+              [id]
+            );
+            if ((existsDoc.rowCount || 0) === 0) {
+              const polRes = await client.query(
+                `SELECT value->'billing_policy'->>'web_order_auto_document' AS mode FROM settings WHERE key = 'general' LIMIT 1`
+              );
+              const rawMode = polRes.rows[0]?.mode;
+              const autoDocType =
+                rawMode === 'DELIVERY_NOTE' || rawMode === 'INVOICE' || rawMode === 'NONE'
+                  ? rawMode
+                  : DEFAULT_BILLING_POLICY.web_order_auto_document;
+              if (autoDocType !== 'NONE') {
+                await client.query(`SELECT platform.rpc_core_issue_document($1, $2::jsonb, $3)`, [
+                  tenant.db_schema_name,
+                  JSON.stringify({
+                    idempotency_key: deterministicFiscalUuid(`web-order-doc:${id}`),
+                    direction: 'SALE',
+                    document_type: autoDocType,
+                    channel: 'WEB',
+                    source_order_id: id,
+                  }),
+                  staffUuid,
+                ]);
+              }
+            }
+          }
+          await client.query(`RELEASE SAVEPOINT ${spName}`);
+        } catch (autoErr) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+          console.warn('Web order auto fiscal doc warning:', autoErr instanceof Error ? autoErr.message : autoErr);
+        }
       }
     });
 

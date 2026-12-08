@@ -8,10 +8,13 @@ import {
 import { invalidateTenantCache } from '@/lib/tenant';
 import {
   fetchOfficialBcvRate,
-  generateSeniatSalesBookCsv,
-  OrderForSalesBook,
+  generateLedgerCsvFromCommercialDocs,
+  generateSeniatIvaWithholdingTxt,
+  generateSeniatIslrWithholdingXml,
   calculateEffectiveRate,
   BcvRegimeMode,
+  type CommercialDocForLedger,
+  type WithholdingExportLine,
 } from '@/lib/plugins/local-venezuela';
 import { z } from 'zod';
 
@@ -28,41 +31,99 @@ export async function GET(
     const schema = tenant.db_schema_name;
     const format = request.nextUrl.searchParams.get('format');
 
-    // 1. Exportación de Libro de Ventas SENIAT en CSV
-    if (format === 'csv') {
-      const [ordersData, settingsData] = await withTenantDb(schema, null, async (client) => {
-        const oRes = await client.query(`
-          SELECT id, order_number, created_at, status, customer_name, customer_id_number,
-                 total_primary AS total_usd, total_secondary AS total_ves, exchange_rate_applied, subtotal_exempt_usd,
-                 subtotal_taxable_usd, iva_amount_usd, igtf_amount_usd,
-                 fiscal_invoice_number, fiscal_control_number
-          FROM orders
-          ORDER BY created_at ASC
-          LIMIT 1000
-        `);
-        const sRes = await client.query(`
-          SELECT business_name, value FROM settings WHERE key = 'general' LIMIT 1
-        `);
-        return [oRes.rows, sRes.rows[0]];
+    // 1. Exportaciones regulatorias en streaming desde núcleo universal commercial_documents & tax_withholding_vouchers
+    const exportPeriod = request.nextUrl.searchParams.get('period') || new Date().toISOString().slice(0, 7);
+    if (format === 'csv' || format === 'sales_csv' || format === 'purchases_csv' || format === 'iva_txt' || format === 'islr_xml') {
+      const data = await withTenantDb(schema, null, async (client) => {
+        const sRes = await client.query(`SELECT business_name, value FROM settings WHERE key = 'general' LIMIT 1`);
+        const emitterRif = sRes.rows[0]?.value?.fiscal_rif || 'J-50123456-7';
+        const emitterName = sRes.rows[0]?.business_name || tenant.name;
+
+        if (format === 'iva_txt' || format === 'islr_xml') {
+          const taxCat = format === 'iva_txt' ? 'INDIRECT_TAX' : 'INCOME_TAX';
+          const wRes = await client.query(
+            `SELECT v.certificate_number, v.tax_period, v.issued_at, v.party_tax_id_type, v.party_tax_id_number,
+                    v.exchange_rate_applied, l.referenced_doc_type, l.referenced_doc_sequence,
+                    l.referenced_doc_control_code, l.referenced_doc_date, l.doc_total_primary,
+                    l.doc_exempt_primary, l.taxable_base_primary, l.doc_tax_rate_percent,
+                    l.doc_tax_amount_primary, l.withholding_rate_percent, l.withheld_amount_primary,
+                    l.external_concept_code
+             FROM tax_withholding_vouchers v
+             JOIN tax_withholding_lines l ON l.voucher_id = v.id
+             WHERE v.direction = 'OUTBOUND_PURCHASE'
+               AND v.status = 'POSTED'
+               AND v.tax_category = $1
+               AND v.tax_period = $2
+             ORDER BY v.issued_at ASC, v.certificate_number ASC`,
+            [taxCat, exportPeriod]
+          );
+          return { emitterRif, emitterName, rows: wRes.rows };
+        }
+
+        const dir = format === 'purchases_csv' ? 'PURCHASE' : 'SALE';
+        const dRes = await client.query(
+          `SELECT d.id, d.direction, d.document_type, d.document_number, d.control_code,
+                  orig.document_number AS origin_document_number, d.issue_date, d.status,
+                  d.party_name, d.party_tax_id_type, d.party_tax_id_number, d.exchange_rate_applied,
+                  d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
+                  d.payment_surcharge_base_primary, d.payment_surcharge_tax_primary,
+                  d.total_primary, d.total_secondary
+           FROM commercial_documents d
+           LEFT JOIN commercial_documents orig ON orig.id = d.origin_document_id
+           WHERE d.direction = $1
+             AND d.document_type IN ('INVOICE', 'CREDIT_NOTE', 'DEBIT_NOTE')
+             AND to_char(d.issue_date, 'YYYY-MM') = $2
+           ORDER BY d.issue_date ASC, d.sequence_number ASC`,
+          [dir, exportPeriod]
+        );
+        return { emitterRif, emitterName, rows: dRes.rows };
       });
 
-      const emitterRif = settingsData?.value?.fiscal_rif || 'J-50123456-7';
-      const emitterName = settingsData?.business_name || tenant.name;
-      const period = new Date().toISOString().slice(0, 7);
+      let content = '';
+      let contentType = 'text/csv; charset=utf-8';
+      let filename = `Libro_Ventas_${exportPeriod}.csv`;
 
-      const csvContent = generateSeniatSalesBookCsv({
-        orders: ordersData as OrderForSalesBook[],
-        businessName: emitterName,
-        rif: emitterRif,
-        periodLabel: `PERIODO ${period}`,
+      if (format === 'iva_txt') {
+        content = generateSeniatIvaWithholdingTxt({
+          agentRif: data.emitterRif,
+          lines: data.rows as WithholdingExportLine[],
+        });
+        contentType = 'text/plain; charset=utf-8';
+        filename = `Retenciones_IVA_${exportPeriod}.txt`;
+      } else if (format === 'islr_xml') {
+        content = generateSeniatIslrWithholdingXml({
+          agentRif: data.emitterRif,
+          periodYYYYMM: exportPeriod.replace('-', ''),
+          lines: data.rows as WithholdingExportLine[],
+        });
+        contentType = 'application/xml; charset=utf-8';
+        filename = `Retenciones_ISLR_${exportPeriod}.xml`;
+      } else {
+        const dir = format === 'purchases_csv' ? 'PURCHASE' : 'SALE';
+        content = generateLedgerCsvFromCommercialDocs({
+          direction: dir,
+          docs: data.rows as CommercialDocForLedger[],
+          businessName: data.emitterName,
+          rif: data.emitterRif,
+          periodLabel: `PERIODO ${exportPeriod}`,
+        });
+        filename = dir === 'PURCHASE' ? `Libro_Compras_${exportPeriod}.csv` : `Libro_Ventas_${exportPeriod}.csv`;
+      }
+
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(content));
+          controller.close();
+        },
       });
 
-      return new NextResponse(csvContent, {
+      return new NextResponse(stream, {
         status: 200,
         headers: {
-          'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': `attachment; filename="Libro_Ventas_SENIAT_${period}.csv"`,
-          'Cache-Control': 'no-store',
+          'Content-Type': contentType,
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Cache-Control': 'private, no-store',
         },
       });
     }

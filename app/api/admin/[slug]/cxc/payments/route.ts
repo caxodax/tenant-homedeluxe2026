@@ -20,6 +20,15 @@ const registerPaymentSchema = z
     fee_amount_primary: z.number().min(0).optional(),
     fee_amount_usd: z.number().min(0).optional(),
     notes: z.string().trim().optional().nullable(),
+    withholding: z
+      .object({
+        certificate_number: z.string().trim().min(2).max(48),
+        concept_id: z.string().uuid().optional().nullable(),
+        document_id: z.string().uuid().optional().nullable(),
+        proof_r2_key: z.string().trim().max(300).optional().nullable(),
+      })
+      .optional()
+      .nullable(),
   })
   .refine((d) => (d.amount_primary ?? d.amount_usd) !== undefined, {
     message: 'El monto a abonar es requerido',
@@ -90,6 +99,53 @@ export async function POST(
 
       const amountPrimary = Number((data.amount_primary ?? data.amount_usd ?? 0).toFixed(2));
       const feeAmountPrimary = Number((data.fee_amount_primary ?? data.fee_amount_usd ?? 0).toFixed(2));
+
+      // CF-04: Si es pago mediante comprobante de retención fiscal con documento vinculado, delegar al RPC maestro-detalle
+      if (data.payment_method === 'WITHHOLDING_CERT' && data.withholding?.certificate_number) {
+        let docId = data.withholding.document_id || null;
+        if (!docId && account.order_id) {
+          const dRes = await client.query(
+            `SELECT id FROM commercial_documents WHERE source_order_id = $1 AND status = 'ISSUED' ORDER BY created_at DESC LIMIT 1`,
+            [account.order_id]
+          );
+          docId = dRes.rows[0]?.id || null;
+        }
+        if (docId) {
+          const wRes = await client.query(
+            `SELECT platform.rpc_core_record_withholding($1, $2::jsonb, $3) AS res`,
+            [
+              tenant.db_schema_name,
+              JSON.stringify({
+                direction: 'INBOUND_SALE',
+                certificate_number: data.withholding.certificate_number,
+                proof_r2_key: data.withholding.proof_r2_key || null,
+                shift_id: data.shift_id || null,
+                record_order_payment: true,
+                lines: [
+                  {
+                    document_id: docId,
+                    concept_id: data.withholding.concept_id || null,
+                    withholding_rate_percent: data.withholding.concept_id ? undefined : 100,
+                  },
+                ],
+              }),
+              staffProfileId,
+            ]
+          );
+          const balAfterRes = await client.query(`SELECT balance_primary FROM cxc_accounts WHERE id = $1`, [account.id]);
+          const balAfter = Number(balAfterRes.rows[0]?.balance_primary ?? 0);
+          return NextResponse.json({
+            success: true,
+            withholding: wRes.rows[0].res,
+            balance_before_primary: balanceBeforePrimary,
+            balance_after_primary: balAfter,
+            balance_before_usd: balanceBeforePrimary,
+            balance_after_usd: balAfter,
+            is_settled: balAfter <= 0.005,
+            receipt_number: data.withholding.certificate_number,
+          });
+        }
+      }
 
       if (amountPrimary > balanceBeforePrimary + 0.009) {
         throw new Error(

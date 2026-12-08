@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { useParams } from 'next/navigation';
 import { uploadTenantMedia } from '@/lib/media-client';
 import {
@@ -27,6 +28,8 @@ import {
   RefreshCw,
   Printer,
   FileDown,
+  FileText,
+  Truck,
   X,
   Bike,
   UserCheck,
@@ -35,6 +38,10 @@ import {
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+
+const WaybillIssueModal = dynamic(() =>
+  import('@/components/fiscal/waybill-issue-modal').then((m) => m.WaybillIssueModal)
+);
 
 interface OrderDetail {
   id: string;
@@ -278,6 +285,7 @@ export default function AdminOrderDetailPage() {
 
   // Thermal Ticket POS Modal
   const [showTicketModal, setShowTicketModal] = useState(false);
+  const [showWaybillModal, setShowWaybillModal] = useState(false);
 
   const handlePrintTicket = () => {
     const ticketElem = document.getElementById('pos-thermal-ticket-content');
@@ -746,6 +754,29 @@ export default function AdminOrderDetailPage() {
               aria-label="Ticket POS / PDF (80mm)"
             >
               <Printer className="w-4 h-4" />
+            </Button>
+
+            {/* 2.1 Facturación ERP */}
+            <Link
+              href={`/t/${slug}/admin/billing`}
+              className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-slate-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-700 transition cursor-pointer hover:text-[var(--tenant-primary)]"
+              title="Facturación / Notas Fiscales"
+              aria-label="Facturación / Notas Fiscales"
+            >
+              <FileText className="w-4 h-4" />
+            </Link>
+
+            {/* 2.2 Guía de Despacho */}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setShowWaybillModal(true)}
+              className="w-9 h-9 p-0 rounded-lg text-slate-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-700 shadow-none cursor-pointer hover:text-[var(--tenant-primary)]"
+              title="Emitir Guía de Despacho"
+              aria-label="Emitir Guía de Despacho"
+            >
+              <Truck className="w-4 h-4" />
             </Button>
 
             {/* 3. Recibo Web del Cliente */}
@@ -1928,6 +1959,23 @@ export default function AdminOrderDetailPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {showWaybillModal && order && (
+        <WaybillIssueModal
+          slug={slug}
+          orderId={order.id}
+          defaultRecipientName={order.customer_name}
+          defaultDestinationAddress={order.delivery_address || ''}
+          defaultDriverName={dispatch?.driver_name || ''}
+          defaultDriverPlate={dispatch?.driver_plate || ''}
+          defaultDriverPhone={dispatch?.driver_phone || ''}
+          onClose={() => setShowWaybillModal(false)}
+          onIssued={() => {
+            setShowWaybillModal(false);
+            loadOrder();
+          }}
+        />
       )}
     </div>
   );

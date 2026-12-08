@@ -1,4 +1,4 @@
-const CACHE_NAME = 'marketos-pwa-v1';
+const CACHE_NAME = 'marketos-pwa-v2';
 const CORE_ASSETS = [
   '/icons/icon-192.png',
   '/icons/icon-512.png',
@@ -34,10 +34,10 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never intercept API routes, manifest endpoints or Next.js HMR streams
+  // Never intercept API routes, Next.js build/HMR bundles, or manifest endpoints
   if (
     url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/_next/webpack-hmr') ||
+    url.pathname.startsWith('/_next/') ||
     url.pathname.endsWith('manifest.webmanifest')
   ) {
     return;

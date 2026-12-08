@@ -48,6 +48,7 @@ import { PaymentMethodsManager } from './payment-methods-manager';
 import { BcvRateTab } from './bcv-rate-tab';
 import { PluginsManager } from './plugins-manager';
 import { DiscountsTab } from './discounts-tab';
+import { BillingPolicyCard } from '@/components/fiscal/billing-policy-card';
 import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
 
 const settingsSchema = z.object({
@@ -112,6 +113,7 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: 'branding', label: 'Marca & Logo', description: 'Colores corporativos, logotipo y banner de tienda', icon: Palette },
   { id: 'payments', label: 'Métodos de Pago', description: 'Pasarelas, cuentas y formas de cobro habilitadas', icon: CreditCard },
   { id: 'discounts', label: 'Descuentos & Promos', description: 'Descuentos porcentuales, montos fijos y políticas de caja', icon: Tag, badge: 'Core' },
+  { id: 'billing', label: 'Facturación & Emisión', description: 'Reglas automáticas de Nota de Entrega vs Factura Fiscal en POS y Web', icon: Receipt, badge: 'ERP' },
   { id: 'plugins', label: 'Plugins & Extensiones', description: 'Delivery Fleet, Localización Venezuela y módulos modulares', icon: Blocks, badge: 'Capa 2' },
   { id: 'bcv', label: 'Moneda & BCV', description: 'Moneda base de catálogo, regímenes de conversión oficial y simulador en vivo', icon: Coins, pluginId: 'local_venezuela', badge: 'Plugin VE' },
   { id: 'contact', label: 'Contacto & Contingencia', description: 'WhatsApp de atención y modo offline de contingencia', icon: MessageCircle },
@@ -1166,6 +1168,10 @@ export default function SettingsPage() {
           <TabsContent value="discounts" className="space-y-4">
             <DiscountsTab slug={params.slug} />
           </TabsContent>
+          {/* TAB: FACTURACIÓN & EMISIÓN AUTOMÁTICA */}
+          <TabsContent value="billing" className="space-y-4">
+            <BillingPolicyCard slug={params.slug} showModuleLink />
+          </TabsContent>
           {/* TAB: PLUGINS & EXTENSIONES */}
           <TabsContent value="plugins" className="space-y-4">
             <PluginsManager
@@ -1187,7 +1193,7 @@ export default function SettingsPage() {
         </Tabs>
 
         {/* Botón Guardar Flotante / Sticky (solo para pestañas del formulario general) */}
-        {activeTab !== 'payments' && activeTab !== 'discounts' && activeTab !== 'bcv' && activeTab !== 'plugins' && (
+        {activeTab !== 'payments' && activeTab !== 'discounts' && activeTab !== 'billing' && activeTab !== 'bcv' && activeTab !== 'plugins' && (
           <div className="flex justify-end gap-3 pt-4 border-t border-slate-200 dark:border-zinc-800">
             <Button
               type="submit"
