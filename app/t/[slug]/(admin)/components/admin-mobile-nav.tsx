@@ -19,10 +19,12 @@ interface AdminMobileNavProps {
   logoUrl?: string | null;
   storefrontEnabled?: boolean;
   activePlugins?: string[];
+  hiddenModules?: string[];
   customPermissions?: string[] | null;
   tablesEnabled?: boolean;
   canManageStores?: boolean;
   canManageTransfers?: boolean;
+  canManageTreasury?: boolean;
 }
 
 export function AdminMobileNav({
@@ -32,10 +34,12 @@ export function AdminMobileNav({
   logoUrl,
   storefrontEnabled = true,
   activePlugins,
+  hiddenModules = [],
   customPermissions,
   tablesEnabled = true,
   canManageStores = false,
   canManageTransfers = false,
+  canManageTreasury = false,
 }: AdminMobileNavProps) {
   const [isOpen, setIsOpen] = useState(false);
   const { pendingOrders, lowStockCount, kdsCount, deliveryCount, isFoodServiceActive, isDeliveryActive } =
@@ -44,9 +48,11 @@ export function AdminMobileNav({
     role,
     customPermissions,
     activePlugins,
+    hiddenModules,
     tablesEnabled,
     canManageStores,
     canManageTransfers,
+    canManageTreasury,
   });
   const pathname = usePathname() || '';
   const cleanPath =
@@ -186,7 +192,7 @@ export function AdminMobileNav({
 
             {/* Footer con Acciones Rápidas */}
             <div className="p-4 border-t border-stone-200/80 dark:border-zinc-800/80 space-y-2 bg-stone-50/50 dark:bg-zinc-900/30">
-              {hasPermission(role, 'pos', customPermissions) && (
+              {!hiddenModules.includes('pos') && hasPermission(role, 'pos', customPermissions) && (
                 <Link
                   href={`/t/${slug}/pos`}
                   onClick={() => setIsOpen(false)}

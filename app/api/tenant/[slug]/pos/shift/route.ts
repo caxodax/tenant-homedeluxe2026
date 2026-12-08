@@ -10,6 +10,11 @@ export const dynamic = 'force-dynamic';
 const openShiftSchema = z.object({
   register_code: z.string().trim().default('POS-01'),
   opening_balance_primary: z.coerce.number().min(0, 'El fondo inicial debe ser >= 0').max(1000000),
+  opening_balance_secondary: z.coerce
+    .number()
+    .min(0, 'El fondo secundario debe ser >= 0')
+    .max(1000000000)
+    .default(0),
 });
 
 const closeShiftSchema = z.object({
@@ -26,121 +31,45 @@ async function getActivePlugins(tenantId: string): Promise<string[]> {
   return res.rows.map((r: { plugin_id: string }) => r.plugin_id);
 }
 
-async function computeShiftExpected(
+async function loadShiftSummary(
   client: PoolClient,
-  shift: { id: string; register_id?: string; opened_at: string; opening_balance_primary: string | number; store_id?: string | null },
+  schemaName: string,
+  shiftId: string,
   activePlugins: string[]
 ) {
-  const [methods, setRes, otherOpenRes] = await Promise.all([
-    fetchTenantPaymentMethods(client, {
-      activePlugins,
-      onlyActive: true,
-      channel: 'pos',
-    }),
+  const [rpcRes, rawMethods] = await Promise.all([
     client.query(
-      `SELECT COALESCE(NULLIF(primary_currency, ''), 'USD') AS primary_currency,
-              COALESCE(NULLIF(secondary_currency, ''), 'VES') AS secondary_currency,
-              COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate
-       FROM settings WHERE key = 'general' LIMIT 1`
+      `SELECT platform.rpc_core_compute_shift_expected($1::text, $2::uuid) AS res`,
+      [schemaName, shiftId]
     ),
-    shift.store_id
-      ? client.query(
-          `SELECT COUNT(*)::int AS cnt
-           FROM cash_shifts cs
-           JOIN cash_registers cr ON cr.id = cs.register_id
-           WHERE cs.status = 'OPEN' AND cr.store_id = $1 AND cs.id != $2`,
-          [shift.store_id, shift.id]
-        )
-      : Promise.resolve({ rows: [{ cnt: 0 }] }),
+    fetchTenantPaymentMethods(client, { activePlugins, onlyActive: true, channel: 'pos' }),
   ]);
 
-  const primaryCurrency = String(setRes.rows[0]?.primary_currency || 'USD').toUpperCase();
-  const secondaryCurrency = String(setRes.rows[0]?.secondary_currency || 'VES').toUpperCase();
-  const fallbackRate = Math.max(Number(setRes.rows[0]?.exchange_rate || 1), 0.0001);
-  const hasConcurrentShiftInStore = Number(otherOpenRes.rows[0]?.cnt || 0) > 0;
+  const summary = rpcRes.rows[0]?.res || {};
+  const expectedByMethod: Record<string, number> = summary.expectedByMethod || {};
+  const primaryCurrency = String(summary.primaryCurrency || 'USD').toUpperCase();
+  const secondaryCurrency = String(summary.secondaryCurrency || 'VES').toUpperCase();
 
-  const methodCurrencyMap = new Map<string, string>();
-  const expectedByMethod: Record<string, number> = {};
-  for (const m of methods) {
-    expectedByMethod[m.code] = 0;
-    const rawCur = String(m.currency || primaryCurrency).toUpperCase();
-    methodCurrencyMap.set(m.code, rawCur === 'LOCAL' ? secondaryCurrency : rawCur);
-  }
-
-  // DB-09: Aislar estrictamente al turno actual (o fallback a ventas POS sin shift_id solo cuando hay 1 sola caja abierta en sede),
-  // excluyendo siempre pedidos web (PICKUP/DELIVERY sin is_offline_sale) y evitando doble conteo entre cajas concurrentes.
-  const params: unknown[] = [shift.id, shift.opened_at];
-  let storeClause = '';
-  if (shift.store_id) {
-    params.push(shift.store_id);
-    storeClause = `AND o.store_id = $${params.length}`;
-  }
-
-  const unlinkedPosFallback = hasConcurrentShiftInStore
-    ? 'false'
-    : `(o.shift_id IS NULL AND o.created_at >= $2 AND (o.delivery_type = 'POS_DESK' OR o.is_offline_sale = true) ${storeClause})`;
-
-  const payRowsRes = await client.query(
-    `SELECT
-       o.id AS order_id,
-       py.method,
-       py.amount,
-       py.currency,
-       py.exchange_rate,
-       o.exchange_rate_applied
-     FROM payments py
-     JOIN orders o ON o.id = py.order_id
-     WHERE o.status != 'CANCELLED'
-       AND py.status != 'REJECTED'
-       AND (o.shift_id = $1 OR ${unlinkedPosFallback})`,
-    params
-  );
-
-  const distinctOrders = new Set<string>();
-  let totalCollectedPrimary = 0;
-
-  for (const row of payRowsRes.rows) {
-    const method = String(row.method);
-    const amount = Number(parseFloat(row.amount || '0').toFixed(2));
-    if (amount <= 0) continue;
-
-    distinctOrders.add(String(row.order_id));
-    expectedByMethod[method] = Number(((expectedByMethod[method] || 0) + amount).toFixed(2));
-
-    const configuredMethodCur = methodCurrencyMap.get(method);
-    const rowCur = String(row.currency || configuredMethodCur || primaryCurrency).toUpperCase();
-    const isSecondaryTender =
-      rowCur !== primaryCurrency ||
-      configuredMethodCur === secondaryCurrency ||
-      method === 'PAGO_MOVIL' ||
-      method === 'CASH_LOCAL';
-
-    if (isSecondaryTender) {
-      const pyRate = Number(row.exchange_rate || 0);
-      const ordRate = Number(row.exchange_rate_applied || 0);
-      const effectiveRate = pyRate > 1 ? pyRate : ordRate > 1 ? ordRate : pyRate > 0 ? pyRate : fallbackRate;
-      totalCollectedPrimary += effectiveRate > 0 ? amount / effectiveRate : amount;
-    } else {
-      totalCollectedPrimary += amount;
+  const methods = rawMethods.map((m) => ({ code: m.code, name: m.name, currency: m.currency }));
+  const seen = new Set(methods.map((m) => m.code));
+  for (const k of Object.keys(expectedByMethod)) {
+    if (!seen.has(k)) {
+      const isLocal = k === 'CASH_LOCAL' || k === 'PAGO_MOVIL';
+      methods.push({
+        code: k,
+        name: k === 'CASH_LOCAL' ? `Efectivo ${secondaryCurrency}` : k,
+        currency: isLocal ? secondaryCurrency : primaryCurrency,
+      });
     }
-  }
-
-  const openingPrimary = Number(parseFloat(String(shift.opening_balance_primary || '0')).toFixed(2));
-  const primaryCashMethod =
-    methods.find((m) => m.code.startsWith('CASH') && methodCurrencyMap.get(m.code) === primaryCurrency)?.code ||
-    'CASH_USD';
-  if (Object.prototype.hasOwnProperty.call(expectedByMethod, primaryCashMethod) || openingPrimary > 0) {
-    expectedByMethod[primaryCashMethod] = Number(
-      ((expectedByMethod[primaryCashMethod] || 0) + openingPrimary).toFixed(2)
-    );
   }
 
   return {
     expectedByMethod,
-    methods: methods.map((m) => ({ code: m.code, name: m.name, currency: m.currency })),
-    salesCount: distinctOrders.size,
-    totalCollectedPrimary: Number(totalCollectedPrimary.toFixed(2)),
-    openingPrimary,
+    methods,
+    salesCount: Number(summary.salesCount || 0),
+    totalCollectedPrimary: Number(summary.totalCollectedPrimary || 0),
+    openingPrimary: Number(summary.openingPrimary || 0),
+    openingSecondary: Number(summary.openingSecondary || 0),
     primaryCurrency,
     secondaryCurrency,
   };
@@ -169,7 +98,7 @@ export async function GET(
     const activePlugins = await getActivePlugins(tenant.id);
 
     const payload = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const [regRes, openRes, historyRes] = await Promise.all([
+      const [regRes, openRes, historyRes, posSettingsRes] = await Promise.all([
         client.query(
           `SELECT id, name, code, store_id FROM cash_registers WHERE is_active = true ${storeId ? 'AND store_id = $1' : ''} ORDER BY code ASC`,
           storeId ? [storeId] : []
@@ -192,18 +121,40 @@ export async function GET(
            LIMIT 12`,
           storeId ? [storeId] : []
         ),
+        client.query(
+          `SELECT
+             (value->'pos'->>'max_drawer_cash_alert_primary')::numeric AS max_drawer_cash_alert_primary,
+             (value->'pos'->>'max_cash_out_no_approval_primary')::numeric AS max_cash_out_no_approval_primary
+           FROM settings WHERE key = 'general' LIMIT 1`
+        ),
       ]);
 
       const activeShift = openRes.rows[0] || null;
       let shiftSummary = null;
+      let shiftMovements: unknown[] = [];
       if (activeShift) {
-        shiftSummary = await computeShiftExpected(client, activeShift, activePlugins);
+        const [summaryData, movRes] = await Promise.all([
+          loadShiftSummary(client, tenant.db_schema_name, activeShift.id, activePlugins),
+          client.query(
+            `SELECT * FROM cash_shift_movements WHERE shift_id = $1 ORDER BY created_at DESC LIMIT 50`,
+            [activeShift.id]
+          ),
+        ]);
+        shiftSummary = summaryData;
+        shiftMovements = movRes.rows;
       }
+
+      const rawAlert = posSettingsRes.rows[0]?.max_drawer_cash_alert_primary;
+      const rawMaxNoApp = posSettingsRes.rows[0]?.max_cash_out_no_approval_primary;
 
       return {
         registers: regRes.rows,
         active_shift: activeShift,
         active_summary: shiftSummary,
+        shift_movements: shiftMovements,
+        drawer_alert_threshold_primary: rawAlert !== null && rawAlert !== undefined ? Number(rawAlert) : null,
+        max_cash_out_no_approval_primary:
+          rawMaxNoApp !== null && rawMaxNoApp !== undefined ? Number(rawMaxNoApp) : 50,
         recent_shifts: historyRes.rows,
       };
     });
@@ -279,10 +230,16 @@ export async function POST(
 
       const ins = await client.query(
         `INSERT INTO cash_shifts (
-           register_id, cashier_id, cashier_name, status, opening_balance_primary
-         ) VALUES ($1, $2, $3, 'OPEN', $4)
+           register_id, cashier_id, cashier_name, status, opening_balance_primary, opening_balance_secondary
+         ) VALUES ($1, $2, $3, 'OPEN', $4, $5)
          RETURNING *`,
-        [register.id, cashierUuid, staff.full_name, parsed.data.opening_balance_primary]
+        [
+          register.id,
+          cashierUuid,
+          staff.full_name,
+          parsed.data.opening_balance_primary,
+          parsed.data.opening_balance_secondary,
+        ]
       );
 
       const newShift = { ...ins.rows[0], register_name: register.name, register_code: register.code, store_id: register.store_id };
@@ -297,11 +254,12 @@ export async function POST(
         newData: {
           register_code: register.code,
           opening_balance_primary: parsed.data.opening_balance_primary,
+          opening_balance_secondary: parsed.data.opening_balance_secondary,
         },
       });
 
-      const summary = await computeShiftExpected(client, newShift, activePlugins);
-      return { active_shift: newShift, active_summary: summary };
+      const summary = await loadShiftSummary(client, tenant.db_schema_name, newShift.id, activePlugins);
+      return { active_shift: newShift, active_summary: summary, shift_movements: [] };
     });
 
     return NextResponse.json({ success: true, ...opened }, { status: 201 });
@@ -318,7 +276,6 @@ export async function PATCH(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'pos');
     const { tenant, staff } = ctx;
-    const storeId = await resolveOperationalStoreId(ctx);
 
     const body = await request.json();
     const parsed = closeShiftSchema.safeParse(body);
@@ -336,15 +293,16 @@ export async function PATCH(
         `SELECT cs.*, cr.store_id
          FROM cash_shifts cs
          JOIN cash_registers cr ON cr.id = cs.register_id
-         WHERE cs.id = $1 AND cs.status = 'OPEN' ${storeId ? 'AND cr.store_id = $2' : ''}
+         WHERE cs.id = $1 AND cs.status = 'OPEN'
          LIMIT 1`,
-        storeId ? [parsed.data.shift_id, storeId] : [parsed.data.shift_id]
+        [parsed.data.shift_id]
       );
       if ((shiftRes.rowCount || 0) === 0) {
         throw new Error('Turno de caja no encontrado o ya fue cerrado.');
       }
       const shift = shiftRes.rows[0];
-      const computed = await computeShiftExpected(client, shift, activePlugins);
+      await resolveOperationalStoreId(ctx, shift.store_id);
+      const computed = await loadShiftSummary(client, tenant.db_schema_name, shift.id, activePlugins);
 
       // Asegurar simetría exacta de claves entre expected_by_method y actual_by_method
       const expectedAligned: Record<string, number> = { ...computed.expectedByMethod };
@@ -370,6 +328,77 @@ export async function PATCH(
         ]
       );
 
+      const cashEntries = Object.entries(actualAligned).filter(
+        ([method, amt]) => method.startsWith('CASH') && amt > 0
+      );
+      const vaultTransfers: unknown[] = [];
+      if (cashEntries.length > 0) {
+        const [rateRes, storeRes] = await Promise.all([
+          client.query(
+            `SELECT COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate FROM settings WHERE key = 'general' LIMIT 1`
+          ),
+          client.query(`SELECT name FROM stores WHERE id = $1 LIMIT 1`, [shift.store_id]),
+        ]);
+        const rate = Math.max(Number(rateRes.rows[0]?.exchange_rate || 1), 0.0001);
+        const storeName = String(storeRes.rows[0]?.name || 'Sede');
+
+        for (const [method, amount] of cashEntries) {
+          const isSecondary = method === 'CASH_LOCAL';
+          const cur = isSecondary ? computed.secondaryCurrency : computed.primaryCurrency;
+          const amtOrig = Number(amount.toFixed(2));
+          const amtPri =
+            isSecondary && cur !== computed.primaryCurrency && rate > 0
+              ? Number((amtOrig / rate).toFixed(2))
+              : amtOrig;
+
+          const existingVault = await client.query(
+            `SELECT id FROM cxp_payment_accounts
+             WHERE store_id = $1 AND account_scope = 'STORE_SAFE_VAULT' AND is_active = true
+               AND upper(COALESCE(currency, $2)) = $2
+             ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+            [shift.store_id, cur]
+          );
+          let vaultId = existingVault.rows[0]?.id;
+          if (!vaultId) {
+            const hasDefRes = await client.query(
+              `SELECT 1 FROM cxp_payment_accounts
+               WHERE store_id = $1 AND account_scope = 'STORE_SAFE_VAULT' AND is_default = true LIMIT 1`,
+              [shift.store_id]
+            );
+            const insVault = await client.query(
+              `INSERT INTO cxp_payment_accounts (
+                 name, type, store_id, account_scope, currency, track_running_balance, is_default
+               ) VALUES ($1, 'CASH', $2, 'STORE_SAFE_VAULT', $3, true, $4)
+               RETURNING id`,
+              [`Bóveda Efectivo ${cur} — ${storeName}`, shift.store_id, cur, hasDefRes.rowCount === 0]
+            );
+            vaultId = insVault.rows[0].id;
+          }
+
+          const txRes = await client.query(
+            `SELECT platform.rpc_treasury_create_internal_transfer($1::text, $2::jsonb, $3::uuid) AS res`,
+            [
+              tenant.db_schema_name,
+              JSON.stringify({
+                transfer_kind: 'SHIFT_TO_VAULT',
+                source_store_id: shift.store_id,
+                destination_store_id: shift.store_id,
+                source_shift_id: parsed.data.shift_id,
+                destination_account_id: vaultId,
+                sent_currency: cur,
+                received_currency: cur,
+                sent_amount_original: amtOrig,
+                sent_amount_primary: amtPri,
+                exchange_rate_applied: rate,
+                notes: `Remesa cierre de turno POS (${method})`,
+              }),
+              ctx.staffProfileId,
+            ]
+          );
+          if (txRes.rows[0]?.res) vaultTransfers.push(txRes.rows[0].res);
+        }
+      }
+
       await writeTenantAuditLog(client, {
         actorId: ctx.staffProfileId,
         actorName: staff.full_name,
@@ -381,13 +410,18 @@ export async function PATCH(
           expected_by_method: expectedAligned,
           actual_by_method: actualAligned,
           discrepancy_by_method: rpcRes.rows[0]?.res?.discrepancy_by_method,
+          vault_transfers: vaultTransfers,
         },
       });
 
-      return rpcRes.rows[0]?.res;
+      return { close: rpcRes.rows[0]?.res, vault_transfers: vaultTransfers };
     });
 
-    return NextResponse.json({ success: true, result: closeResult });
+    return NextResponse.json({
+      success: true,
+      result: closeResult.close,
+      vault_transfers: closeResult.vault_transfers,
+    });
   } catch (err) {
     return handleError(err);
   }

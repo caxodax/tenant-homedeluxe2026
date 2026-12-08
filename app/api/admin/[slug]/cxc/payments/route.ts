@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -16,6 +16,7 @@ const registerPaymentSchema = z
     payment_method: z.string().trim().min(2, 'Método de pago requerido'),
     reference: z.string().trim().optional().nullable(),
     tranche_id: z.string().uuid().optional().nullable(),
+    shift_id: z.string().uuid().optional().nullable(),
     fee_amount_primary: z.number().min(0).optional(),
     fee_amount_usd: z.number().min(0).optional(),
     notes: z.string().trim().optional().nullable(),
@@ -47,6 +48,20 @@ export async function POST(
     const data = parsed.data;
 
     return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      if (data.shift_id) {
+        const shiftRes = await client.query(
+          `SELECT cs.status, cr.store_id
+           FROM cash_shifts cs
+           JOIN cash_registers cr ON cr.id = cs.register_id
+           WHERE cs.id = $1 LIMIT 1`,
+          [data.shift_id]
+        );
+        if (shiftRes.rowCount === 0 || shiftRes.rows[0].status !== 'OPEN') {
+          throw new TenantAuthError('El turno de caja seleccionado no existe o ya cerró.', 400);
+        }
+        await resolveOperationalStoreId(ctx, shiftRes.rows[0].store_id);
+      }
+
       const setRes = await client.query(
         `SELECT COALESCE(primary_currency, 'USD') AS primary_currency FROM settings WHERE key = 'general' LIMIT 1`
       );
@@ -120,9 +135,11 @@ export async function POST(
           balance_after_primary,
           balance_after_usd,
           received_by,
-          notes
+          notes,
+          shift_id,
+          is_down_payment
         ) VALUES (
-          $1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $10, $11, $11, $12, $13
+          $1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $10, $11, $11, $12, $13, $14, false
         ) RETURNING *`,
         [
           receiptNumber,
@@ -138,6 +155,7 @@ export async function POST(
           balanceAfterPrimary,
           staffProfileId,
           data.notes || null,
+          data.shift_id || null,
         ]
       );
 

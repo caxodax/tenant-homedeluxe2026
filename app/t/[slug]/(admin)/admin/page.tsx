@@ -1,4 +1,9 @@
-import { requireTenantStaff, resolveOperationalStoreId } from '@/lib/auth/tenant-guard';
+import {
+  getStaffAllowedStoreIds,
+  isGlobalStoreAccess,
+  requireTenantStaff,
+  resolveAccessibleStoreScope,
+} from '@/lib/auth/tenant-guard';
 import { withTenantDb } from '@/lib/db';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -14,12 +19,16 @@ import { cn } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
 
-async function getDashboardData(schema: string, scopedStoreId: string | null) {
+async function getDashboardData(schema: string, storeIds: string[] | null, allowedIds: string[], isGlobal: boolean) {
   return withTenantDb(schema, null, async (client) => {
-    const storeParams = scopedStoreId ? [scopedStoreId] : [];
-    const storeFilter = scopedStoreId ? ` AND store_id = $1` : '';
+    const storeParams = storeIds !== null ? [storeIds] : [];
+    const storeFilter = storeIds !== null ? ` AND store_id = ANY($1::uuid[])` : '';
+    const storesListSql =
+      !isGlobal && allowedIds.length > 0
+        ? client.query(`SELECT id, name FROM stores WHERE is_active = true AND id = ANY($1::uuid[]) ORDER BY is_default DESC, name ASC`, [allowedIds])
+        : client.query(`SELECT id, name FROM stores WHERE is_active = true ORDER BY is_default DESC, name ASC`);
 
-    const [todaySales, pendingOrders, lowStock, totalProducts, totalCustomers, settingsRes, trendRes] =
+    const [todaySales, pendingOrders, lowStock, totalProducts, totalCustomers, settingsRes, trendRes, storesRes] =
       await Promise.all([
         client.query(
           `SELECT 
@@ -37,20 +46,19 @@ async function getDashboardData(schema: string, scopedStoreId: string | null) {
            WHERE status IN ('CREATED', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'EN_ROUTE')${storeFilter}`,
           storeParams
         ),
-        scopedStoreId
-          ? client.query(
-              `SELECT COUNT(*) as count
-               FROM products p
-               LEFT JOIN inventory i ON i.product_id = p.id AND i.store_id = $1 AND i.variant_id IS NULL
-               WHERE p.is_active = true AND p.deleted_at IS NULL AND p.track_inventory = true
-                 AND COALESCE(i.quantity, 0) <= p.min_stock_alert`,
-              [scopedStoreId]
-            )
-          : client.query(
-              `SELECT COUNT(*) as count 
-               FROM products 
-               WHERE is_active = true AND deleted_at IS NULL AND track_inventory = true AND current_stock <= min_stock_alert`
-            ),
+        client.query(
+          `SELECT COUNT(*) as count
+           FROM inventory inv
+           JOIN products p ON p.id = inv.product_id
+           JOIN stores s ON s.id = inv.store_id
+           WHERE s.is_active = true
+             AND p.is_active = true
+             AND p.deleted_at IS NULL
+             AND p.track_inventory = true
+             ${storeIds !== null ? 'AND inv.store_id = ANY($1::uuid[])' : ''}
+             AND (inv.quantity + inv.in_transit_quantity) <= inv.min_quantity`,
+          storeParams
+        ),
         client.query(`SELECT COUNT(*) as count FROM products WHERE is_active = true AND deleted_at IS NULL`),
         client.query(`SELECT COUNT(*) as count FROM customers`),
         client.query(`SELECT primary_currency, secondary_currency, exchange_rate FROM settings WHERE key = 'general' LIMIT 1`),
@@ -66,6 +74,7 @@ async function getDashboardData(schema: string, scopedStoreId: string | null) {
            ORDER BY 1`,
           storeParams
         ),
+        storesListSql,
       ]);
 
     const primaryCurrency = settingsRes.rows[0]?.primary_currency || 'USD';
@@ -97,7 +106,7 @@ async function getDashboardData(schema: string, scopedStoreId: string | null) {
       orders: parseInt(r.orders || 0, 10),
     }));
 
-    return { metrics, trend };
+    return { metrics, trend, stores: storesRes.rows as Array<{ id: string; name: string }> };
   });
 }
 
@@ -105,12 +114,23 @@ function getGreeting(name: string) {
   return `Bienvenido, ${name}`;
 }
 
-export default async function TenantAdminDashboard({ params }: { params: Promise<{ slug: string }> }) {
+export default async function TenantAdminDashboard({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ slug: string }>;
+  searchParams?: Promise<{ store_id?: string }>;
+}) {
   const { slug } = await params;
+  const sp = searchParams ? await searchParams : {};
   const ctx = await requireTenantStaff(slug, 'dashboard');
   const { tenant, staff } = ctx;
-  const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
-  const { metrics, trend } = await getDashboardData(tenant.db_schema_name, scopedStoreId);
+  const scope = await resolveAccessibleStoreScope(ctx, sp.store_id, { allowConsolidated: true });
+  const allowedIds = getStaffAllowedStoreIds(ctx);
+  const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
+  const { metrics, trend, stores } = await getDashboardData(tenant.db_schema_name, scope.storeIds, allowedIds, isGlobal);
+  const canSelectStore = (isGlobal && stores.length > 1) || allowedIds.length > 1;
+  const activeStoreId = scope.mode === 'SINGLE' && scope.storeIds ? scope.storeIds[0] : 'ALL';
 
   const greeting = getGreeting(staff.full_name?.split(' ')[0] || 'Administrador');
   
@@ -135,6 +155,36 @@ export default async function TenantAdminDashboard({ params }: { params: Promise
             Hay <strong className="text-stone-900 dark:text-zinc-200">{metrics.pendingOrders} pedidos en curso</strong> y <strong className="text-stone-900 dark:text-zinc-200">{metrics.lowStock} productos</strong> con alerta de inventario.
           </p>
         </div>
+
+        {canSelectStore && stores.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5 bg-white dark:bg-[#141416] p-1 rounded-xl border border-stone-200 dark:border-zinc-800 self-start">
+            <Link
+              href={`/t/${slug}/admin`}
+              className={cn(
+                'px-2.5 py-1.5 rounded-lg text-xs font-bold',
+                activeStoreId === 'ALL'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-stone-700 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800'
+              )}
+            >
+              Todas las sedes
+            </Link>
+            {stores.map((st) => (
+              <Link
+                key={st.id}
+                href={`/t/${slug}/admin?store_id=${st.id}`}
+                className={cn(
+                  'px-2.5 py-1.5 rounded-lg text-xs font-bold',
+                  activeStoreId === st.id
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-stone-700 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800'
+                )}
+              >
+                {st.name}
+              </Link>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Banner de Notificación de Stock Mínimo en Dashboard (Impeccable Ultra) */}
@@ -244,16 +294,18 @@ export default async function TenantAdminDashboard({ params }: { params: Promise
                 actionHref={`/t/${slug}/admin/inventory`}
               />
 
-              <ActionableAlert
-                indicatorColor="purple"
-                badgeColor="purple"
-                icon={<Monitor className="w-4 h-4" />}
-                title="Facturación Mostrador (Caja)"
-                description="Terminal de facturación rápida y registro de ventas offline-first"
-                meta="Caja 01"
-                actionLabel="Abrir Caja →"
-                actionHref={`/t/${slug}/pos`}
-              />
+              {!tenant.hidden_modules?.includes('pos') && (
+                <ActionableAlert
+                  indicatorColor="purple"
+                  badgeColor="purple"
+                  icon={<Monitor className="w-4 h-4" />}
+                  title="Facturación Mostrador (Caja)"
+                  description="Terminal de facturación rápida y registro de ventas offline-first"
+                  meta="Caja 01"
+                  actionLabel="Abrir Caja →"
+                  actionHref={`/t/${slug}/pos`}
+                />
+              )}
             </div>
           </Card>
         </div>
@@ -287,7 +339,7 @@ export default async function TenantAdminDashboard({ params }: { params: Promise
       </div>
       
       {/* Actividad Reciente: Pedidos con Status Pills y Icon Badges (Imagen 3) */}
-      <RecentOrdersCard schema={tenant.db_schema_name} slug={slug} />
+      <RecentOrdersCard schema={tenant.db_schema_name} slug={slug} storeIds={scope.storeIds} />
     </div>
   );
 }
@@ -330,14 +382,16 @@ function KpiCard({
   );
 }
 
-async function RecentOrdersCard({ schema, slug }: { schema: string; slug: string }) {
+async function RecentOrdersCard({ schema, slug, storeIds }: { schema: string; slug: string; storeIds: string[] | null }) {
   const { orders, exchangeRate } = await withTenantDb(schema, null, async (client) => {
-    const ordersRes = await client.query(`
-      SELECT order_number, customer_name, total_primary, total_primary as total_usd, total_secondary, exchange_rate_applied, status, created_at, id
-      FROM orders
-      ORDER BY created_at DESC
-      LIMIT 6
-    `);
+    const ordersRes = await client.query(
+      `SELECT order_number, customer_name, total_primary, total_primary as total_usd, total_secondary, exchange_rate_applied, status, created_at, id
+       FROM orders
+       ${storeIds !== null ? 'WHERE store_id = ANY($1::uuid[])' : ''}
+       ORDER BY created_at DESC
+       LIMIT 6`,
+      storeIds !== null ? [storeIds] : []
+    );
     const settingsRes = await client.query(`
       SELECT primary_currency, secondary_currency, exchange_rate FROM settings WHERE key = 'general' LIMIT 1
     `);

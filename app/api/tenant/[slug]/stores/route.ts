@@ -5,6 +5,8 @@ import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
 
+const STORE_TYPES = ['STORE', 'WAREHOUSE_HUB', 'DARK_STORE'] as const;
+
 const createStoreSchema = z.object({
   name: z.string().trim().min(2, 'El nombre de la sede es requerido').max(120),
   code: z
@@ -18,6 +20,11 @@ const createStoreSchema = z.object({
   whatsapp_number: z.string().trim().max(40).optional().nullable(),
   tax_id: z.string().trim().max(40).optional().nullable(),
   schedule: z.record(z.string(), z.unknown()).optional(),
+  store_type: z.enum(STORE_TYPES).optional().default('STORE'),
+  is_public_pickup: z.boolean().optional(),
+  parent_store_id: z.string().uuid('Sede matriz inválida').optional().nullable(),
+  resupply_from_store_id: z.string().uuid('Sede de reabastecimiento inválida').optional().nullable(),
+  timezone: z.string().trim().min(3).max(60).optional().default('America/Caracas'),
 });
 
 const patchStoreSchema = z.object({
@@ -30,7 +37,28 @@ const patchStoreSchema = z.object({
   schedule: z.record(z.string(), z.unknown()).optional(),
   is_active: z.boolean().optional(),
   is_default: z.boolean().optional(),
+  store_type: z.enum(STORE_TYPES).optional(),
+  is_public_pickup: z.boolean().optional(),
+  parent_store_id: z.string().uuid('Sede matriz inválida').optional().nullable(),
+  resupply_from_store_id: z.string().uuid('Sede de reabastecimiento inválida').optional().nullable(),
+  timezone: z.string().trim().min(3).max(60).optional(),
 });
+
+async function assertStoreRefsExist(
+  client: import('pg').PoolClient,
+  refs: Array<string | null | undefined>,
+  selfId?: string
+): Promise<void> {
+  const uniqueRefs = Array.from(new Set(refs.filter((v): v is string => Boolean(v))));
+  if (selfId && uniqueRefs.includes(selfId)) {
+    throw new TenantAuthError('Una sede no puede referenciarse a sí misma como matriz o origen de reabastecimiento', 400);
+  }
+  if (uniqueRefs.length === 0) return;
+  const res = await client.query(`SELECT id FROM stores WHERE id = ANY($1::uuid[])`, [uniqueRefs]);
+  if ((res.rowCount || 0) !== uniqueRefs.length) {
+    throw new TenantAuthError('La sede matriz o de reabastecimiento indicada no existe', 400);
+  }
+}
 
 export async function GET(
   _request: NextRequest,
@@ -51,7 +79,9 @@ export async function GET(
       ),
       withTenantDb(tenant.db_schema_name, null, async (client) => {
         const res = await client.query(`
-          SELECT id, name, code, address, phone, is_default, schedule, whatsapp_number, tax_id, is_active, created_at
+          SELECT id, name, code, address, phone, is_default, schedule, whatsapp_number, tax_id,
+                 store_type, is_public_pickup, parent_store_id, resupply_from_store_id, timezone,
+                 is_active, created_at
           FROM stores
           ORDER BY is_default DESC, created_at ASC
         `);
@@ -111,9 +141,16 @@ export async function POST(
       }
 
       const d = parsed.data;
+      const storeType = d.store_type ?? 'STORE';
+      const isPublicPickup = storeType === 'WAREHOUSE_HUB' ? false : (d.is_public_pickup ?? storeType === 'STORE');
+      await assertStoreRefsExist(client, [d.parent_store_id, d.resupply_from_store_id]);
+
       const ins = await client.query(
-        `INSERT INTO stores (name, code, address, phone, whatsapp_number, tax_id, schedule, is_default)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, false)
+        `INSERT INTO stores (
+           name, code, address, phone, whatsapp_number, tax_id, schedule,
+           store_type, is_public_pickup, parent_store_id, resupply_from_store_id, timezone, is_default
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, false)
          RETURNING *`,
         [
           d.name,
@@ -123,6 +160,11 @@ export async function POST(
           d.whatsapp_number || null,
           d.tax_id || null,
           JSON.stringify(d.schedule || {}),
+          storeType,
+          isPublicPickup,
+          d.parent_store_id || null,
+          d.resupply_from_store_id || null,
+          d.timezone || 'America/Caracas',
         ]
       );
       const store = ins.rows[0];
@@ -175,12 +217,19 @@ export async function PATCH(
       values.push(val);
     };
 
+    const effectivePickup = d.store_type === 'WAREHOUSE_HUB' ? false : d.is_public_pickup;
+
     if (d.name !== undefined) pushField('name', d.name);
     if (d.address !== undefined) pushField('address', d.address);
     if (d.phone !== undefined) pushField('phone', d.phone && d.phone.length > 0 ? d.phone : null);
     if (d.whatsapp_number !== undefined) pushField('whatsapp_number', d.whatsapp_number && d.whatsapp_number.length > 0 ? d.whatsapp_number : null);
     if (d.tax_id !== undefined) pushField('tax_id', d.tax_id && d.tax_id.length > 0 ? d.tax_id : null);
     if (d.schedule !== undefined) pushField('schedule', JSON.stringify(d.schedule), '::jsonb');
+    if (d.store_type !== undefined) pushField('store_type', d.store_type);
+    if (effectivePickup !== undefined) pushField('is_public_pickup', effectivePickup);
+    if (d.parent_store_id !== undefined) pushField('parent_store_id', d.parent_store_id || null);
+    if (d.resupply_from_store_id !== undefined) pushField('resupply_from_store_id', d.resupply_from_store_id || null);
+    if (d.timezone !== undefined) pushField('timezone', d.timezone);
     if (d.is_active !== undefined) pushField('is_active', d.is_active);
     if (d.is_default !== undefined) pushField('is_default', d.is_default);
 
@@ -189,7 +238,31 @@ export async function PATCH(
     }
 
     const updated = await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      await assertStoreRefsExist(client, [d.parent_store_id, d.resupply_from_store_id], d.id);
+
+      const curRes = await client.query(`SELECT id, store_type FROM stores WHERE id = $1 LIMIT 1`, [d.id]);
+      if ((curRes.rowCount || 0) === 0) {
+        throw new TenantAuthError('Sucursal no encontrada', 404);
+      }
+      const nextType = d.store_type ?? curRes.rows[0].store_type ?? 'STORE';
       if (d.is_default === true) {
+        if (nextType === 'WAREHOUSE_HUB') {
+          const otherNonHub = await client.query(
+            `SELECT 1 FROM stores WHERE is_active = true AND id <> $1 AND store_type <> 'WAREHOUSE_HUB' LIMIT 1`,
+            [d.id]
+          );
+          if ((otherNonHub.rowCount || 0) > 0) {
+            throw new TenantAuthError('Un Galpón Central (WAREHOUSE_HUB) no puede ser sede principal mientras exista otra tienda activa.', 400);
+          }
+        } else if (nextType === 'DARK_STORE') {
+          const otherPublic = await client.query(
+            `SELECT 1 FROM stores WHERE is_active = true AND id <> $1 AND store_type = 'STORE' LIMIT 1`,
+            [d.id]
+          );
+          if ((otherPublic.rowCount || 0) > 0) {
+            throw new TenantAuthError('Una Dark Store solo puede ser sede principal si no hay tiendas públicas activas.', 400);
+          }
+        }
         await client.query(`UPDATE stores SET is_default = false WHERE is_default = true AND id != $1`, [d.id]);
       }
 
@@ -202,9 +275,6 @@ export async function PATCH(
          RETURNING *`,
         values
       );
-      if ((res.rowCount || 0) === 0) {
-        throw new TenantAuthError('Sucursal no encontrada', 404);
-      }
       return res.rows[0];
     });
 

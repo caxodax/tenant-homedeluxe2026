@@ -148,24 +148,35 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
         }
       }
 
-      // 2.2 Resolver sede operativa efectiva (DELIVERY prioriza df_zones.store_id -> requestedStoreId -> default)
+      // 2.2 Resolver sede operativa efectiva (excluye WAREHOUSE_HUB y respeta is_public_pickup en Storefront)
       const candidateStoreId = (delivery_type === 'DELIVERY' && zoneStoreId) ? zoneStoreId : requestedStoreId;
-      let storeRow: { id: string; address: string | null } | null = null;
+      let storeRow: { id: string; address: string | null; store_type?: string; is_public_pickup?: boolean } | null = null;
       if (candidateStoreId) {
         const stRes = await client.query(
-          `SELECT id, address FROM stores WHERE id = $1 AND is_active = true LIMIT 1`,
+          `SELECT id, address, store_type, is_public_pickup FROM stores WHERE id = $1 AND is_active = true LIMIT 1`,
           [candidateStoreId]
         );
         storeRow = stRes.rows[0] || null;
+        if (storeRow?.store_type === 'WAREHOUSE_HUB') {
+          return { ok: false as const, error: 'Un Galpón Central (WAREHOUSE_HUB) no puede recibir pedidos públicos de Vitrina.' };
+        }
+        if (storeRow && delivery_type === 'PICKUP' && storeRow.is_public_pickup === false) {
+          return { ok: false as const, error: 'La sede seleccionada no admite retiro en tienda (PICKUP).' };
+        }
       }
       if (!storeRow) {
         const defRes = await client.query(
-          `SELECT id, address FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+          `SELECT id, address, store_type, is_public_pickup FROM stores
+           WHERE is_active = true
+             AND store_type <> 'WAREHOUSE_HUB'
+             ${delivery_type === 'PICKUP' ? 'AND is_public_pickup = true' : ''}
+           ORDER BY is_public_pickup DESC, is_default DESC, created_at ASC
+           LIMIT 1`
         );
         storeRow = defRes.rows[0] || null;
       }
       if (!storeRow) {
-        return { ok: false as const, error: 'No se encontró una sucursal activa para despachar el pedido' };
+        return { ok: false as const, error: 'No se encontró una sucursal pública activa para despachar el pedido' };
       }
 
       const storeId = storeRow.id;
@@ -204,7 +215,10 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
           : Promise.resolve({ rows: [] as Array<{ config?: { igtf_enabled?: boolean } }> }),
         client.query(
           `SELECT p.id, p.name, p.price_primary, p.is_tax_exempt, p.is_active, p.deleted_at,
-                  spo.price_override, spo.is_available AS override_available
+                  spo.price_override, spo.is_available AS override_available,
+                  fn_effective_product_price(
+                    p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
+                  ) AS effective_price_primary
            FROM products p
            LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $2
            WHERE p.id = ANY($1::uuid[])`,
@@ -307,8 +321,9 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
           };
         }
 
-        const basePricePrimary =
-          prod.price_override != null ? Number(prod.price_override) : Number(prod.price_primary || 0);
+        const basePricePrimary = Number(
+          prod.effective_price_primary ?? prod.price_override ?? prod.price_primary ?? 0
+        );
 
         const rawVariantId =
           item.variant_id ||

@@ -29,6 +29,14 @@ const productVariantInputSchema = z.object({
   })).optional(),
 });
 
+const optionalIsoDateSchema = z
+  .string()
+  .trim()
+  .optional()
+  .nullable()
+  .transform((v) => (v && v.length > 0 ? v : null))
+  .refine((v) => v === null || !Number.isNaN(Date.parse(v)), 'Fecha promocional inválida');
+
 const updateProductSchema = z.object({
   name: z.string().min(2).max(200).optional(),
   slug: z.string().min(2).max(200).regex(/^[a-z0-9-]+$/).optional(),
@@ -47,6 +55,9 @@ const updateProductSchema = z.object({
   image_url: z.string().optional().nullable(),
   store_id: z.string().uuid().optional().nullable(),
   price_override: z.number().nonnegative('El precio local no puede ser negativo').optional().nullable(),
+  promo_price_primary: z.number().nonnegative('El precio promocional no puede ser negativo').optional().nullable(),
+  promo_starts_at: optionalIsoDateSchema,
+  promo_ends_at: optionalIsoDateSchema,
   store_is_available: z.boolean().optional(),
   // Campos gastronómicos (Plugin Food Service)
   is_dish: z.boolean().optional(),
@@ -58,7 +69,10 @@ const updateProductSchema = z.object({
     quantity: z.number().positive(),
     waste_pct: z.number().min(0).max(100).optional().default(0),
   })).optional(),
-});
+}).refine(
+  (d) => !d.promo_starts_at || !d.promo_ends_at || Date.parse(d.promo_ends_at) > Date.parse(d.promo_starts_at),
+  { message: 'La fecha de fin de promoción debe ser posterior al inicio', path: ['promo_ends_at'] }
+);
 
 export async function GET(
   request: NextRequest,
@@ -76,8 +90,18 @@ export async function GET(
       const res = await client.query(
         `SELECT p.*, p.price_primary as price_usd, c.name as category_name,
                 COALESCE(i.quantity, p.current_stock)::numeric as current_stock,
+                COALESCE(i.in_transit_quantity, 0)::numeric as in_transit_quantity,
+                COALESCE(i.quarantine_quantity, 0)::numeric as quarantine_quantity,
                 COALESCE(i.min_quantity, p.min_stock_alert)::numeric as min_stock_alert,
+                i.max_quantity::numeric as max_quantity,
+                i.location_bin,
                 spo.price_override,
+                spo.promo_price_primary,
+                spo.promo_starts_at,
+                spo.promo_ends_at,
+                fn_effective_product_price(
+                  p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
+                ) as effective_price_primary,
                 COALESCE(spo.is_available, true) as store_is_available
          FROM products p
          LEFT JOIN categories c ON c.id = p.category_id
@@ -158,6 +182,9 @@ export async function PATCH(
       price_usd,
       store_id,
       price_override,
+      promo_price_primary,
+      promo_starts_at,
+      promo_ends_at,
       store_is_available,
       ...rawProductFields
     } = data;
@@ -345,23 +372,42 @@ export async function PATCH(
         );
       }
 
-      // 1b. Guardar overrides locales por sucursal (precio local / disponibilidad en sede)
-      if (targetStoreId && (price_override !== undefined || store_is_available !== undefined)) {
+      // 1b. Guardar overrides locales y promociones programadas por sucursal
+      const hasOverrideMutation =
+        price_override !== undefined ||
+        store_is_available !== undefined ||
+        promo_price_primary !== undefined ||
+        promo_starts_at !== undefined ||
+        promo_ends_at !== undefined;
+
+      if (targetStoreId && hasOverrideMutation) {
         await client.query(
-          `INSERT INTO store_product_overrides (store_id, product_id, is_available, price_override, updated_at)
-           VALUES ($1, $2, COALESCE($3::boolean, true), $4::numeric, now())
+          `INSERT INTO store_product_overrides (
+             store_id, product_id, is_available, price_override,
+             promo_price_primary, promo_starts_at, promo_ends_at, updated_at
+           )
+           VALUES ($1, $2, COALESCE($3::boolean, true), $4::numeric, $5::numeric, $6::timestamptz, $7::timestamptz, now())
            ON CONFLICT (store_id, product_id)
            DO UPDATE SET
-             is_available = CASE WHEN $5::boolean THEN EXCLUDED.is_available ELSE store_product_overrides.is_available END,
-             price_override = CASE WHEN $6::boolean THEN EXCLUDED.price_override ELSE store_product_overrides.price_override END,
+             is_available = CASE WHEN $8::boolean THEN EXCLUDED.is_available ELSE store_product_overrides.is_available END,
+             price_override = CASE WHEN $9::boolean THEN EXCLUDED.price_override ELSE store_product_overrides.price_override END,
+             promo_price_primary = CASE WHEN $10::boolean THEN EXCLUDED.promo_price_primary ELSE store_product_overrides.promo_price_primary END,
+             promo_starts_at = CASE WHEN $11::boolean THEN EXCLUDED.promo_starts_at ELSE store_product_overrides.promo_starts_at END,
+             promo_ends_at = CASE WHEN $12::boolean THEN EXCLUDED.promo_ends_at ELSE store_product_overrides.promo_ends_at END,
              updated_at = now()`,
           [
             targetStoreId,
             id,
             store_is_available ?? null,
             price_override ?? null,
+            promo_price_primary ?? null,
+            promo_starts_at ?? null,
+            promo_ends_at ?? null,
             store_is_available !== undefined,
             price_override !== undefined,
+            promo_price_primary !== undefined,
+            promo_starts_at !== undefined,
+            promo_ends_at !== undefined,
           ]
         );
       }

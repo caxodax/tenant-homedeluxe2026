@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -9,6 +9,7 @@ const disburseSchema = z.object({
   account_id: z.string().uuid('ID de cuenta de tesorería requerido'),
   disbursement_method: z.enum(['TRANSFER', 'PAGO_MOVIL', 'ZELLE', 'CASH', 'BINANCE', 'OTHER']).default('TRANSFER'),
   reference: z.string().trim().optional().nullable(),
+  shift_id: z.string().uuid('ID de turno inválido').optional().nullable(),
 });
 
 export async function POST(
@@ -17,14 +18,29 @@ export async function POST(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const { tenant, staffProfileId } = ctx;
 
     const body = await request.json();
     const validated = disburseSchema.parse(body);
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      if (validated.shift_id) {
+        const shiftRes = await client.query(
+          `SELECT cs.status, cr.store_id
+           FROM cash_shifts cs
+           JOIN cash_registers cr ON cr.id = cs.register_id
+           WHERE cs.id = $1 LIMIT 1`,
+          [validated.shift_id]
+        );
+        if (shiftRes.rowCount === 0 || shiftRes.rows[0].status !== 'OPEN') {
+          throw new TenantAuthError('El turno de caja seleccionado no existe o ya cerró.', 400);
+        }
+        await resolveOperationalStoreId(ctx, shiftRes.rows[0].store_id);
+      }
+
       const res = await client.query(
-        'SELECT platform.rpc_pay_disburse_run($1, $2, $3, $4, $5, $6) as result',
+        'SELECT platform.rpc_pay_disburse_run($1, $2, $3, $4, $5, $6, $7) as result',
         [
           tenant.db_schema_name,
           id,
@@ -32,6 +48,7 @@ export async function POST(
           validated.disbursement_method,
           validated.reference || null,
           staffProfileId,
+          validated.shift_id || null,
         ]
       );
 

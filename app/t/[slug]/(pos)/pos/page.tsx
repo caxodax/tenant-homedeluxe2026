@@ -22,6 +22,11 @@ import { ModalPortal } from '@/components/ui/modal-portal';
 import { FormattedDescription } from '@/components/ui/formatted-description';
 import { PosPreordersModal } from './pos-preorders-modal';
 import {
+  PosShiftMovementsModal,
+  type ShiftMovementRow,
+  type ShiftMovementType,
+} from './pos-shift-movements-modal';
+import {
   FoodProductCustomizerModal,
   type ProductVariant,
   type ModifierGroup,
@@ -168,6 +173,7 @@ function PosQuantityInput({
 interface PosPaymentMethod {
   code: string;
   name: string;
+  currency?: string;
   requires_reference?: boolean;
   requires_proof?: boolean;
   instructions?: string;
@@ -183,11 +189,13 @@ interface PosPaymentMethod {
 
 interface ActiveShift {
   id: string;
+  store_id?: string;
   register_code?: string;
   cashier_name: string;
   status: 'OPEN' | 'CLOSED';
   opened_at: string;
   opening_balance_primary: string;
+  opening_balance_secondary?: string;
 }
 
 interface ShiftSummary {
@@ -196,6 +204,7 @@ interface ShiftSummary {
   salesCount: number;
   totalCollectedPrimary: number;
   openingPrimary: number;
+  openingSecondary?: number;
   primaryCurrency?: string;
   secondaryCurrency?: string;
 }
@@ -251,6 +260,14 @@ export default function PosPage({ params }: PosPageProps) {
   const [shiftSummary, setShiftSummary] = useState<ShiftSummary | null>(null);
   const [shiftModalMode, setShiftModalMode] = useState<'open' | 'close' | null>(null);
   const [openingBalance, setOpeningBalance] = useState('0.00');
+  const [openingBalanceSecondary, setOpeningBalanceSecondary] = useState('0.00');
+  const [shiftMovements, setShiftMovements] = useState<ShiftMovementRow[]>([]);
+  const [drawerAlertThreshold, setDrawerAlertThreshold] = useState<number | null>(null);
+  const [maxNoApprovalPrimary, setMaxNoApprovalPrimary] = useState(50);
+  const [movementModal, setMovementModal] = useState<{ open: boolean; initialType: ShiftMovementType }>({
+    open: false,
+    initialType: 'SAFE_DROP',
+  });
   const [actualCounted, setActualCounted] = useState<Record<string, string>>({});
   const [shiftNotes, setShiftNotes] = useState('');
   const [shiftBusy, setShiftBusy] = useState(false);
@@ -346,6 +363,18 @@ export default function PosPage({ params }: PosPageProps) {
   const baseCurrency = settings.primary_currency || 'USD';
   const currencySymbol = baseCurrency === 'EUR' ? '€' : '$';
   const effectiveRate = Number(settings.exchange_rate || 0);
+  const secCurrency =
+    settings.secondary_currency && settings.secondary_currency !== baseCurrency
+      ? settings.secondary_currency
+      : null;
+  const drawerCashPrimary = useMemo(() => {
+    const exp = shiftSummary?.expectedByMethod;
+    if (!exp) return 0;
+    return Number(exp.CASH_USD || 0) + (effectiveRate > 0 ? Number(exp.CASH_LOCAL || 0) / effectiveRate : 0);
+  }, [shiftSummary, effectiveRate]);
+  const showDrawerCashAlert = Boolean(
+    activeShift && drawerAlertThreshold && drawerAlertThreshold > 0 && drawerCashPrimary >= drawerAlertThreshold
+  );
 
   const selectedPosZone = deliveryZones.find((z) => z.id === selectedPosZoneId) || deliveryZones[0] || null;
   const selectedTable = foodServiceTables.find((t) => t.id === selectedTableId) || foodServiceTables[0] || null;
@@ -424,6 +453,13 @@ export default function PosPage({ params }: PosPageProps) {
       const data = await res.json();
       setActiveShift(data.active_shift || null);
       setShiftSummary(data.active_summary || null);
+      setShiftMovements(data.shift_movements || []);
+      setDrawerAlertThreshold(
+        typeof data.drawer_alert_threshold_primary === 'number' ? data.drawer_alert_threshold_primary : null
+      );
+      if (typeof data.max_cash_out_no_approval_primary === 'number') {
+        setMaxNoApprovalPrimary(data.max_cash_out_no_approval_primary);
+      }
       if (data.active_summary?.expectedByMethod) {
         const initial: Record<string, string> = {};
         for (const k of Object.keys(data.active_summary.expectedByMethod)) {
@@ -447,12 +483,15 @@ export default function PosPage({ params }: PosPageProps) {
         body: JSON.stringify({
           register_code: 'POS-01',
           opening_balance_primary: parseFloat(openingBalance || '0') || 0,
+          opening_balance_secondary: parseFloat(openingBalanceSecondary || '0') || 0,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'No se pudo abrir turno');
       setActiveShift(data.active_shift);
       setShiftSummary(data.active_summary);
+      setShiftMovements(data.shift_movements || []);
+      setOpeningBalanceSecondary('0.00');
       setShiftModalMode(null);
       toast.success('Turno de caja abierto correctamente');
     } catch (err) {
@@ -487,6 +526,7 @@ export default function PosPage({ params }: PosPageProps) {
       toast.success('Cierre y arqueo de caja registrado');
       setActiveShift(null);
       setShiftSummary(null);
+      setShiftMovements([]);
       setShiftNotes('');
       setActualCounted({});
       setShiftModalMode(null);
@@ -1369,19 +1409,30 @@ export default function PosPage({ params }: PosPageProps) {
 
         <div className="flex items-center gap-2 sm:gap-3 flex-wrap justify-end">
           {activeShift ? (
-            <button
-              type="button"
-              onClick={() => {
-                loadShift();
-                setShiftModalMode('close');
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-500/20 transition cursor-pointer"
-              title="Ver resumen y cerrar caja"
-            >
-              <Unlock className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Turno Abierto ·</span>
-              <span>Cerrar Caja</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setMovementModal({ open: true, initialType: 'SAFE_DROP' })}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-800 dark:text-zinc-200 text-xs font-bold hover:bg-slate-200 dark:hover:bg-zinc-700 transition cursor-pointer"
+                title="Registrar ingreso, gasto menor o sangría a bóveda"
+              >
+                <Banknote className="w-3.5 h-3.5" />
+                <span>Mov. Caja</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  loadShift();
+                  setShiftModalMode('close');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-500/20 transition cursor-pointer"
+                title="Ver resumen y cerrar caja"
+              >
+                <Unlock className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Turno Abierto ·</span>
+                <span>Cerrar Caja</span>
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -1414,6 +1465,24 @@ export default function PosPage({ params }: PosPageProps) {
           <ThemeToggle />
         </div>
       </header>
+
+      {/* Alerta no bloqueante de techo de efectivo en gaveta */}
+      {showDrawerCashAlert && (
+        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-3 print:hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-200">
+            <span className="font-semibold">
+              Efectivo en gaveta ({drawerCashPrimary.toFixed(2)} {baseCurrency}) superó el techo de seguridad ({drawerAlertThreshold?.toFixed(2)} {baseCurrency}).
+            </span>
+            <button
+              type="button"
+              onClick={() => setMovementModal({ open: true, initialType: 'SAFE_DROP' })}
+              className="px-3 py-1 rounded-xl bg-amber-600 text-white font-bold hover:bg-amber-700 transition cursor-pointer"
+            >
+              Hacer Sangría a Bóveda
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Cuerpo Principal del POS */}
       <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-6 grid grid-cols-1 lg:grid-cols-12 gap-6 max-w-7xl w-full mx-auto print:hidden">
@@ -4003,11 +4072,11 @@ export default function PosPage({ params }: PosPageProps) {
             {shiftModalMode === 'open' ? (
               <form onSubmit={handleOpenShift} className="space-y-4">
                 <p className="text-xs text-slate-700 dark:text-zinc-300">
-                  Registra el fondo inicial de efectivo en USD para iniciar el arqueo del turno.
+                  Registra el fondo inicial de efectivo en gaveta para iniciar el arqueo del turno.
                 </p>
                 <div>
                   <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-300 block mb-1">
-                    Fondo Inicial en Efectivo (USD $)
+                    Fondo Inicial en Efectivo ({baseCurrency})
                   </label>
                   <input
                     type="number"
@@ -4019,6 +4088,21 @@ export default function PosPage({ params }: PosPageProps) {
                     className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-base font-mono font-bold text-slate-950 dark:text-white"
                   />
                 </div>
+                {secCurrency && (
+                  <div>
+                    <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-300 block mb-1">
+                      Fondo Inicial Efectivo Secundario ({secCurrency})
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={openingBalanceSecondary}
+                      onChange={(e) => setOpeningBalanceSecondary(e.target.value)}
+                      className="w-full h-11 px-3 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-base font-mono font-bold text-slate-950 dark:text-white"
+                    />
+                  </div>
+                )}
                 <button
                   type="submit"
                   disabled={shiftBusy}
@@ -4043,6 +4127,16 @@ export default function PosPage({ params }: PosPageProps) {
                         {shiftSummary.openingPrimary.toFixed(2)}
                       </span>
                     </div>
+                    {(shiftSummary.openingSecondary || 0) > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-slate-600 dark:text-zinc-400">
+                          Fondo inicial ({shiftSummary.secondaryCurrency || secCurrency || 'LOCAL'}):
+                        </span>
+                        <span className="font-mono font-bold text-slate-950 dark:text-white">
+                          {(shiftSummary.openingSecondary || 0).toFixed(2)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between">
                       <span className="text-slate-600 dark:text-zinc-400">
                         Cobrado en turno ({shiftSummary.salesCount} ops · {shiftSummary.primaryCurrency || settings.primary_currency || 'USD'}):
@@ -4057,6 +4151,10 @@ export default function PosPage({ params }: PosPageProps) {
                 <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
                   {(shiftSummary?.methods || posPaymentMethods).map((m) => {
                     const expectedVal = shiftSummary?.expectedByMethod?.[m.code] ?? 0;
+                    const methodCurrency =
+                      m.currency === 'LOCAL'
+                        ? shiftSummary?.secondaryCurrency || secCurrency || 'LOCAL'
+                        : m.currency || shiftSummary?.primaryCurrency || baseCurrency;
                     return (
                       <div key={m.code} className="space-y-1">
                         <div className="flex justify-between text-xs">
@@ -4064,7 +4162,7 @@ export default function PosPage({ params }: PosPageProps) {
                             {m.name} ({m.code})
                           </label>
                           <span className="font-mono text-slate-600 dark:text-zinc-400">
-                            Esperado: ${expectedVal.toFixed(2)}
+                            Esperado: {expectedVal.toFixed(2)} {methodCurrency}
                           </span>
                         </div>
                         <input
@@ -4140,6 +4238,26 @@ export default function PosPage({ params }: PosPageProps) {
         onLoadQuote={handleLoadQuote}
         primaryCurrency={baseCurrency}
       />
+
+      {activeShift && (
+        <PosShiftMovementsModal
+          slug={slug}
+          isOpen={movementModal.open}
+          initialType={movementModal.initialType}
+          shiftId={activeShift.id}
+          storeId={activeShift.store_id || settings.store_id || 'default'}
+          primaryCurrency={baseCurrency}
+          secondaryCurrency={secCurrency}
+          exchangeRate={effectiveRate > 0 ? effectiveRate : 1}
+          maxNoApprovalPrimary={maxNoApprovalPrimary}
+          movements={shiftMovements}
+          onClose={() => setMovementModal((prev) => ({ ...prev, open: false }))}
+          onRecorded={(data) => {
+            if (data.active_summary) setShiftSummary(data.active_summary as unknown as ShiftSummary);
+            if (data.shift_movements) setShiftMovements(data.shift_movements);
+          }}
+        />
+      )}
     </div>
   );
 }

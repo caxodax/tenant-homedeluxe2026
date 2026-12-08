@@ -43,6 +43,7 @@ interface StaffRow {
   has_password: boolean;
   custom_permissions?: string[] | null;
   assigned_store_id?: string | null;
+  accessible_store_ids?: string[] | null;
   assigned_store_name?: string | null;
   created_at: string;
 }
@@ -51,7 +52,51 @@ interface StoreOption {
   id: string;
   name: string;
   code: string;
+  store_type?: 'STORE' | 'WAREHOUSE_HUB' | 'DARK_STORE';
   is_default: boolean;
+}
+
+function RegionalStoresChips({
+  stores,
+  selectedIds,
+  onToggle,
+  label,
+  hint,
+}: {
+  stores: StoreOption[];
+  selectedIds: string[];
+  onToggle: (storeId: string) => void;
+  label: string;
+  hint?: string;
+}) {
+  if (stores.length === 0) return null;
+  return (
+    <div className="sm:col-span-2 space-y-1.5">
+      <label className="text-xs font-bold text-stone-800 dark:text-zinc-200 block">
+        {label}
+      </label>
+      {hint && <p className="text-[11px] text-stone-500">{hint}</p>}
+      <div className="flex flex-wrap gap-1.5 pt-0.5">
+        {stores.map((st) => {
+          const checked = selectedIds.includes(st.id);
+          return (
+            <button
+              key={st.id}
+              type="button"
+              onClick={() => onToggle(st.id)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                checked
+                  ? 'border-sky-500 bg-sky-50 text-sky-900 dark:bg-sky-950/40 dark:text-sky-200'
+                  : 'border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 text-stone-600 dark:text-zinc-400'
+              }`}
+            >
+              {checked ? '✓ ' : ''}{st.name}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export function StaffManager({
@@ -73,6 +118,7 @@ export function StaffManager({
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [permissionsModalMember, setPermissionsModalMember] = useState<StaffRow | null>(null);
   const [editingPermissions, setEditingPermissions] = useState<string[]>([]);
+  const [editingAccessibleStoreIds, setEditingAccessibleStoreIds] = useState<string[]>([]);
 
   // Formulario de creación
   const [fullName, setFullName] = useState('');
@@ -80,6 +126,7 @@ export function StaffManager({
   const [phone, setPhone] = useState('');
   const [role, setRole] = useState<StaffRole>('CASHIER');
   const [assignedStoreId, setAssignedStoreId] = useState<string>('');
+  const [accessibleStoreIds, setAccessibleStoreIds] = useState<string[]>([]);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [selectedPermissions, setSelectedPermissions] = useState<string[]>(
@@ -146,6 +193,9 @@ export function StaffManager({
     );
   };
 
+  const toggleStoreId = (list: string[], id: string): string[] =>
+    list.includes(id) ? list.filter((s) => s !== id) : [...list, id];
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (password.length < 6) {
@@ -154,6 +204,7 @@ export function StaffManager({
     }
     setSaving(true);
     try {
+      const normalizedAccessible = role === 'OWNER' ? [] : accessibleStoreIds.filter((id) => id !== assignedStoreId);
       const res = await fetch(`/api/admin/${slug}/staff`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -164,6 +215,7 @@ export function StaffManager({
           role,
           password,
           assigned_store_id: assignedStoreId || null,
+          accessible_store_ids: normalizedAccessible.length > 0 ? normalizedAccessible : null,
           custom_permissions: selectedPermissions.length > 0 ? selectedPermissions : null,
         }),
       });
@@ -177,6 +229,7 @@ export function StaffManager({
       setPhone('');
       setPassword('');
       setRole('CASHIER');
+      setAccessibleStoreIds([]);
       setSelectedPermissions(ROLE_PERMISSIONS.CASHIER || []);
       await loadStaff();
     } catch (err) {
@@ -231,17 +284,21 @@ export function StaffManager({
     if (!permissionsModalMember) return;
     setSaving(true);
     try {
+      const normalizedAccessible = editingAccessibleStoreIds.filter(
+        (id) => id !== permissionsModalMember.assigned_store_id
+      );
       const res = await fetch(`/api/admin/${slug}/staff`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: permissionsModalMember.id,
           custom_permissions: editingPermissions,
+          accessible_store_ids: normalizedAccessible.length > 0 ? normalizedAccessible : null,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'No se pudieron actualizar los permisos');
-      toast.success(`Permisos de ${permissionsModalMember.full_name} actualizados`);
+      toast.success(`Permisos y alcance regional de ${permissionsModalMember.full_name} actualizados`);
       setPermissionsModalMember(null);
       await loadStaff();
     } catch (err) {
@@ -352,6 +409,7 @@ export function StaffManager({
               setPhone('');
               setPassword('');
               setRole('CASHIER');
+              setAccessibleStoreIds([]);
               setSelectedPermissions(ROLE_PERMISSIONS.CASHIER || []);
               setIsCreateModalOpen(true);
             }}
@@ -487,6 +545,16 @@ export function StaffManager({
                             Sin clave
                           </span>
                         )}
+                        {(() => {
+                          const regCount = new Set(
+                            [member.assigned_store_id, ...(member.accessible_store_ids || [])].filter(Boolean)
+                          ).size;
+                          return regCount > 1 ? (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                              Regional ({regCount} sedes)
+                            </span>
+                          ) : null;
+                        })()}
                       </div>
                       <p className="text-xs font-mono text-stone-600 dark:text-zinc-400">
                         {member.email}
@@ -537,6 +605,7 @@ export function StaffManager({
                           variant="outline"
                           onClick={() => {
                             setPermissionsModalMember(member);
+                            setEditingAccessibleStoreIds(member.accessible_store_ids || []);
                             setEditingPermissions(
                               member.custom_permissions && member.custom_permissions.length > 0
                                 ? member.custom_permissions
@@ -765,6 +834,15 @@ export function StaffManager({
                 </div>
               )}
 
+              {stores.length > 1 && role !== 'OWNER' && (
+                <RegionalStoresChips
+                  stores={stores.filter((st) => st.id !== assignedStoreId)}
+                  selectedIds={accessibleStoreIds}
+                  onToggle={(id) => setAccessibleStoreIds((prev) => toggleStoreId(prev, id))}
+                  label="Sedes Adicionales / Supervisión Regional (Opcional)"
+                />
+              )}
+
               <div className="sm:col-span-2">
                 <label className="text-xs font-bold text-stone-800 dark:text-zinc-200 block mb-1">
                   Contraseña Inicial *
@@ -938,6 +1016,18 @@ export function StaffManager({
               })}
             </div>
           </div>
+
+          {stores.length > 1 && permissionsModalMember && permissionsModalMember.role !== 'OWNER' && (
+            <div className="pt-2 border-t border-stone-100 dark:border-zinc-800">
+              <RegionalStoresChips
+                stores={stores.filter((st) => st.id !== permissionsModalMember.assigned_store_id)}
+                selectedIds={editingAccessibleStoreIds}
+                onToggle={(id) => setEditingAccessibleStoreIds((prev) => toggleStoreId(prev, id))}
+                label="Alcance Regional — Sedes Adicionales"
+                hint="Permite al supervisor/operador consultar y cambiar entre estas sedes adicionales además de su sede principal."
+              />
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-2 pt-3 border-t border-stone-100 dark:border-zinc-800">
             <Button

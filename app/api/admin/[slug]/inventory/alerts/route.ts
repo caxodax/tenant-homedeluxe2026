@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { requireTenantStaffApi, resolveAccessibleStoreScope, TenantAuthError } from '@/lib/auth/tenant-guard';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,110 +12,74 @@ export async function GET(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'inventory');
     const schema = ctx.tenant.db_schema_name;
-    const storeId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'), {
-      allowConsolidatedForManagers: true,
+    const scope = await resolveAccessibleStoreScope(ctx, request.nextUrl.searchParams.get('store_id'), {
+      allowConsolidated: true,
     });
 
     const result = await withTenantDb(schema, null, async (client) => {
-      if (storeId) {
-        const res = await client.query(
-          `
-          SELECT 
-            p.id, 
-            p.name, 
-            p.sku, 
-            inv.quantity AS current_stock, 
-            inv.min_quantity AS min_stock_alert, 
-            p.image_url,
-            c.name as category_name,
-            s.name as store_name
-          FROM inventory inv
-          JOIN products p ON p.id = inv.product_id
-          JOIN stores s ON s.id = inv.store_id
-          LEFT JOIN categories c ON c.id = p.category_id
-          WHERE inv.store_id = $1
-            AND p.is_active = true 
-            AND p.deleted_at IS NULL
-            AND p.track_inventory = true
-            AND inv.quantity <= inv.min_quantity
-          ORDER BY inv.quantity ASC, p.name ASC
-          LIMIT 25
-        `,
-          [storeId]
-        );
+      const storeFilter = scope.storeIds !== null ? 'AND inv.store_id = ANY($1::uuid[])' : '';
+      const paramsList = scope.storeIds !== null ? [scope.storeIds] : [];
 
-        const countRes = await client.query(
-          `
-          SELECT COUNT(*) as total
-          FROM inventory inv
-          JOIN products p ON p.id = inv.product_id
-          WHERE inv.store_id = $1
-            AND p.is_active = true 
-            AND p.deleted_at IS NULL
-            AND p.track_inventory = true
-            AND inv.quantity <= inv.min_quantity
-        `,
-          [storeId]
-        );
-
-        return {
-          store_id: storeId,
-          count: parseInt(countRes.rows[0]?.total || '0', 10),
-          products: res.rows.map((r: {
-            id: string;
-            name: string;
-            sku: string;
-            current_stock: string | number;
-            min_stock_alert: string | number;
-            image_url: string | null;
-            category_name: string | null;
-            store_name?: string | null;
-          }) => ({
-            id: r.id,
-            name: r.name,
-            sku: r.sku,
-            current_stock: parseFloat(String(r.current_stock || '0')),
-            min_stock_alert: parseFloat(String(r.min_stock_alert || '0')),
-            image_url: r.image_url,
-            category_name: r.category_name,
-            store_name: r.store_name || null,
-          })),
-        };
-      }
-
-      const res = await client.query(`
-        SELECT 
-          p.id, 
-          p.name, 
-          p.sku, 
-          p.current_stock, 
-          p.min_stock_alert, 
-          p.image_url,
-          c.name as category_name
-        FROM products p
-        LEFT JOIN categories c ON c.id = p.category_id
-        WHERE p.is_active = true 
+      const baseWhere = `
+        WHERE s.is_active = true
+          ${storeFilter}
+          AND p.is_active = true
           AND p.deleted_at IS NULL
-          AND p.current_stock <= p.min_stock_alert
-        ORDER BY p.current_stock ASC, p.name ASC
-        LIMIT 25
-      `);
+          AND p.track_inventory = true
+          AND (inv.variant_id IS NULL OR pv.is_active = true)
+          AND (inv.quantity + inv.in_transit_quantity) <= inv.min_quantity
+      `;
 
-      const countRes = await client.query(`
-        SELECT COUNT(*) as total
-        FROM products
-        WHERE is_active = true 
-          AND deleted_at IS NULL
-          AND current_stock <= min_stock_alert
-      `);
+      const [res, countRes] = await Promise.all([
+        client.query(
+          `SELECT
+             p.id,
+             CASE WHEN pv.id IS NOT NULL THEN p.name || ' (' || pv.name || ')' ELSE p.name END AS name,
+             COALESCE(pv.sku, p.sku) AS sku,
+             inv.variant_id,
+             inv.store_id,
+             s.name AS store_name,
+             inv.quantity AS current_stock,
+             inv.in_transit_quantity,
+             inv.quarantine_quantity,
+             inv.min_quantity AS min_stock_alert,
+             p.image_url,
+             c.name AS category_name
+           FROM inventory inv
+           JOIN products p ON p.id = inv.product_id
+           JOIN stores s ON s.id = inv.store_id
+           LEFT JOIN product_variants pv ON pv.id = inv.variant_id
+           LEFT JOIN categories c ON c.id = p.category_id
+           ${baseWhere}
+           ORDER BY (inv.quantity + inv.in_transit_quantity) ASC, p.name ASC
+           LIMIT 25`,
+          paramsList
+        ),
+        client.query(
+          `SELECT COUNT(*) AS total
+           FROM inventory inv
+           JOIN products p ON p.id = inv.product_id
+           JOIN stores s ON s.id = inv.store_id
+           LEFT JOIN product_variants pv ON pv.id = inv.variant_id
+           ${baseWhere}`,
+          paramsList
+        ),
+      ]);
 
       return {
+        store_id: scope.mode === 'SINGLE' && scope.storeIds ? scope.storeIds[0] : null,
+        store_ids: scope.storeIds,
         count: parseInt(countRes.rows[0]?.total || '0', 10),
         products: res.rows.map((r: {
           id: string;
           name: string;
-          sku: string;
+          sku: string | null;
+          variant_id: string | null;
+          store_id: string;
+          store_name: string | null;
           current_stock: string | number;
+          in_transit_quantity: string | number;
+          quarantine_quantity: string | number;
           min_stock_alert: string | number;
           image_url: string | null;
           category_name: string | null;
@@ -123,7 +87,12 @@ export async function GET(
           id: r.id,
           name: r.name,
           sku: r.sku,
+          variant_id: r.variant_id,
+          store_id: r.store_id,
+          store_name: r.store_name || null,
           current_stock: parseFloat(String(r.current_stock || '0')),
+          in_transit_quantity: parseFloat(String(r.in_transit_quantity || '0')),
+          quarantine_quantity: parseFloat(String(r.quarantine_quantity || '0')),
           min_stock_alert: parseFloat(String(r.min_stock_alert || '0')),
           image_url: r.image_url,
           category_name: r.category_name,

@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { assertTenantPlanQuota, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertTenantPlanQuota,
+  getStaffAllowedStoreIds,
+  isGlobalStoreAccess,
+  requireTenantStaffApi,
+  resolveOperationalStoreId,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
 import { z } from 'zod';
 
@@ -61,9 +68,76 @@ export async function GET(
     const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const { searchParams } = new URL(request.url);
+    const mode = searchParams.get('mode');
     const deletedOnly = searchParams.get('deleted_only') === 'true';
     const includeDeleted = searchParams.get('include_deleted') === 'true';
     const activeStoreId = await resolveOperationalStoreId(ctx, searchParams.get('store_id'));
+
+    // Modo ligero (< 8 KB, < 15 ms) para cambios de sucursal sin recargar catálogo ni recetas
+    if (mode === 'branch_delta') {
+      const deltas = await withTenantDb(schema, null, async (client) => {
+        if (!activeStoreId) return {};
+        const deltaRes = await client.query(
+          `WITH inv_base AS (
+             SELECT product_id, quantity, min_quantity, in_transit_quantity, quarantine_quantity, max_quantity, location_bin
+             FROM inventory
+             WHERE store_id = $1 AND variant_id IS NULL
+           ),
+           inv_vars AS (
+             SELECT iv.product_id, jsonb_object_agg(iv.variant_id::text, iv.quantity) AS variant_stock
+             FROM inventory iv
+             JOIN product_variants pv ON pv.id = iv.variant_id AND pv.is_active = true
+             WHERE iv.store_id = $1 AND iv.variant_id IS NOT NULL
+             GROUP BY iv.product_id
+           )
+           SELECT p.id,
+                  COALESCE(ib.quantity, 0)::numeric AS current_stock,
+                  COALESCE(ib.in_transit_quantity, 0)::numeric AS in_transit_quantity,
+                  COALESCE(ib.quarantine_quantity, 0)::numeric AS quarantine_quantity,
+                  ib.min_quantity::numeric AS min_stock_alert,
+                  ib.max_quantity::numeric AS max_quantity,
+                  ib.location_bin,
+                  spo.price_override::numeric AS price_override,
+                  spo.promo_price_primary::numeric AS promo_price_primary,
+                  spo.promo_starts_at,
+                  spo.promo_ends_at,
+                  spo.is_available AS store_is_available,
+                  fn_effective_product_price(
+                    p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
+                  )::numeric AS effective_price_primary,
+                  iv.variant_stock
+           FROM products p
+           LEFT JOIN inv_base ib ON ib.product_id = p.id
+           LEFT JOIN inv_vars iv ON iv.product_id = p.id
+           LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $1
+           WHERE p.deleted_at IS NULL
+             AND (ib.product_id IS NOT NULL OR iv.product_id IS NOT NULL OR spo.product_id IS NOT NULL)`,
+          [activeStoreId]
+        );
+
+        const out: Record<string, Record<string, unknown>> = {};
+        for (const row of deltaRes.rows) {
+          const entry: Record<string, unknown> = {
+            current_stock: Number(row.current_stock ?? 0),
+          };
+          if (Number(row.in_transit_quantity ?? 0) > 0) entry.in_transit_quantity = Number(row.in_transit_quantity);
+          if (Number(row.quarantine_quantity ?? 0) > 0) entry.quarantine_quantity = Number(row.quarantine_quantity);
+          if (row.min_stock_alert !== null) entry.min_stock_alert = Number(row.min_stock_alert);
+          if (row.max_quantity !== null) entry.max_quantity = Number(row.max_quantity);
+          if (row.location_bin) entry.location_bin = row.location_bin;
+          if (row.price_override !== null) entry.price_override = Number(row.price_override);
+          if (row.promo_price_primary !== null) entry.promo_price_primary = Number(row.promo_price_primary);
+          if (row.promo_starts_at) entry.promo_starts_at = row.promo_starts_at;
+          if (row.promo_ends_at) entry.promo_ends_at = row.promo_ends_at;
+          if (row.store_is_available === false) entry.store_is_available = false;
+          if (row.effective_price_primary !== null) entry.effective_price_primary = Number(row.effective_price_primary);
+          if (row.variant_stock) entry.variant_stock = row.variant_stock;
+          out[row.id] = entry;
+        }
+        return out;
+      });
+      return NextResponse.json({ mode: 'branch_delta', store_id: activeStoreId, deltas });
+    }
 
     const { products, settings, plan, foodService, stores } = await withTenantDb(schema, null, async (client) => {
       let whereClause = 'p.deleted_at IS NULL';
@@ -74,7 +148,7 @@ export async function GET(
       }
 
       const storesRes = await client.query(
-        `SELECT id, name, code, is_default FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC`
+        `SELECT id, name, code, store_type, is_default FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC`
       );
       const activeStores = storesRes.rows;
       const isMultiStore = activeStores.length > 1;
@@ -95,46 +169,69 @@ export async function GET(
         }
       }
 
+      const variantStockSql = activeStoreId
+        ? (isMultiStore ? 'COALESCE(iv.quantity, 0)' : 'COALESCE(iv.quantity, pv.current_stock)')
+        : 'pv.current_stock';
+
       const res = await client.query(
-        `SELECT p.id, p.name, p.slug, p.description, p.sku, p.barcode, 
-                p.price_primary, p.price_primary as price_usd,
-                p.cost_price,
-                ${activeStoreId
-                  ? (isMultiStore ? 'COALESCE(i.quantity, 0)' : 'COALESCE(i.quantity, p.current_stock)')
-                  : 'p.current_stock'}::numeric as current_stock,
-                COALESCE(i.min_quantity, p.min_stock_alert)::numeric as min_stock_alert,
-                p.is_active,
-                p.deleted_at, p.image_url, p.is_tax_exempt, p.track_inventory,
-                spo.price_override,
-                COALESCE(spo.is_available, true) as store_is_available,
-                c.name as category_name, c.id as category_id,
-                COALESCE(
-                  (SELECT jsonb_agg(jsonb_build_object(
+        `WITH var_agg AS (
+           SELECT pv.product_id,
+                  jsonb_agg(jsonb_build_object(
                     'id', pv.id,
                     'name', pv.name,
                     'sku', pv.sku,
                     'attributes', pv.attributes,
                     'price_adjustment_primary', pv.price_adjustment_primary,
-                    'current_stock', ${activeStoreId
-                      ? (isMultiStore ? 'COALESCE(iv.quantity, 0)' : 'COALESCE(iv.quantity, pv.current_stock)')
-                      : 'pv.current_stock'}
-                  ))
-                   FROM product_variants pv
-                   LEFT JOIN inventory iv ON iv.product_id = p.id AND iv.variant_id = pv.id AND iv.store_id = $1
-                   WHERE pv.product_id = p.id AND pv.is_active = true),
-                  '[]'::jsonb
-                ) as variants,
+                    'current_stock', ${variantStockSql}
+                  ) ORDER BY pv.created_at ASC) AS variants
+           FROM product_variants pv
+           LEFT JOIN inventory iv ON iv.product_id = pv.product_id AND iv.variant_id = pv.id AND iv.store_id = $1
+           WHERE pv.is_active = true
+           GROUP BY pv.product_id
+         )${isFoodServiceActive ? `,
+         mod_agg AS (
+           SELECT product_id, jsonb_agg(group_id) AS modifier_group_ids
+           FROM fs_product_groups
+           GROUP BY product_id
+         ),
+         rec_agg AS (
+           SELECT DISTINCT product_id, true AS has_recipe
+           FROM fs_recipes
+           WHERE is_active = true
+         )` : ''}
+         SELECT p.id, p.name, p.slug, p.description, p.sku, p.barcode, 
+                p.price_primary, p.price_primary as price_usd,
+                p.cost_price,
+                ${activeStoreId
+                  ? (isMultiStore ? 'COALESCE(i.quantity, 0)' : 'COALESCE(i.quantity, p.current_stock)')
+                  : 'p.current_stock'}::numeric as current_stock,
+                COALESCE(i.in_transit_quantity, 0)::numeric as in_transit_quantity,
+                COALESCE(i.quarantine_quantity, 0)::numeric as quarantine_quantity,
+                COALESCE(i.min_quantity, p.min_stock_alert)::numeric as min_stock_alert,
+                i.max_quantity::numeric as max_quantity,
+                i.location_bin,
+                p.is_active,
+                p.deleted_at, p.image_url, p.is_tax_exempt, p.track_inventory,
+                spo.price_override,
+                spo.promo_price_primary,
+                spo.promo_starts_at,
+                spo.promo_ends_at,
+                fn_effective_product_price(
+                  p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
+                ) as effective_price_primary,
+                COALESCE(spo.is_available, true) as store_is_available,
+                c.name as category_name, c.id as category_id,
+                COALESCE(va.variants, '[]'::jsonb) as variants,
                 ${isFoodServiceActive ? `
-                COALESCE(
-                  (SELECT jsonb_agg(pg.group_id) FROM fs_product_groups pg WHERE pg.product_id = p.id),
-                  '[]'::jsonb
-                ) as modifier_group_ids,
-                EXISTS(SELECT 1 FROM fs_recipes r WHERE r.product_id = p.id AND r.is_active = true) as has_recipe
+                COALESCE(ma.modifier_group_ids, '[]'::jsonb) as modifier_group_ids,
+                COALESCE(ra.has_recipe, false) as has_recipe
                 ` : `'[]'::jsonb as modifier_group_ids, false as has_recipe`}
          FROM products p
          LEFT JOIN categories c ON c.id = p.category_id
          LEFT JOIN inventory i ON i.product_id = p.id AND i.variant_id IS NULL AND i.store_id = $1
          LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $1
+         LEFT JOIN var_agg va ON va.product_id = p.id
+         ${isFoodServiceActive ? 'LEFT JOIN mod_agg ma ON ma.product_id = p.id LEFT JOIN rec_agg ra ON ra.product_id = p.id' : ''}
          WHERE ${whereClause}
          ORDER BY p.name ASC`,
         [activeStoreId]
@@ -198,8 +295,13 @@ export async function GET(
       };
     });
 
-    const canSwitchStore = (Boolean(ctx.isSuperAdmin) || ctx.staff.role === 'OWNER' || !ctx.staff.assigned_store_id) && stores.length > 1;
-    return NextResponse.json({ products, settings, plan, foodService, stores, activeStoreId, canSwitchStore });
+    const allowedIds = getStaffAllowedStoreIds(ctx);
+    const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
+    const visibleStores = !isGlobal && allowedIds.length > 0
+      ? stores.filter((s: { id: string }) => allowedIds.includes(s.id))
+      : stores;
+    const canSwitchStore = visibleStores.length > 1;
+    return NextResponse.json({ products, settings, plan, foodService, stores: visibleStores, activeStoreId, canSwitchStore });
   } catch (error) {
     if (error instanceof TenantAuthError) {
       return NextResponse.json(

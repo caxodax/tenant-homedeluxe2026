@@ -55,19 +55,43 @@ export async function GET(
            ) as modifier_groups`
         : `, '[]'::jsonb as modifier_groups`;
 
+      const invCte = `
+        WITH inv_agg AS (
+          SELECT product_id, COALESCE(SUM(quantity), 0) AS qty
+          FROM inventory
+          ${activeStoreId ? 'WHERE store_id = $1' : ''}
+          GROUP BY product_id
+        ),
+        inv_any AS (
+          SELECT DISTINCT product_id FROM inventory
+        )
+      `;
+
       const pRes = await client.query(
         `
+        ${invCte}
         SELECT 
           p.id, 
           p.name, 
           p.sku, 
           p.barcode,
           p.description,
-          COALESCE(spo.price_override, p.price_primary) as price_primary, 
-          COALESCE(spo.price_override, p.price_primary) as price_usd, 
+          fn_effective_product_price(
+            p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
+          ) as price_primary, 
+          fn_effective_product_price(
+            p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
+          ) as price_usd,
+          CASE
+            WHEN spo.promo_price_primary IS NOT NULL
+             AND (spo.promo_starts_at IS NULL OR now() >= spo.promo_starts_at)
+             AND (spo.promo_ends_at IS NULL OR now() <= spo.promo_ends_at)
+            THEN spo.promo_ends_at
+            ELSE NULL
+          END as promo_ends_at,
           COALESCE(
-            (SELECT SUM(inv.quantity) FROM inventory inv WHERE inv.product_id = p.id ${activeStoreId ? 'AND inv.store_id = $1' : ''}),
-            CASE WHEN EXISTS (SELECT 1 FROM inventory inv2 WHERE inv2.product_id = p.id) THEN 0.000 ELSE p.current_stock END
+            inv_agg.qty,
+            CASE WHEN inv_any.product_id IS NOT NULL THEN 0.000 ELSE p.current_stock END
           ) as current_stock,
           p.min_stock_alert, 
           p.category_id,
@@ -87,6 +111,8 @@ export async function GET(
           ${modifierGroupsSql}
         FROM products p
         LEFT JOIN categories c ON c.id = p.category_id
+        LEFT JOIN inv_agg ON inv_agg.product_id = p.id
+        LEFT JOIN inv_any ON inv_any.product_id = p.id
         LEFT JOIN store_product_overrides spo ON spo.product_id = p.id ${activeStoreId ? 'AND spo.store_id = $1' : 'AND false'}
         WHERE p.is_active = true 
           AND p.deleted_at IS NULL

@@ -1,7 +1,8 @@
 import { pool, withTenantDb } from '@/lib/db';
-import { notFound } from 'next/navigation';
+import { notFound, redirect } from 'next/navigation';
 import type { Metadata } from 'next';
 import { requireTenantStaff, resolveOperationalStoreId } from '@/lib/auth/tenant-guard';
+import { getDefaultLandingPath } from '@/lib/auth/rbac';
 import { TenantThemeInjector } from '@/components/tenant-theme-injector';
 import { PosBrandProvider } from './components/pos-brand-provider';
 import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
@@ -86,7 +87,10 @@ export default async function PosLayout({
 }) {
   const { slug } = await params;
   const ctx = await requireTenantStaff(slug, 'pos');
-  const { staff } = ctx;
+  const { staff, tenant } = ctx;
+  if (tenant.hidden_modules?.includes('pos')) {
+    redirect(getDefaultLandingPath(slug, staff.role, tenant.hidden_modules));
+  }
   const [data, operationalStoreId] = await Promise.all([
     getTenantPosLayoutData(slug),
     resolveOperationalStoreId(ctx),

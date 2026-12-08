@@ -105,8 +105,17 @@ export function hasPermission(
   return perms.includes(permission);
 }
 
-export function getDefaultLandingPath(slug: string, role: string): string {
-  if (role === 'CASHIER' || role === 'WAITER') return `/t/${slug}/pos`;
+export type CoreModuleId = 'pos' | 'reports' | 'customers';
+
+export function getDefaultLandingPath(
+  slug: string,
+  role: string,
+  hiddenModules: string[] = []
+): string {
+  const posHidden = hiddenModules.includes('pos');
+  if (role === 'CASHIER' || role === 'WAITER') {
+    return posHidden ? `/t/${slug}/admin/orders` : `/t/${slug}/pos`;
+  }
   if (role === 'KITCHEN') return `/t/${slug}/admin/kds`;
   if (role === 'DELIVERY') return `/t/${slug}/admin/orders`;
   if (role === 'INVENTORY') return `/t/${slug}/admin/inventory`;

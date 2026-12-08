@@ -25,6 +25,13 @@ let currentState: PosConnectivityState = {
  * Si detecta reconexión exitosa y existen ventas offline pendientes en IndexedDB,
  * dispara automáticamente el vaciado de la cola (processSyncQueue).
  */
+async function countPendingQueue(): Promise<number> {
+  const [salesCnt, movCnt] = await Promise.all([
+    posDb.sales.where('sync_status').anyOf(['pending', 'failed', 'syncing']).count(),
+    posDb.shift_movements.where('sync_status').anyOf(['pending', 'failed', 'syncing']).count(),
+  ]);
+  return salesCnt + movCnt;
+}
 export function startPosHeartbeat(tenantSlug: string, registerId: string): void {
   if (heartbeatTimer) return;
   
@@ -41,15 +48,15 @@ export function startPosHeartbeat(tenantSlug: string, registerId: string): void 
           isOnline: true,
           lastHeartbeatAt: Date.now(),
           inContingency: false,
-          pendingSalesCount: await posDb.sales.where('sync_status').anyOf(['pending', 'failed']).count(),
+          pendingSalesCount: await countPendingQueue(),
         };
         
-        // Si hay ventas pendientes y volvimos online, sincronizar
+        // Si hay ventas o movimientos pendientes y volvimos online, sincronizar
         if (currentState.pendingSalesCount > 0) {
           await processSyncQueue(tenantSlug);
           currentState = {
             ...currentState,
-            pendingSalesCount: await posDb.sales.where('sync_status').anyOf(['pending', 'failed']).count(),
+            pendingSalesCount: await countPendingQueue(),
           };
         }
       } else {
@@ -85,10 +92,7 @@ export function getPosConnectivityState(): PosConnectivityState {
 }
 
 export async function refreshPosPendingCount(): Promise<void> {
-  const pendingSalesCount = await posDb.sales
-    .where('sync_status')
-    .anyOf(['pending', 'failed', 'syncing'])
-    .count();
+  const pendingSalesCount = await countPendingQueue();
   currentState = {
     ...currentState,
     pendingSalesCount,

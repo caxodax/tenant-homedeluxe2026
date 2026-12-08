@@ -111,10 +111,32 @@ export interface CachedPosCatalog {
   updated_at: number;
 }
 
+export interface OfflineShiftMovement {
+  id?: number;
+  client_movement_id: string;
+  shift_id: string;
+  store_id: string;
+  movement_type: 'CASH_IN' | 'CASH_OUT_EXPENSE' | 'SAFE_DROP';
+  method: string;
+  currency: string;
+  amount_original: number;
+  amount_primary?: number;
+  amount_secondary?: number;
+  exchange_rate_applied: number;
+  reason_category: string;
+  notes: string;
+  proof_image_url?: string | null;
+  created_at_ms: number;
+  sync_status: 'pending' | 'syncing' | 'synced' | 'failed';
+  sync_attempts: number;
+  last_error?: string;
+}
+
 class PosOfflineDatabase extends Dexie {
   sales!: Table<OfflineSale, number>;
   state!: Table<OfflineState, string>;
   catalog_cache!: Table<CachedPosCatalog, string>;
+  shift_movements!: Table<OfflineShiftMovement, number>;
 
   constructor() {
     super('MarketOS_POS_Offline');
@@ -126,6 +148,12 @@ class PosOfflineDatabase extends Dexie {
       sales: '++id, offline_ticket_ref, offline_timestamp, sync_status, store_id',
       state: 'key',
       catalog_cache: 'slug, updated_at',
+    });
+    this.version(3).stores({
+      sales: '++id, offline_ticket_ref, offline_timestamp, sync_status, store_id',
+      state: 'key',
+      catalog_cache: 'slug, updated_at',
+      shift_movements: '++id, &client_movement_id, shift_id, created_at_ms, sync_status, store_id',
     });
   }
 }

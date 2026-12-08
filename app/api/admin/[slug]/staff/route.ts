@@ -16,6 +16,7 @@ const createStaffSchema = z.object({
   password: z.string().min(6, 'La contraseña debe tener al menos 6 caracteres').max(100),
   custom_permissions: z.array(z.string()).optional().nullable(),
   assigned_store_id: z.string().uuid().optional().nullable(),
+  accessible_store_ids: z.array(z.string().uuid('ID de sucursal inválido')).optional().nullable(),
 });
 
 const updateStaffSchema = z.object({
@@ -27,7 +28,20 @@ const updateStaffSchema = z.object({
   password: z.string().min(6).max(100).optional(),
   custom_permissions: z.array(z.string()).optional().nullable(),
   assigned_store_id: z.string().uuid().optional().nullable(),
+  accessible_store_ids: z.array(z.string().uuid('ID de sucursal inválido')).optional().nullable(),
 });
+
+async function assertTenantStoresExist(
+  client: import('pg').PoolClient,
+  storeIds: Array<string | null | undefined>
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(storeIds.filter((v): v is string => Boolean(v))));
+  if (uniqueIds.length === 0) return;
+  const res = await client.query(`SELECT id FROM stores WHERE id = ANY($1::uuid[])`, [uniqueIds]);
+  if ((res.rowCount || 0) !== uniqueIds.length) {
+    throw new TenantAuthError('Una o más sucursales no existen en este comercio', 400);
+  }
+}
 
 function handleAuthOrError(err: unknown) {
   if (err instanceof TenantAuthError) {
@@ -61,7 +75,7 @@ export async function GET(
       const [res, storesRes] = await Promise.all([
         client.query(`
           SELECT sp.id, sp.email, sp.full_name, sp.phone, sp.role, sp.is_active, sp.custom_permissions,
-                 sp.assigned_store_id, s.name AS assigned_store_name,
+                 sp.assigned_store_id, sp.accessible_store_ids, s.name AS assigned_store_name,
                  (sp.auth_user_id IS NOT NULL) AS has_supabase_link,
                  (sp.password_hash IS NOT NULL) AS has_password,
                  sp.created_at, sp.updated_at
@@ -77,7 +91,7 @@ export async function GET(
             END,
             sp.created_at ASC
         `),
-        client.query(`SELECT id, name, code, is_default FROM stores WHERE is_active = true ORDER BY is_default DESC, name ASC`),
+        client.query(`SELECT id, name, code, store_type, is_default FROM stores WHERE is_active = true ORDER BY is_default DESC, name ASC`),
       ]);
       return { staffList: res.rows, stores: storesRes.rows };
     });
@@ -124,17 +138,28 @@ export async function POST(
         throw new Error(`Ya existe un miembro del equipo con el correo ${d.email}`);
       }
 
+      const normalizedAccessible =
+        Array.isArray(d.accessible_store_ids) && d.accessible_store_ids.length > 0
+          ? Array.from(new Set(d.accessible_store_ids))
+          : null;
+
+      await assertTenantStoresExist(client, [d.assigned_store_id, ...(normalizedAccessible || [])]);
+
       let assignedStoreId = d.assigned_store_id || null;
       if (!assignedStoreId && !['OWNER', 'MANAGER'].includes(d.role)) {
-        const defStore = await client.query(`SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`);
-        assignedStoreId = defStore.rows[0]?.id || null;
+        if (normalizedAccessible && normalizedAccessible.length > 0) {
+          assignedStoreId = normalizedAccessible[0];
+        } else {
+          const defStore = await client.query(`SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`);
+          assignedStoreId = defStore.rows[0]?.id || null;
+        }
       }
 
       const ins = await client.query(
-        `INSERT INTO staff_profiles (email, full_name, phone, role, password_hash, is_active, custom_permissions, assigned_store_id)
-         VALUES ($1, $2, $3, $4, $5, true, $6, $7)
-         RETURNING id, email, full_name, phone, role, is_active, custom_permissions, assigned_store_id, created_at`,
-        [d.email, d.full_name, d.phone || null, d.role, passwordHash, d.custom_permissions || null, assignedStoreId]
+        `INSERT INTO staff_profiles (email, full_name, phone, role, password_hash, is_active, custom_permissions, assigned_store_id, accessible_store_ids)
+         VALUES ($1, $2, $3, $4, $5, true, $6, $7, $8::uuid[])
+         RETURNING id, email, full_name, phone, role, is_active, custom_permissions, assigned_store_id, accessible_store_ids, created_at`,
+        [d.email, d.full_name, d.phone || null, d.role, passwordHash, d.custom_permissions || null, assignedStoreId, normalizedAccessible]
       );
 
       if (d.role === 'SALES_REP') {
@@ -158,7 +183,7 @@ export async function POST(
         action: 'STAFF_CREATED',
         entity: 'staff',
         entityId: ins.rows[0].id,
-        newData: { email: d.email, full_name: d.full_name, role: d.role },
+        newData: { email: d.email, full_name: d.full_name, role: d.role, assigned_store_id: assignedStoreId, accessible_store_ids: normalizedAccessible },
       });
 
       return ins.rows[0];
@@ -223,6 +248,14 @@ export async function PATCH(
         }
       }
 
+      const hasAccessibleUpdate = d.accessible_store_ids !== undefined;
+      const normalizedAccessible =
+        hasAccessibleUpdate && Array.isArray(d.accessible_store_ids) && d.accessible_store_ids.length > 0
+          ? Array.from(new Set(d.accessible_store_ids))
+          : null;
+
+      await assertTenantStoresExist(client, [d.assigned_store_id, ...(normalizedAccessible || [])]);
+
       const upd = await client.query(
         `UPDATE staff_profiles
          SET full_name = COALESCE($1, full_name),
@@ -232,9 +265,10 @@ export async function PATCH(
              password_hash = COALESCE($5, password_hash),
              custom_permissions = CASE WHEN $6::boolean THEN $7 ELSE custom_permissions END,
              assigned_store_id = CASE WHEN $8::boolean THEN $9 ELSE assigned_store_id END,
+             accessible_store_ids = CASE WHEN $10::boolean THEN $11::uuid[] ELSE accessible_store_ids END,
              updated_at = now()
-         WHERE id = $10
-         RETURNING id, email, full_name, phone, role, is_active, custom_permissions, assigned_store_id, created_at, updated_at`,
+         WHERE id = $12
+         RETURNING id, email, full_name, phone, role, is_active, custom_permissions, assigned_store_id, accessible_store_ids, created_at, updated_at`,
         [
           d.full_name ?? null,
           d.phone !== undefined ? d.phone : null,
@@ -245,6 +279,8 @@ export async function PATCH(
           d.custom_permissions ?? null,
           d.assigned_store_id !== undefined,
           d.assigned_store_id ?? null,
+          hasAccessibleUpdate,
+          normalizedAccessible,
           d.id,
         ]
       );
@@ -275,6 +311,8 @@ export async function PATCH(
           role: upd.rows[0].role,
           is_active: upd.rows[0].is_active,
           full_name: upd.rows[0].full_name,
+          assigned_store_id: upd.rows[0].assigned_store_id,
+          accessible_store_ids: upd.rows[0].accessible_store_ids,
           password_reset: Boolean(newPasswordHash),
         },
       });

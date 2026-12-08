@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { getR2Client, R2_BUCKET_NAME, resolveSafeLocalPath } from '@/lib/r2';
 import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { hasPermission, type TenantPermission } from '@/lib/auth/rbac';
 import { pool } from '@/lib/db';
 import fs from 'fs/promises';
 import path from 'path';
@@ -18,9 +19,16 @@ const ALLOWED_FOLDERS = new Set([
   'banners',
   'proofs',
   'payment-proofs',
+  'shrinkages',
+  'treasury',
   'branding',
   'general',
 ]);
+
+const PRIVATE_STAFF_PERMISSIONS: Record<string, TenantPermission[]> = {
+  shrinkages: ['inventory'],
+  treasury: ['finance', 'pos'],
+};
 
 function detectImageFormat(buf: Buffer): 'jpeg' | 'png' | 'webp' | 'gif' | null {
   if (buf.length < 12) return null;
@@ -83,11 +91,22 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const isProof = folder === 'proofs';
+    const isCustomerProof = folder === 'proofs';
+    const isPrivateFolder = isCustomerProof || Object.hasOwn(PRIVATE_STAFF_PERMISSIONS, folder);
 
-    // S-03: Carpetas administrativas exigen sesión Staff; comprobantes de pago verifican comercio activo
-    if (!isProof) {
-      await requireTenantStaffApi(tenantSlug);
+    // S-03: Evidencias operativas y resto de carpetas admin exigen sesión Staff; proofs solo comercio activo
+    if (!isCustomerProof) {
+      const ctx = await requireTenantStaffApi(tenantSlug);
+      const allowedPerms = Object.hasOwn(PRIVATE_STAFF_PERMISSIONS, folder)
+        ? PRIVATE_STAFF_PERMISSIONS[folder]
+        : null;
+      if (
+        allowedPerms &&
+        !ctx.isSuperAdmin &&
+        !allowedPerms.some((p) => hasPermission(ctx.staff.role, p, ctx.staff.custom_permissions))
+      ) {
+        throw new TenantAuthError('No tienes permisos para este recurso.', 403);
+      }
     } else {
       const tRes = await pool.query(
         `SELECT id FROM platform.tenants WHERE slug = $1 AND status IN ('active', 'trial') LIMIT 1`,
@@ -101,9 +120,9 @@ export async function POST(request: NextRequest) {
     const bytes = await file.arrayBuffer();
     const rawBuffer = Buffer.from(bytes);
 
-    // S-03: Validación criptográfica por magic bytes (prohibido SVG/HTML/ejecutables)
+    // S-03: Validación criptográfica por magic bytes (prohibido SVG/HTML/ejecutables/GIF en privadas)
     const detectedFormat = detectImageFormat(rawBuffer);
-    if (!detectedFormat || (isProof && detectedFormat === 'gif')) {
+    if (!detectedFormat || (isPrivateFolder && detectedFormat === 'gif')) {
       return NextResponse.json(
         { error: 'Formato de imagen inválido. Solo se aceptan imágenes reales JPG, PNG o WebP.' },
         { status: 415 }
@@ -120,8 +139,8 @@ export async function POST(request: NextRequest) {
     const alreadyCompactWebp = detectedFormat === 'webp' && rawBuffer.length <= 512 * 1024;
     if (detectedFormat !== 'gif' && !alreadyCompactWebp) {
       const isBanner = folder === 'banners';
-      const maxDimension = isProof ? 1280 : isBanner ? 2048 : 1600;
-      const quality = isProof ? 80 : isBanner ? 92 : 85;
+      const maxDimension = isPrivateFolder ? 1280 : isBanner ? 2048 : 1600;
+      const quality = isPrivateFolder ? 80 : isBanner ? 92 : 85;
 
       finalBuffer = await sharp(rawBuffer)
         .rotate()
@@ -151,7 +170,7 @@ export async function POST(request: NextRequest) {
           Key: storageKey,
           Body: finalBuffer,
           ContentType: finalContentType,
-          CacheControl: isProof ? 'private, no-store' : 'public, max-age=31536000, immutable',
+          CacheControl: isPrivateFolder ? 'private, no-store' : 'public, max-age=31536000, immutable',
         });
 
         await s3.send(command);
@@ -161,9 +180,9 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // S-03 / G-04: Solo escribir en disco local si R2 NO está disponible (y comprobantes fuera de public/)
+    // S-03 / G-04: Solo escribir en disco local si R2 NO está disponible (y privadas fuera de public/)
     if (!uploadedToR2) {
-      const localRoot = path.resolve(process.cwd(), isProof ? '.private-media' : 'public/media');
+      const localRoot = path.resolve(/*turbopackIgnore: true*/ process.cwd(), isPrivateFolder ? '.private-media' : 'public/media');
       const targetPath = resolveSafeLocalPath(localRoot, storageKey);
       if (!targetPath) {
         return NextResponse.json({ error: 'Ruta de destino inválida' }, { status: 400 });

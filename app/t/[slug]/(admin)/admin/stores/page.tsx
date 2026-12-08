@@ -7,6 +7,23 @@ import { Store, Plus, CheckCircle2, MapPin, Phone, Star, Pencil, X } from 'lucid
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 
+type StoreType = 'STORE' | 'WAREHOUSE_HUB' | 'DARK_STORE';
+
+const STORE_TYPE_META: Record<StoreType, { label: string; badgeClass: string }> = {
+  STORE: {
+    label: 'Tienda Pública',
+    badgeClass: 'bg-sky-500/10 text-sky-600 dark:text-sky-400',
+  },
+  WAREHOUSE_HUB: {
+    label: 'Galpón / CEDIS',
+    badgeClass: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
+  },
+  DARK_STORE: {
+    label: 'Dark Store',
+    badgeClass: 'bg-purple-500/10 text-purple-600 dark:text-purple-400',
+  },
+};
+
 interface StoreRow {
   id: string;
   name: string;
@@ -15,6 +32,11 @@ interface StoreRow {
   phone: string | null;
   whatsapp_number: string | null;
   tax_id: string | null;
+  store_type: StoreType;
+  is_public_pickup: boolean;
+  parent_store_id: string | null;
+  resupply_from_store_id: string | null;
+  timezone: string;
   is_default: boolean;
   is_active: boolean;
 }
@@ -37,6 +59,11 @@ export default function StoresAdminPage() {
     phone: '',
     whatsapp_number: '',
     tax_id: '',
+    store_type: 'STORE' as StoreType,
+    is_public_pickup: true,
+    parent_store_id: '',
+    resupply_from_store_id: '',
+    timezone: 'America/Caracas',
   });
 
   const loadStores = useCallback(async () => {
@@ -62,10 +89,23 @@ export default function StoresAdminPage() {
 
   const activeCount = stores.filter((s) => s.is_active).length;
   const quotaReached = activeCount >= maxStores;
+  const storeNameById = Object.fromEntries(stores.map((s) => [s.id, s.name]));
 
   const openCreate = () => {
     setEditing(null);
-    setForm({ name: '', code: '', address: '', phone: '', whatsapp_number: '', tax_id: '' });
+    setForm({
+      name: '',
+      code: '',
+      address: '',
+      phone: '',
+      whatsapp_number: '',
+      tax_id: '',
+      store_type: 'STORE',
+      is_public_pickup: true,
+      parent_store_id: '',
+      resupply_from_store_id: '',
+      timezone: 'America/Caracas',
+    });
     setModalOpen(true);
   };
 
@@ -78,6 +118,11 @@ export default function StoresAdminPage() {
       phone: s.phone || '',
       whatsapp_number: s.whatsapp_number || '',
       tax_id: s.tax_id || '',
+      store_type: s.store_type || 'STORE',
+      is_public_pickup: s.store_type === 'WAREHOUSE_HUB' ? false : s.is_public_pickup !== false,
+      parent_store_id: s.parent_store_id || '',
+      resupply_from_store_id: s.resupply_from_store_id || '',
+      timezone: s.timezone || 'America/Caracas',
     });
     setModalOpen(true);
   };
@@ -86,10 +131,16 @@ export default function StoresAdminPage() {
     e.preventDefault();
     setSaving(true);
     try {
+      const payload = {
+        ...form,
+        is_public_pickup: form.store_type === 'WAREHOUSE_HUB' ? false : form.is_public_pickup,
+        parent_store_id: form.parent_store_id || null,
+        resupply_from_store_id: form.resupply_from_store_id || null,
+      };
       const res = await fetch(`/api/tenant/${slug}/stores`, {
         method: editing ? 'PATCH' : 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editing ? { id: editing.id, ...form } : form),
+        body: JSON.stringify(editing ? { id: editing.id, ...payload } : payload),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -147,7 +198,7 @@ export default function StoresAdminPage() {
       {loading ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {[1, 2].map((i) => (
-            <div key={i} className="h-44 rounded-xl border bg-card animate-pulse" />
+            <div key={i} className="h-44 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-[#141416] animate-pulse" />
           ))}
         </div>
       ) : (
@@ -155,7 +206,7 @@ export default function StoresAdminPage() {
           {stores.map((s) => (
             <div
               key={s.id}
-              className="rounded-xl border bg-card p-5 flex flex-col justify-between gap-4 shadow-sm"
+              className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-[#141416] p-5 flex flex-col justify-between gap-4 shadow-sm"
             >
               <div className="space-y-2">
                 <div className="flex items-start justify-between gap-2">
@@ -185,6 +236,26 @@ export default function StoresAdminPage() {
                       <span>{s.phone}</span>
                     </p>
                   )}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {(() => {
+                      const meta = STORE_TYPE_META[s.store_type || 'STORE'];
+                      return (
+                        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}>
+                          {meta.label}
+                        </span>
+                      );
+                    })()}
+                    {s.store_type !== 'WAREHOUSE_HUB' && (
+                      <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px]">
+                        {s.is_public_pickup !== false ? 'Pickup público' : 'Sin pickup'}
+                      </span>
+                    )}
+                    {s.resupply_from_store_id && storeNameById[s.resupply_from_store_id] && (
+                      <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px]">
+                        Pull: {storeNameById[s.resupply_from_store_id]}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -192,7 +263,7 @@ export default function StoresAdminPage() {
                 <Button variant="outline" size="sm" onClick={() => openEdit(s)} className="gap-1.5">
                   <Pencil className="h-3.5 w-3.5" /> Editar
                 </Button>
-                {!s.is_default && s.is_active && (
+                {!s.is_default && s.is_active && s.store_type !== 'WAREHOUSE_HUB' && (
                   <Button variant="ghost" size="sm" onClick={() => handleSetDefault(s)} className="gap-1.5 text-xs">
                     <Star className="h-3.5 w-3.5" /> Hacer Principal
                   </Button>
@@ -204,8 +275,8 @@ export default function StoresAdminPage() {
       )}
 
       {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-background border rounded-xl w-full max-w-md p-6 space-y-4 shadow-xl">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 text-stone-950 dark:text-zinc-100 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-semibold">
                 {editing ? 'Editar Sucursal' : 'Registrar Nueva Sucursal'}
@@ -266,6 +337,75 @@ export default function StoresAdminPage() {
                   />
                 </div>
               </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-medium">Tipo de Sede</label>
+                  <select
+                    value={form.store_type}
+                    onChange={(e) => {
+                      const nextType = e.target.value as StoreType;
+                      setForm({
+                        ...form,
+                        store_type: nextType,
+                        is_public_pickup: nextType === 'STORE',
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+                  >
+                    <option value="STORE">Tienda Pública (STORE)</option>
+                    <option value="WAREHOUSE_HUB">Galpón / CEDIS (WAREHOUSE_HUB)</option>
+                    <option value="DARK_STORE">Dark Store (Solo Delivery)</option>
+                  </select>
+                </div>
+                <div className="flex items-end pb-1.5">
+                  <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.store_type === 'WAREHOUSE_HUB' ? false : form.is_public_pickup}
+                      disabled={form.store_type === 'WAREHOUSE_HUB'}
+                      onChange={(e) => setForm({ ...form, is_public_pickup: e.target.checked })}
+                      className="rounded border-input"
+                    />
+                    Permite Retiro Público (PICKUP)
+                  </label>
+                </div>
+              </div>
+
+              {stores.length > 1 && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-xs font-medium">Sede Matriz (Opcional)</label>
+                    <select
+                      value={form.parent_store_id}
+                      onChange={(e) => setForm({ ...form, parent_store_id: e.target.value })}
+                      className="w-full h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+                    >
+                      <option value="">Ninguna (Independiente)</option>
+                      {stores
+                        .filter((st) => st.id !== editing?.id)
+                        .map((st) => (
+                          <option key={st.id} value={st.id}>{st.name}</option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium">Reabastecer desde (CEDIS)</label>
+                    <select
+                      value={form.resupply_from_store_id}
+                      onChange={(e) => setForm({ ...form, resupply_from_store_id: e.target.value })}
+                      className="w-full h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+                    >
+                      <option value="">Sin Pull automático</option>
+                      {stores
+                        .filter((st) => st.id !== editing?.id)
+                        .map((st) => (
+                          <option key={st.id} value={st.id}>{st.name} ({st.code})</option>
+                        ))}
+                    </select>
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="text-xs font-medium">RIF / Tax ID (Opcional)</label>

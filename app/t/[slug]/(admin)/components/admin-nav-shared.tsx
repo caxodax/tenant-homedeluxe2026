@@ -22,8 +22,9 @@ import {
   Banknote,
   Store,
   ArrowLeftRight,
+  Landmark,
 } from 'lucide-react';
-import { hasPermission, type TenantPermission } from '@/lib/auth/rbac';
+import { hasPermission, type CoreModuleId, type TenantPermission } from '@/lib/auth/rbac';
 import { usePendingOrdersBadge } from '@/components/admin/new-order-notification';
 import { useLowStockCountBadge } from '@/components/admin/low-stock-notification';
 import { useKdsActiveCountBadge, useDeliveryPendingCountBadge } from '@/components/admin/module-badges';
@@ -36,6 +37,7 @@ export interface NavItem {
   permission: TenantPermission;
   badgeColor: IconBadgeColor;
   plugin?: string;
+  coreModule?: CoreModuleId;
 }
 
 export interface NavSection {
@@ -55,7 +57,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { label: 'Cocina (KDS)', href: '/kds', icon: ChefHat, permission: 'orders', badgeColor: 'amber', plugin: 'food_service' },
       { label: 'Salón & Mesas', href: '/food-service', icon: UtensilsCrossed, permission: 'pos', badgeColor: 'amber', plugin: 'food_service' },
       { label: 'Delivery', href: '/delivery', icon: Bike, permission: 'orders', badgeColor: 'emerald', plugin: 'delivery_fleet' },
-      { label: 'Caja', href: '/pos', icon: Monitor, permission: 'pos', badgeColor: 'amber' },
+      { label: 'Caja', href: '/pos', icon: Monitor, permission: 'pos', badgeColor: 'amber', coreModule: 'pos' },
     ],
   },
   {
@@ -64,14 +66,15 @@ export const NAV_SECTIONS: NavSection[] = [
       { label: 'Inventario', href: '/inventory', icon: Package, permission: 'inventory', badgeColor: 'purple' },
       { label: 'Traslados', href: '/transfers', icon: ArrowLeftRight, permission: 'inventory', badgeColor: 'purple' },
       { label: 'Categorías', href: '/categories', icon: Tag, permission: 'inventory', badgeColor: 'purple' },
-      { label: 'Clientes', href: '/customers', icon: Users, permission: 'customers', badgeColor: 'stone' },
+      { label: 'Clientes', href: '/customers', icon: Users, permission: 'customers', badgeColor: 'stone', coreModule: 'customers' },
     ],
   },
   {
     title: 'ADMINISTRACIÓN',
     items: [
       { label: 'Tasas (BCV)', href: '/rates', icon: Coins, permission: 'settings', badgeColor: 'emerald', plugin: 'local_venezuela' },
-      { label: 'Reportes', href: '/reports', icon: BarChart3, permission: 'reports', badgeColor: 'emerald' },
+      { label: 'Reportes', href: '/reports', icon: BarChart3, permission: 'reports', badgeColor: 'emerald', coreModule: 'reports' },
+      { label: 'Tesorería', href: '/treasury', icon: Landmark, permission: 'finance', badgeColor: 'emerald' },
       { label: 'Nómina & Personal', href: '/payroll', icon: Banknote, permission: 'finance', badgeColor: 'rose', plugin: 'payroll_hr' },
       { label: 'Equipo & Roles', href: '/staff', icon: ShieldCheck, permission: 'staff', badgeColor: 'rose' },
       { label: 'Vendedores', href: '/sales/reps', icon: Briefcase, permission: 'staff', badgeColor: 'purple', plugin: 'sales_team' },
@@ -85,17 +88,21 @@ export function getVisibleNavSections(opts: {
   role: string;
   customPermissions?: string[] | null;
   activePlugins?: string[];
+  hiddenModules?: string[];
   tablesEnabled?: boolean;
   canManageStores?: boolean;
   canManageTransfers?: boolean;
+  canManageTreasury?: boolean;
 }): NavSection[] {
   const {
     role,
     customPermissions,
     activePlugins,
+    hiddenModules = [],
     tablesEnabled = true,
     canManageStores = false,
     canManageTransfers = false,
+    canManageTreasury = false,
   } = opts;
 
   return NAV_SECTIONS.map((section) => ({
@@ -104,9 +111,11 @@ export function getVisibleNavSections(opts: {
       (item) =>
         hasPermission(role, item.permission, customPermissions) &&
         (!item.plugin || Boolean(activePlugins && activePlugins.includes(item.plugin))) &&
+        (!item.coreModule || !hiddenModules.includes(item.coreModule)) &&
         !(item.href === '/food-service' && tablesEnabled === false) &&
         !(item.href === '/stores' && !canManageStores) &&
-        !(item.href === '/transfers' && !canManageTransfers)
+        !(item.href === '/transfers' && !canManageTransfers) &&
+        !(item.href === '/treasury' && !canManageTreasury)
     ),
   })).filter((section) => section.items.length > 0);
 }

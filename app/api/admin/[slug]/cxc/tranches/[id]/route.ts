@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -12,6 +12,7 @@ const settleTrancheSchema = z
     fee_amount_primary: z.number().min(0).optional(),
     fee_amount_usd: z.number().min(0).optional(),
     settlement_reference: z.string().trim().min(2, 'Referencia de liquidación requerida'),
+    shift_id: z.string().uuid().optional().nullable(),
     notes: z.string().trim().optional().nullable(),
   })
   .refine((d) => (d.settled_amount_primary ?? d.settled_amount_usd) !== undefined, {
@@ -43,6 +44,20 @@ export async function PATCH(
     const feeAmountPrimary = Number((data.fee_amount_primary ?? data.fee_amount_usd ?? 0).toFixed(2));
 
     return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      if (data.shift_id) {
+        const shiftRes = await client.query(
+          `SELECT cs.status, cr.store_id
+           FROM cash_shifts cs
+           JOIN cash_registers cr ON cr.id = cs.register_id
+           WHERE cs.id = $1 LIMIT 1`,
+          [data.shift_id]
+        );
+        if (shiftRes.rowCount === 0 || shiftRes.rows[0].status !== 'OPEN') {
+          throw new TenantAuthError('El turno de caja seleccionado no existe o ya cerró.', 400);
+        }
+        await resolveOperationalStoreId(ctx, shiftRes.rows[0].store_id);
+      }
+
       const [setRes, trancheRes] = await Promise.all([
         client.query(
           `SELECT COALESCE(primary_currency, 'USD') AS primary_currency FROM settings WHERE key = 'general' LIMIT 1`
@@ -119,9 +134,11 @@ export async function PATCH(
           balance_after_primary,
           balance_after_usd,
           received_by,
-          notes
+          notes,
+          shift_id,
+          is_down_payment
         ) VALUES (
-          $1, $2, $3, $4, $4, $4, $5, 1.0, 'CASHEA_SETTLEMENT', $6, $7, $7, $8, $8, $9, $10
+          $1, $2, $3, $4, $4, $4, $5, 1.0, 'CASHEA_SETTLEMENT', $6, $7, $7, $8, $8, $9, $10, $11, false
         )`,
         [
           receiptNumber,
@@ -134,6 +151,7 @@ export async function PATCH(
           balanceAfterPrimary,
           staffProfileId,
           `Liquidación BNPL (${tranche.tranche_name}) - Retención fee: ${feeAmountPrimary} ${primaryCurrency}`,
+          data.shift_id || null,
         ]
       );
 

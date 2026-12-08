@@ -28,6 +28,7 @@ import {
   DollarSign,
   Barcode as BarcodeIcon,
   Store,
+  ShieldAlert,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -43,6 +44,10 @@ import {
   FoodServiceProductSection,
   type AdminVariantItem,
 } from '@/components/admin/food-service-product-section';
+import {
+  InventoryStockOpsModal,
+  type UpdatedStockBalance,
+} from './inventory-stock-ops-modal';
 
 export interface Product {
   id: string;
@@ -67,6 +72,8 @@ export interface Product {
   has_recipe?: boolean;
   price_override?: number | string | null;
   store_is_available?: boolean;
+  in_transit_quantity?: number | string;
+  quarantine_quantity?: number | string;
 }
 
 interface BranchStoreItem {
@@ -154,9 +161,10 @@ export default function InventoryPage() {
   const [isImporting, setIsImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Modal de Eliminación Lógica (Papelera)
+  // Modal de Eliminación Lógica (Papelera) y Cuarentena/Mermas 3D
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [stockOpsProduct, setStockOpsProduct] = useState<Product | null>(null);
 
   // Loading individual de fila (para stepper de stock o toggle activo)
 
@@ -216,6 +224,84 @@ export default function InventoryPage() {
     } finally {
       setLoading(false);
     }
+  }
+
+  async function loadBranchDelta(nextStoreId: string) {
+    try {
+      const res = await fetch(
+        `/api/admin/${slug}/products?mode=branch_delta&store_id=${encodeURIComponent(nextStoreId)}`
+      );
+      const data = await res.json();
+      if (!res.ok || data.mode !== 'branch_delta') {
+        throw new Error(data.error || 'Error cambiando de sede');
+      }
+      const deltas = (data.deltas || {}) as Record<string, {
+        current_stock?: number;
+        in_transit_quantity?: number;
+        quarantine_quantity?: number;
+        min_stock_alert?: number;
+        price_override?: number | null;
+        store_is_available?: boolean;
+        variant_stock?: Record<string, number>;
+      }>;
+      setProducts((prev) =>
+        prev.map((p) => {
+          const d = deltas[p.id];
+          return {
+            ...p,
+            current_stock: d ? Number(d.current_stock ?? 0) : 0,
+            in_transit_quantity: d ? Number(d.in_transit_quantity ?? 0) : 0,
+            quarantine_quantity: d ? Number(d.quarantine_quantity ?? 0) : 0,
+            min_stock_alert: d?.min_stock_alert !== undefined ? Number(d.min_stock_alert) : p.min_stock_alert,
+            price_override: d?.price_override ?? null,
+            store_is_available: d?.store_is_available ?? true,
+            variants: Array.isArray(p.variants)
+              ? p.variants.map((v) => ({
+                  ...v,
+                  current_stock: Number(d?.variant_stock?.[v.id] ?? 0),
+                }))
+              : p.variants,
+          };
+        })
+      );
+    } catch {
+      toast.error('No se pudo cargar el stock de la sede seleccionada');
+    }
+  }
+
+  function handleStockMutated(balances: UpdatedStockBalance[]) {
+    const matching = balances.filter((b) => !selectedStoreId || b.store_id === selectedStoreId);
+    if (matching.length === 0) return;
+    setProducts((prev) =>
+      prev.map((p) => {
+        const productHits = matching.filter((b) => b.product_id === p.id);
+        if (productHits.length === 0) return p;
+        let nextStock = p.current_stock;
+        let nextTransit = Number(p.in_transit_quantity || 0);
+        let nextQuarantine = Number(p.quarantine_quantity || 0);
+        let nextVariants = p.variants;
+
+        for (const hit of productHits) {
+          if (hit.variant_id && Array.isArray(nextVariants)) {
+            nextVariants = nextVariants.map((v) =>
+              v.id === hit.variant_id ? { ...v, current_stock: Number(hit.quantity) } : v
+            );
+            nextQuarantine = Number(hit.quarantine_quantity ?? nextQuarantine);
+          } else {
+            nextStock = Number(hit.quantity);
+            nextTransit = Number(hit.in_transit_quantity ?? 0);
+            nextQuarantine = Number(hit.quarantine_quantity ?? 0);
+          }
+        }
+        return {
+          ...p,
+          current_stock: nextStock,
+          in_transit_quantity: nextTransit,
+          quarantine_quantity: nextQuarantine,
+          variants: nextVariants,
+        };
+      })
+    );
   }
 
   // Separar productos activos vs archivados en papelera
@@ -809,7 +895,7 @@ export default function InventoryPage() {
                 onChange={(e) => {
                   const nextId = e.target.value;
                   setSelectedStoreId(nextId);
-                  loadInventoryData(nextId);
+                  loadBranchDelta(nextId);
                 }}
                 className="bg-transparent text-xs font-bold text-stone-800 dark:text-zinc-100 focus:outline-none disabled:opacity-70 cursor-pointer"
               >
@@ -1145,7 +1231,7 @@ export default function InventoryPage() {
 
                 {/* Controles Inferiores Móviles */}
                 <div className="flex items-center justify-between pt-2 border-t border-stone-100 dark:border-zinc-800/80 gap-2">
-                  <div className="flex items-center gap-1.5 font-mono">
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono">
                     <span className="text-[11px] text-stone-500 font-sans">Stock:</span>
                     <span className={cn(
                       'px-2.5 py-0.5 rounded-md font-extrabold text-xs',
@@ -1157,6 +1243,16 @@ export default function InventoryPage() {
                     )}>
                       {stockNum} uds.
                     </span>
+                    {Number(prod.in_transit_quantity || 0) > 0 && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-sky-500/10 text-sky-600">
+                        Tránsito: {Number(prod.in_transit_quantity)}
+                      </span>
+                    )}
+                    {Number(prod.quarantine_quantity || 0) > 0 && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/10 text-amber-600">
+                        Cuar.: {Number(prod.quarantine_quantity)}
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1.5">
@@ -1172,6 +1268,16 @@ export default function InventoryPage() {
                       </Button>
                     ) : (
                       <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setStockOpsProduct(prod)}
+                          className="h-8 px-2 rounded-lg text-xs text-amber-600 cursor-pointer"
+                          title="Cuarentena / Merma"
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                        </Button>
                         <Button
                           type="button"
                           size="sm"
@@ -1315,18 +1421,34 @@ export default function InventoryPage() {
 
                         {/* STOCK */}
                         <td className="py-3 px-4 text-center">
-                          <span
-                            className={cn(
-                              'inline-flex items-center justify-center px-2.5 py-1 rounded-lg font-mono font-extrabold text-xs',
-                              stockNum === 0
-                                ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/40'
-                                : stockNum <= prod.min_stock_alert
-                                ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-900/40'
-                                : 'bg-stone-100 dark:bg-zinc-800 text-stone-900 dark:text-zinc-100 border border-stone-200/60 dark:border-zinc-700/60'
+                          <div className="flex flex-col items-center gap-1">
+                            <span
+                              className={cn(
+                                'inline-flex items-center justify-center px-2.5 py-1 rounded-lg font-mono font-extrabold text-xs',
+                                stockNum === 0
+                                  ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/40'
+                                  : stockNum <= prod.min_stock_alert
+                                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-900/40'
+                                  : 'bg-stone-100 dark:bg-zinc-800 text-stone-900 dark:text-zinc-100 border border-stone-200/60 dark:border-zinc-700/60'
+                              )}
+                            >
+                              {stockNum} uds.
+                            </span>
+                            {(Number(prod.in_transit_quantity || 0) > 0 || Number(prod.quarantine_quantity || 0) > 0) && (
+                              <div className="flex items-center gap-1 text-[10px] font-mono">
+                                {Number(prod.in_transit_quantity || 0) > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-600 font-bold">
+                                    Tr: {Number(prod.in_transit_quantity)}
+                                  </span>
+                                )}
+                                {Number(prod.quarantine_quantity || 0) > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 font-bold">
+                                    Cu: {Number(prod.quarantine_quantity)}
+                                  </span>
+                                )}
+                              </div>
                             )}
-                          >
-                            {stockNum} uds.
-                          </span>
+                          </div>
                         </td>
 
                         {/* ESTADO */}
@@ -1371,6 +1493,15 @@ export default function InventoryPage() {
                               </Button>
                             ) : (
                               <>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => setStockOpsProduct(prod)}
+                                  className="h-7.5 px-2 text-xs text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-lg cursor-pointer"
+                                  title="Cuarentena 3D / Merma"
+                                >
+                                  <ShieldAlert className="w-3.5 h-3.5" />
+                                </Button>
                                 <Button
                                   size="sm"
                                   variant="ghost"
@@ -2157,6 +2288,14 @@ export default function InventoryPage() {
             </div>
           </div>
       </ModalPortal>
+
+      <InventoryStockOpsModal
+        slug={slug}
+        storeId={selectedStoreId}
+        product={stockOpsProduct}
+        onClose={() => setStockOpsProduct(null)}
+        onStockMutated={handleStockMutated}
+      />
     </div>
   );
 }

@@ -37,9 +37,26 @@ export default async function StorefrontPage({
     ),
     withTenantDb(shell.tenant.db_schema_name, null, async (client) => {
       const res = await client.query(
-        `SELECT id, name, address, is_default FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC`
+        `SELECT id, name, address, is_default, store_type, is_public_pickup
+         FROM stores
+         WHERE is_active = true AND store_type <> 'WAREHOUSE_HUB'
+         ORDER BY is_public_pickup DESC, is_default DESC, created_at ASC`
       );
-      return res.rows as Array<{ id: string; name: string; address: string; is_default: boolean }>;
+      const rows = res.rows as Array<{
+        id: string;
+        name: string;
+        address: string;
+        is_default: boolean;
+        store_type: string;
+        is_public_pickup: boolean;
+      }>;
+      const pickupStores = rows.filter((s) => s.is_public_pickup !== false);
+      return (pickupStores.length > 0 ? pickupStores : rows).map(({ id, name, address, is_default }) => ({
+        id,
+        name,
+        address,
+        is_default,
+      }));
     }),
     pool
       .query(

@@ -11,18 +11,22 @@ export function SidebarNav({
   slug, 
   role = 'OWNER',
   activePlugins,
+  hiddenModules,
   customPermissions,
   tablesEnabled = true,
   canManageStores = false,
   canManageTransfers = false,
+  canManageTreasury = false,
 }: { 
   slug: string; 
   role?: string;
   activePlugins?: string[];
+  hiddenModules?: string[];
   customPermissions?: string[] | null;
   tablesEnabled?: boolean;
   canManageStores?: boolean;
   canManageTransfers?: boolean;
+  canManageTreasury?: boolean;
 }) {
   const pathname = usePathname() || '';
   const cleanPath =
@@ -34,9 +38,11 @@ export function SidebarNav({
     role,
     customPermissions,
     activePlugins,
+    hiddenModules,
     tablesEnabled,
     canManageStores,
     canManageTransfers,
+    canManageTreasury,
   });
 
   return (

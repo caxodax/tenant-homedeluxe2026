@@ -1,4 +1,4 @@
-import { posDb, OfflineSale } from './offline-db';
+import { posDb, OfflineSale, OfflineShiftMovement } from './offline-db';
 import { generateBatchHash } from './crypto';
 
 const MAX_BATCH_SIZE = 50;
@@ -16,6 +16,17 @@ export async function enqueueOfflineSale(
   return sale.offline_ticket_ref;
 }
 
+export async function enqueueOfflineShiftMovement(
+  movement: Omit<OfflineShiftMovement, 'id' | 'sync_status' | 'sync_attempts'>
+): Promise<string> {
+  await posDb.shift_movements.add({
+    ...movement,
+    sync_status: 'pending',
+    sync_attempts: 0,
+  });
+  return movement.client_movement_id;
+}
+
 export async function processSyncQueue(
   tenantSlug: string
 ): Promise<{ success: boolean; synced: number; failed: number; details: unknown }> {
@@ -24,36 +35,25 @@ export async function processSyncQueue(
   }
   isProcessingSync = true;
   try {
-    const pendingSales = await posDb.sales
-      .where('sync_status')
-      .anyOf(['pending', 'failed', 'syncing'])
-      .sortBy('offline_timestamp');
-    
-    if (pendingSales.length === 0) {
+    const [pendingSales, pendingMovements] = await Promise.all([
+      posDb.sales.where('sync_status').anyOf(['pending', 'failed', 'syncing']).sortBy('offline_timestamp'),
+      posDb.shift_movements.where('sync_status').anyOf(['pending', 'failed', 'syncing']).sortBy('created_at_ms'),
+    ]);
+
+    if (pendingSales.length === 0 && pendingMovements.length === 0) {
       return { success: true, synced: 0, failed: 0, details: [] };
     }
-    
-    // Procesar en lotes de MAX_BATCH_SIZE (máximo 50 ventas por lote)
-    const batches: OfflineSale[][] = [];
-    for (let i = 0; i < pendingSales.length; i += MAX_BATCH_SIZE) {
-      batches.push(pendingSales.slice(i, i + MAX_BATCH_SIZE));
-    }
-    
+
     let totalSynced = 0;
     let totalFailed = 0;
     const allDetails: unknown[] = [];
-    
-    for (const batch of batches) {
+
+    for (let i = 0; i < pendingSales.length; i += MAX_BATCH_SIZE) {
+      const batch = pendingSales.slice(i, i + MAX_BATCH_SIZE);
       const batchHash = await generateBatchHash(batch);
-      
-      // Marcar lote como en proceso de sincronización (syncing)
-      await posDb.sales.bulkUpdate(
-        batch.map((s) => ({
-          key: s.id!,
-          changes: { sync_status: 'syncing' as const },
-        }))
-      );
-      
+
+      await posDb.sales.bulkUpdate(batch.map((s) => ({ key: s.id!, changes: { sync_status: 'syncing' as const } })));
+
       try {
         const response = await fetch(`/api/pos/sync`, {
           method: 'POST',
@@ -64,20 +64,14 @@ export async function processSyncQueue(
             batch_hash: batchHash,
           }),
         });
-        
-        const result = await response.json();
 
+        const result = await response.json();
         if (!response.ok || !result.success) {
           throw new Error(result.error || `Sync failed (${response.status})`);
         }
 
         if (result.status === 'ALREADY_PROCESSED') {
-          await posDb.sales.bulkUpdate(
-            batch.map((s) => ({
-              key: s.id!,
-              changes: { sync_status: 'synced' as const },
-            }))
-          );
+          await posDb.sales.bulkUpdate(batch.map((s) => ({ key: s.id!, changes: { sync_status: 'synced' as const } })));
           totalSynced += batch.length;
         } else {
           const details: Array<{ offline_ref: string; status: string; error?: string }> =
@@ -87,10 +81,7 @@ export async function processSyncQueue(
           for (const sale of batch) {
             const detail = detailMap.get(sale.offline_ticket_ref);
             if (!detail || detail.status === 'RECONCILED') {
-              await posDb.sales.update(sale.id!, {
-                sync_status: 'synced',
-                last_error: undefined,
-              });
+              await posDb.sales.update(sale.id!, { sync_status: 'synced', last_error: undefined });
               totalSynced++;
             } else {
               await posDb.sales.update(sale.id!, {
@@ -102,26 +93,93 @@ export async function processSyncQueue(
             }
           }
         }
-        
         allDetails.push(result);
       } catch (error) {
         const errorMsg = error instanceof Error ? error.message : 'Unknown error';
-        
         for (const sale of batch) {
           const newAttempts = (sale.sync_attempts || 0) + 1;
           const newStatus = newAttempts >= RETRY_DELAYS_MS.length ? 'failed' : 'pending';
-          
           await posDb.sales.update(sale.id!, {
             sync_status: newStatus,
             sync_attempts: newAttempts,
             last_error: errorMsg,
           });
-          
           if (newStatus === 'failed') totalFailed++;
         }
       }
     }
-    
+
+    for (let i = 0; i < pendingMovements.length; i += MAX_BATCH_SIZE) {
+      const chunk = pendingMovements.slice(i, i + MAX_BATCH_SIZE);
+      await posDb.shift_movements.bulkUpdate(
+        chunk.map((m) => ({ key: m.id!, changes: { sync_status: 'syncing' as const } }))
+      );
+
+      try {
+        const response = await fetch(`/api/pos/sync`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tenant_slug: tenantSlug,
+            sales_batch: [],
+            shift_movements_batch: chunk.map((m) => ({
+              client_movement_id: m.client_movement_id,
+              shift_id: m.shift_id,
+              store_id: m.store_id,
+              movement_type: m.movement_type,
+              method: m.method,
+              currency: m.currency,
+              amount_original: m.amount_original,
+              amount_primary: m.amount_primary,
+              amount_secondary: m.amount_secondary,
+              exchange_rate_applied: m.exchange_rate_applied,
+              reason_category: m.reason_category,
+              notes: m.notes,
+              proof_image_url: m.proof_image_url || null,
+            })),
+          }),
+        });
+
+        const result = await response.json();
+        if (!response.ok || !result.success) {
+          throw new Error(result.error || `Shift movement sync failed (${response.status})`);
+        }
+
+        const results: Array<{ client_movement_id: string; status?: string; idempotent?: boolean; error?: string }> =
+          Array.isArray(result.shift_movements_results) ? result.shift_movements_results : [];
+        const resMap = new Map(results.map((r) => [r.client_movement_id, r]));
+
+        for (const mov of chunk) {
+          const item = resMap.get(mov.client_movement_id);
+          const ok = item && (item.idempotent || item.status === 'RECORDED' || item.status === 'SYNCED_POST_CLOSE_AUDIT');
+          if (ok) {
+            await posDb.shift_movements.update(mov.id!, { sync_status: 'synced', last_error: undefined });
+            totalSynced++;
+          } else {
+            await posDb.shift_movements.update(mov.id!, {
+              sync_status: 'failed',
+              sync_attempts: (mov.sync_attempts || 0) + 1,
+              last_error: item?.error || 'Error sincronizando movimiento de caja',
+            });
+            totalFailed++;
+          }
+        }
+        allDetails.push(result);
+      } catch (error) {
+        const errorMsg = error instanceof Error ? error.message : 'Unknown error';
+        for (const mov of chunk) {
+          const newAttempts = (mov.sync_attempts || 0) + 1;
+          const newStatus = newAttempts >= RETRY_DELAYS_MS.length ? 'failed' : 'pending';
+          await posDb.shift_movements.update(mov.id!, {
+            sync_status: newStatus,
+            sync_attempts: newAttempts,
+            last_error: errorMsg,
+          });
+          if (newStatus === 'failed') totalFailed++;
+        }
+      }
+    }
+
     return { success: totalFailed === 0, synced: totalSynced, failed: totalFailed, details: allDetails };
   } finally {
     isProcessingSync = false;

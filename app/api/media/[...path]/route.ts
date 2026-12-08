@@ -7,6 +7,7 @@ import {
   verifyPrivateMediaSignature,
 } from '@/lib/r2';
 import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { hasPermission, type TenantPermission } from '@/lib/auth/rbac';
 import fs from 'fs/promises';
 import path from 'path';
 
@@ -24,7 +25,13 @@ const PRIVATE_NO_STORE_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
 };
 
-const PRIVATE_FOLDERS = new Set(['proofs', 'payment-proofs', 'payroll']);
+const PRIVATE_FOLDER_PERMISSIONS: Record<string, TenantPermission[]> = {
+  proofs: ['orders'],
+  'payment-proofs': ['orders'],
+  payroll: ['finance'],
+  treasury: ['finance', 'pos'],
+  shrinkages: ['inventory'],
+};
 
 function getContentType(key: string, reportedType?: string): string {
   const lower = key.toLowerCase();
@@ -65,21 +72,30 @@ export async function GET(
   const tenantSlug = pathSegments[0].toLowerCase().trim();
   const folder = pathSegments[1].toLowerCase().trim();
   const rawKey = pathSegments.join('/');
-  const isPrivate = PRIVATE_FOLDERS.has(folder);
+  const allowedPerms = Object.hasOwn(PRIVATE_FOLDER_PERMISSIONS, folder)
+    ? PRIVATE_FOLDER_PERMISSIONS[folder]
+    : null;
+  const isPrivate = allowedPerms !== null;
 
-  // S-03: Comprobantes bancarios y recibos de nómina requieren firma temporal válida o sesión Staff
-  if (isPrivate) {
+  // S-03: Comprobantes bancarios, mermas, tesorería y recibos de nómina requieren firma o sesión Staff
+  if (allowedPerms) {
     const exp = request.nextUrl.searchParams.get('exp');
     const sig = request.nextUrl.searchParams.get('sig');
     if (!verifyPrivateMediaSignature(rawKey, exp, sig)) {
       try {
-        await requireTenantStaffApi(
-          tenantSlug,
-          folder === 'payroll' ? 'finance' : 'orders'
-        );
+        const ctx = await requireTenantStaffApi(tenantSlug);
+        if (
+          !ctx.isSuperAdmin &&
+          !allowedPerms.some((p) => hasPermission(ctx.staff.role, p, ctx.staff.custom_permissions))
+        ) {
+          throw new TenantAuthError('No tienes permisos para este recurso.', 403);
+        }
       } catch (err) {
         const status = err instanceof TenantAuthError ? err.statusCode : 401;
-        return new NextResponse('Unauthorized', { status, headers: PRIVATE_NO_STORE_HEADERS });
+        return new NextResponse(status === 403 ? 'Forbidden' : 'Unauthorized', {
+          status,
+          headers: PRIVATE_NO_STORE_HEADERS,
+        });
       }
     }
   }
@@ -139,7 +155,7 @@ export async function GET(
   }
 
   // 2. Fallback local seguro (archivos privados fuera de public/ para impedir bypass estático)
-  const localMediaRoot = path.resolve(process.cwd(), isPrivate ? '.private-media' : 'public/media');
+  const localMediaRoot = path.resolve(/*turbopackIgnore: true*/ process.cwd(), isPrivate ? '.private-media' : 'public/media');
   for (const key of candidateKeys) {
     const resolvedFilePath = resolveSafeLocalPath(localMediaRoot, key);
     if (!resolvedFilePath) {

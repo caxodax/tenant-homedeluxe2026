@@ -75,7 +75,7 @@ export async function POST(request: NextRequest) {
     if (slug) {
       const normalizedSlug = slug.toLowerCase().trim();
       const tRes = await pool.query(
-        `SELECT id, slug, db_schema_name, status FROM platform.tenants WHERE slug = $1 LIMIT 1`,
+        `SELECT id, slug, db_schema_name, status, COALESCE(hidden_modules, '{}'::text[]) AS hidden_modules FROM platform.tenants WHERE slug = $1 LIMIT 1`,
         [normalizedSlug]
       );
       if ((tRes.rowCount || 0) === 0) {
@@ -131,7 +131,7 @@ export async function POST(request: NextRequest) {
 
           const response = NextResponse.json({
             success: true,
-            redirectTo: getDefaultLandingPath(tenant.slug, staff.role),
+            redirectTo: getDefaultLandingPath(tenant.slug, staff.role, tenant.hidden_modules),
             staff: {
               id: staff.id,
               email: staff.email,

@@ -30,6 +30,7 @@ export interface TenantStaffContext {
     status: string;
     plan_id: string;
     storefront_enabled: boolean;
+    hidden_modules: string[];
   };
   staff: {
     id: string;
@@ -38,6 +39,7 @@ export interface TenantStaffContext {
     email?: string;
     custom_permissions?: string[] | null;
     assigned_store_id?: string | null;
+    accessible_store_ids?: string[] | null;
   };
   /** UUID real en `${schema}.staff_profiles(id)` o `null` cuando opera un `SuperAdmin` de plataforma */
   staffProfileId: string | null;
@@ -69,6 +71,7 @@ async function resolveTenantContext(
   const tenantRes = await pool.query(
     `SELECT t.id, t.slug, t.name, t.db_schema_name, t.status, t.plan_id,
             COALESCE(t.storefront_enabled, true) AS storefront_enabled,
+            COALESCE(t.hidden_modules, '{}'::text[]) AS hidden_modules,
             COALESCE(
               ARRAY(
                 SELECT tp.plugin_id
@@ -111,7 +114,7 @@ async function resolveTenantContext(
 
     if (user && user.email) {
       let staffRes = await pool.query(
-        `SELECT id, role, full_name, email, custom_permissions, assigned_store_id FROM "${tenant.db_schema_name}".staff_profiles
+        `SELECT id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids FROM "${tenant.db_schema_name}".staff_profiles
          WHERE auth_user_id = $1 AND is_active = true
          LIMIT 1`,
         [user.id]
@@ -123,7 +126,7 @@ async function resolveTenantContext(
           `UPDATE "${tenant.db_schema_name}".staff_profiles
            SET auth_user_id = $1, updated_at = now()
            WHERE lower(email) = lower($2) AND auth_user_id IS NULL AND is_active = true
-           RETURNING id, role, full_name, email, custom_permissions, assigned_store_id`,
+           RETURNING id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids`,
           [user.id, user.email]
         );
       }
@@ -175,7 +178,7 @@ async function resolveTenantContext(
       sessionPayload.schemaName === tenant.db_schema_name
     ) {
       const staffRes = await pool.query(
-        `SELECT id, role, full_name, email, custom_permissions, assigned_store_id FROM "${tenant.db_schema_name}".staff_profiles
+        `SELECT id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids FROM "${tenant.db_schema_name}".staff_profiles
          WHERE id = $1 AND is_active = true
          LIMIT 1`,
         [sessionPayload.staffId]
@@ -250,12 +253,12 @@ export async function requireTenantStaff(
   }
 
   if (requiredPermission && !hasPermission(res.ctx.staff.role, requiredPermission, res.ctx.staff.custom_permissions)) {
-    redirect(getDefaultLandingPath(normalizedSlug, res.ctx.staff.role));
+    redirect(getDefaultLandingPath(normalizedSlug, res.ctx.staff.role, res.ctx.tenant.hidden_modules));
   }
 
   const requiredPlugin = extractRequiredPlugin(pluginGuard);
   if (requiredPlugin && !res.ctx.activePlugins.includes(requiredPlugin)) {
-    redirect(getDefaultLandingPath(normalizedSlug, res.ctx.staff.role));
+    redirect(getDefaultLandingPath(normalizedSlug, res.ctx.staff.role, res.ctx.tenant.hidden_modules));
   }
 
   return res.ctx;
@@ -323,11 +326,45 @@ const OPERATIONAL_SCOPED_ROLES = new Set([
   'DELIVERY',
 ]);
 
+export function getStaffAllowedStoreIds(ctx: TenantStaffContext): string[] {
+  const ids = new Set<string>();
+  if (ctx.staff.assigned_store_id && UUID_REGEX.test(ctx.staff.assigned_store_id)) {
+    ids.add(ctx.staff.assigned_store_id);
+  }
+  if (Array.isArray(ctx.staff.accessible_store_ids)) {
+    for (const id of ctx.staff.accessible_store_ids) {
+      if (typeof id === 'string' && UUID_REGEX.test(id)) {
+        ids.add(id);
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
+export function isGlobalStoreAccess(
+  ctx: TenantStaffContext,
+  allowedIds = getStaffAllowedStoreIds(ctx)
+): boolean {
+  return (
+    Boolean(ctx.isSuperAdmin) ||
+    ctx.staff.role === 'OWNER' ||
+    (ctx.staff.role === 'MANAGER' && allowedIds.length === 0)
+  );
+}
+
+async function fetchDefaultStoreId(schema: string): Promise<string | null> {
+  const res = await pool.query(
+    `SELECT id FROM "${schema}".stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+  );
+  return res.rows[0]?.id || null;
+}
+
 /**
- * Resuelve la sucursal activa garantizando aislamiento por sede (Zero Data Bleed).
- * - Todo rol distinto de OWNER/SuperAdmin con `assigned_store_id` fijo (incluido MANAGER de sede) queda anclado inviolablemente.
+ * Resuelve la sucursal activa garantizando aislamiento por sede y alcance regional (Zero Data Bleed).
+ * - OWNER / SuperAdmin / MANAGER sin restricciones: acceso global o consolidado (`null`).
+ * - Supervisores regionales y roles operativos con sedes asignadas (`allowedIds.length >= 1`):
+ *   validan pertenencia de `requestedStoreId` (`403` fuera de rango) y nunca reciben `null`.
  * - Roles operativos sin sede explícita caen a la sede default del comercio.
- * - OWNER / MANAGER global (`assigned_store_id IS NULL`) pueden consultar una sede específica o consolidado (`null`).
  */
 export async function resolveOperationalStoreId(
   ctx: TenantStaffContext,
@@ -339,15 +376,21 @@ export async function resolveOperationalStoreId(
     throw new TenantAuthError('ID de sucursal inválido', 400);
   }
 
-  if (!ctx.isSuperAdmin && ctx.staff.role !== 'OWNER' && ctx.staff.assigned_store_id) {
-    return ctx.staff.assigned_store_id;
+  const allowedIds = getStaffAllowedStoreIds(ctx);
+  const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
+
+  if (!isGlobal && allowedIds.length >= 1) {
+    if (normalizedRequested && normalizedRequested !== 'ALL') {
+      if (!allowedIds.includes(normalizedRequested)) {
+        throw new TenantAuthError('No tienes acceso a la sucursal solicitada', 403);
+      }
+      return normalizedRequested;
+    }
+    return ctx.staff.assigned_store_id || allowedIds[0];
   }
 
-  if (OPERATIONAL_SCOPED_ROLES.has(ctx.staff.role)) {
-    const storeRes = await pool.query(
-      `SELECT id FROM "${ctx.tenant.db_schema_name}".stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
-    );
-    const fallbackId = storeRes.rows[0]?.id || null;
+  if (!isGlobal && OPERATIONAL_SCOPED_ROLES.has(ctx.staff.role)) {
+    const fallbackId = await fetchDefaultStoreId(ctx.tenant.db_schema_name);
     if (!fallbackId) {
       throw new TenantAuthError('Personal operativo sin sucursal asignada', 403);
     }
@@ -363,10 +406,62 @@ export async function resolveOperationalStoreId(
   if (ctx.staff.assigned_store_id) {
     return ctx.staff.assigned_store_id;
   }
-  const defaultRes = await pool.query(
-    `SELECT id FROM "${ctx.tenant.db_schema_name}".stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
-  );
-  return defaultRes.rows[0]?.id || null;
+  return fetchDefaultStoreId(ctx.tenant.db_schema_name);
+}
+
+export interface AccessibleStoreScope {
+  mode: 'GLOBAL' | 'MULTI' | 'SINGLE';
+  storeIds: string[] | null;
+}
+
+/**
+ * Resuelve el ámbito multi-sucursal para consultas consolidadas (reportes, órdenes, traslados, dashboard).
+ * - Global (`OWNER` / `SuperAdmin` / `MANAGER` sin restricción): `GLOBAL` (`storeIds = null`) o `SINGLE`.
+ * - Supervisor Regional (`allowedIds.length >= 1`): `MULTI` acotado a `allowedIds` o `SINGLE` validado (`403` si está fuera).
+ */
+export async function resolveAccessibleStoreScope(
+  ctx: TenantStaffContext,
+  requestedStoreId?: string | null,
+  options: { allowConsolidated?: boolean } = { allowConsolidated: true }
+): Promise<AccessibleStoreScope> {
+  const normalizedRequested = requestedStoreId?.trim() || null;
+  if (normalizedRequested && normalizedRequested !== 'ALL' && !UUID_REGEX.test(normalizedRequested)) {
+    throw new TenantAuthError('ID de sucursal inválido', 400);
+  }
+
+  const allowConsolidated = options.allowConsolidated !== false;
+  const allowedIds = getStaffAllowedStoreIds(ctx);
+  const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
+
+  if (isGlobal) {
+    if (normalizedRequested && normalizedRequested !== 'ALL') {
+      return { mode: 'SINGLE', storeIds: [normalizedRequested] };
+    }
+    if (allowConsolidated) {
+      return { mode: 'GLOBAL', storeIds: null };
+    }
+    const defId = ctx.staff.assigned_store_id || (await fetchDefaultStoreId(ctx.tenant.db_schema_name));
+    return { mode: 'SINGLE', storeIds: defId ? [defId] : [] };
+  }
+
+  if (allowedIds.length >= 1) {
+    if (normalizedRequested && normalizedRequested !== 'ALL') {
+      if (!allowedIds.includes(normalizedRequested)) {
+        throw new TenantAuthError('No tienes acceso a la sucursal solicitada', 403);
+      }
+      return { mode: 'SINGLE', storeIds: [normalizedRequested] };
+    }
+    if (allowConsolidated && allowedIds.length > 1) {
+      return { mode: 'MULTI', storeIds: allowedIds };
+    }
+    return { mode: 'SINGLE', storeIds: [ctx.staff.assigned_store_id || allowedIds[0]] };
+  }
+
+  const fallbackId = await fetchDefaultStoreId(ctx.tenant.db_schema_name);
+  if (!fallbackId) {
+    throw new TenantAuthError('Personal operativo sin sucursal asignada', 403);
+  }
+  return { mode: 'SINGLE', storeIds: [fallbackId] };
 }
 
 /**

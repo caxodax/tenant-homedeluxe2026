@@ -4,6 +4,8 @@ import { getCachedTenantShell } from '@/lib/tenant';
 
 export const dynamic = 'force-dynamic';
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ slug: string }> }
@@ -15,14 +17,25 @@ export async function GET(
       return NextResponse.json({ error: 'Vitrina no disponible' }, { status: 404 });
     }
 
-    const requestedStoreId = request.nextUrl.searchParams.get('store_id');
+    const rawStoreId = request.nextUrl.searchParams.get('store_id')?.trim() || null;
+    const requestedStoreId = rawStoreId && UUID_RE.test(rawStoreId) ? rawStoreId : null;
     const schema = shell.tenant.db_schema_name;
 
     const overlay = await withTenantDb(schema, null, async (client) => {
-      let storeId = requestedStoreId;
+      let storeId: string | null = null;
+      if (requestedStoreId) {
+        const checkRes = await client.query(
+          `SELECT id FROM stores WHERE id = $1 AND is_active = true AND store_type <> 'WAREHOUSE_HUB' LIMIT 1`,
+          [requestedStoreId]
+        );
+        storeId = checkRes.rows[0]?.id || null;
+      }
       if (!storeId) {
         const sRes = await client.query(
-          `SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+          `SELECT id FROM stores
+           WHERE is_active = true AND store_type <> 'WAREHOUSE_HUB'
+           ORDER BY is_public_pickup DESC, is_default DESC, created_at ASC
+           LIMIT 1`
         );
         storeId = sRes.rows[0]?.id || null;
       }
@@ -34,15 +47,24 @@ export async function GET(
           excluded_product_ids: [],
           daily_86_product_ids: [],
           price_overrides: {},
+          promo_ends_at_by_product: {},
           stock_by_product: {},
         };
       }
 
       const [overridesRes, scopesRes, invRes] = await Promise.all([
         client.query(
-          `SELECT product_id, is_available, price_override
-           FROM store_product_overrides
-           WHERE store_id = $1`,
+          `SELECT spo.product_id, spo.is_available, spo.price_override,
+                  spo.promo_price_primary, spo.promo_ends_at,
+                  (spo.promo_price_primary IS NOT NULL
+                   AND (spo.promo_starts_at IS NULL OR now() >= spo.promo_starts_at)
+                   AND (spo.promo_ends_at IS NULL OR now() <= spo.promo_ends_at)) AS is_promo_active,
+                  fn_effective_product_price(
+                    p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
+                  ) AS effective_price_primary
+           FROM store_product_overrides spo
+           JOIN products p ON p.id = spo.product_id
+           WHERE spo.store_id = $1`,
           [storeId]
         ),
         client.query(
@@ -76,9 +98,15 @@ export async function GET(
 
       const unavailableIds: string[] = [];
       const priceOverrides: Record<string, number> = {};
+      const promoEndsAtByProduct: Record<string, string> = {};
       for (const row of overridesRes.rows) {
         if (row.is_available === false) unavailableIds.push(row.product_id);
-        if (row.price_override !== null) priceOverrides[row.product_id] = Number(row.price_override);
+        if (row.is_promo_active || row.price_override !== null) {
+          priceOverrides[row.product_id] = Number(row.effective_price_primary);
+        }
+        if (row.is_promo_active && row.promo_ends_at) {
+          promoEndsAtByProduct[row.product_id] = new Date(row.promo_ends_at).toISOString();
+        }
       }
 
       const stockByProduct: Record<string, number> = {};
@@ -92,6 +120,7 @@ export async function GET(
         excluded_product_ids: scopesRes.rows.map((r: { product_id: string }) => r.product_id),
         daily_86_product_ids: daily86Ids,
         price_overrides: priceOverrides,
+        promo_ends_at_by_product: promoEndsAtByProduct,
         stock_by_product: stockByProduct,
       };
     });

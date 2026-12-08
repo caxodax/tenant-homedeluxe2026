@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { requireTenantStaffApi, resolveAccessibleStoreScope, TenantAuthError } from '@/lib/auth/tenant-guard';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,9 +12,10 @@ export async function GET(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'orders');
     const { tenant } = ctx;
-    const storeId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'), {
-      allowConsolidatedForManagers: true,
+    const scope = await resolveAccessibleStoreScope(ctx, request.nextUrl.searchParams.get('store_id'), {
+      allowConsolidated: true,
     });
+    const storeParams = scope.storeIds !== null ? [scope.storeIds] : [];
     const summaryOnly = request.nextUrl.searchParams.get('summary') === '1';
 
     if (summaryOnly) {
@@ -34,9 +35,9 @@ export async function GET(
               o.status IN ('CREATED', 'PENDING_PAYMENT_VERIFICATION')
               OR (p.status = 'PENDING' AND o.status <> 'CANCELLED')
             )
-            ${storeId ? 'AND o.store_id = $1' : ''}
+            ${scope.storeIds !== null ? 'AND o.store_id = ANY($1::uuid[])' : ''}
         `,
-          storeId ? [storeId] : []
+          storeParams
         );
         return Number(res.rows[0]?.pending_count || 0);
       });
@@ -85,11 +86,11 @@ export async function GET(
           ORDER BY created_at DESC
           LIMIT 1
         ) p ON true
-        ${storeId ? 'WHERE o.store_id = $1' : ''}
+        ${scope.storeIds !== null ? 'WHERE o.store_id = ANY($1::uuid[])' : ''}
         ORDER BY o.created_at DESC
         LIMIT 100
       `,
-        storeId ? [storeId] : []
+        storeParams
       );
       return res.rows;
     });

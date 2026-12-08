@@ -11,7 +11,7 @@ import { AdminMobileNav } from './components/admin-mobile-nav';
 import { AdminNavBadgesProvider } from './components/admin-nav-shared';
 import { TenantThemeInjector } from '@/components/tenant-theme-injector';
 import { LogoutButton } from '@/components/auth/logout-button';
-import { getDefaultLandingPath, hasPermission } from '@/lib/auth/rbac';
+import { getDefaultLandingPath, hasPermission, type CoreModuleId } from '@/lib/auth/rbac';
 import type { PluginId } from '@/lib/plugins/registry';
 import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
 import { NewOrderNotification } from '@/components/admin/new-order-notification';
@@ -68,6 +68,12 @@ const ADMIN_ROUTE_PLUGIN_GATES: Array<[string, PluginId]> = [
   ['/admin/sales', 'sales_team'],
 ];
 
+const ADMIN_ROUTE_CORE_GATES: Array<[string, CoreModuleId]> = [
+  ['/admin/pos', 'pos'],
+  ['/admin/reports', 'reports'],
+  ['/admin/customers', 'customers'],
+];
+
 export default async function TenantAdminLayout({ 
   children, 
   params 
@@ -77,12 +83,18 @@ export default async function TenantAdminLayout({
 }) {
   const { slug } = await params;
   const { tenant, staff, activePlugins } = await requireTenantStaff(slug);
+  const hiddenModules = tenant.hidden_modules ?? [];
 
   const reqHeaders = await headers();
   const pathname = reqHeaders.get('x-pathname') || '';
   for (const [segment, pluginId] of ADMIN_ROUTE_PLUGIN_GATES) {
     if ((pathname.endsWith(segment) || pathname.includes(`${segment}/`)) && !activePlugins.includes(pluginId)) {
-      redirect(getDefaultLandingPath(slug, staff.role));
+      redirect(getDefaultLandingPath(slug, staff.role, hiddenModules));
+    }
+  }
+  for (const [segment, moduleId] of ADMIN_ROUTE_CORE_GATES) {
+    if ((pathname.endsWith(segment) || pathname.includes(`${segment}/`)) && hiddenModules.includes(moduleId)) {
+      redirect(getDefaultLandingPath(slug, staff.role, hiddenModules));
     }
   }
   
@@ -95,7 +107,7 @@ export default async function TenantAdminLayout({
       [tenant.plan_id]
     ),
     withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const [sRes, storesCountRes] = await Promise.all([
+      const [sRes, storesCountRes, treasuryRes] = await Promise.all([
         client.query(`
           SELECT business_name, logo_url, primary_color, secondary_color, accent_color, value
           FROM settings 
@@ -103,10 +115,15 @@ export default async function TenantAdminLayout({
           LIMIT 1
         `),
         client.query(`SELECT COUNT(*)::int AS cnt FROM stores WHERE is_active = true`),
+        client.query(
+          `SELECT (EXISTS (SELECT 1 FROM cxp_payment_accounts WHERE is_active = true)
+                   OR EXISTS (SELECT 1 FROM treasury_internal_transfers)) AS has_treasury`
+        ),
       ]);
       return {
         settings: sRes.rows[0] ?? null,
         activeStoresCount: Number(storesCountRes.rows[0]?.cnt || 0),
+        hasTreasury: Boolean(treasuryRes.rows[0]?.has_treasury),
       };
     }),
   ]);
@@ -119,6 +136,11 @@ export default async function TenantAdminLayout({
   const tablesEnabled = settings?.value?.features?.tables_enabled !== false;
   const canManageStores = maxStores > 1;
   const canManageTransfers = tenantData.activeStoresCount >= 2;
+  const canManageTreasury =
+    canManageTransfers ||
+    tenantData.hasTreasury ||
+    activePlugins.includes('payables_cxp') ||
+    activePlugins.includes('payroll_hr');
   
   return (
     <AdminNavBadgesProvider slug={slug} activePlugins={activePlugins}>
@@ -161,11 +183,11 @@ export default async function TenantAdminLayout({
         </div>
         
         {/* Navegación Reactiva con Secciones estructuradas (Opción A) */}
-        <SidebarNav slug={slug} role={staff.role} activePlugins={activePlugins} customPermissions={staff.custom_permissions} tablesEnabled={tablesEnabled} canManageStores={canManageStores} canManageTransfers={canManageTransfers} />
+        <SidebarNav slug={slug} role={staff.role} activePlugins={activePlugins} hiddenModules={hiddenModules} customPermissions={staff.custom_permissions} tablesEnabled={tablesEnabled} canManageStores={canManageStores} canManageTransfers={canManageTransfers} canManageTreasury={canManageTreasury} />
         
         {/* Footer del Sidebar */}
         <div className="p-3 border-t border-stone-200/80 dark:border-zinc-800/80 space-y-1 bg-stone-50/50 dark:bg-zinc-900/30">
-          {hasPermission(staff.role, 'pos', staff.custom_permissions) && (
+          {!hiddenModules.includes('pos') && hasPermission(staff.role, 'pos', staff.custom_permissions) && (
             <Link 
               href={`/t/${slug}/pos`}
               className="flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-stone-800 dark:text-zinc-200 hover:text-stone-950 dark:hover:text-white hover:bg-stone-200/60 dark:hover:bg-zinc-800/60 transition-all font-bold"
@@ -230,10 +252,12 @@ export default async function TenantAdminLayout({
               logoUrl={logoUrl}
               storefrontEnabled={tenant.storefront_enabled}
               activePlugins={activePlugins}
+              hiddenModules={hiddenModules}
               customPermissions={staff.custom_permissions}
               tablesEnabled={tablesEnabled}
               canManageStores={canManageStores}
               canManageTransfers={canManageTransfers}
+              canManageTreasury={canManageTreasury}
             />
           </div>
         </header>
