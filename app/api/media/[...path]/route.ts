@@ -26,8 +26,8 @@ const PRIVATE_NO_STORE_HEADERS = {
 };
 
 const PRIVATE_FOLDER_PERMISSIONS: Record<string, TenantPermission[]> = {
-  proofs: ['orders'],
-  'payment-proofs': ['orders'],
+  proofs: ['orders', 'appointments'],
+  'payment-proofs': ['orders', 'appointments'],
   payroll: ['finance'],
   treasury: ['finance', 'pos'],
   shrinkages: ['inventory'],

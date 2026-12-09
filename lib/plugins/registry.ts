@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { DeliveryFleetConfigSchema } from './delivery-fleet';
 import { FoodServiceConfigSchema } from './food-service-shared';
+import { AppointmentsBookingConfigSchema } from './appointments-booking';
 
 export const CANONICAL_PLUGIN_IDS = [
   'delivery_fleet',
@@ -11,6 +12,7 @@ export const CANONICAL_PLUGIN_IDS = [
   'payables_cxp',
   'payroll_hr',
   'inventory_batches',
+  'appointments_booking',
 ] as const;
 
 export type PluginId = (typeof CANONICAL_PLUGIN_IDS)[number];
@@ -34,6 +36,9 @@ export const PLUGIN_ID_ALIASES: Record<string, PluginId> = {
   'payroll-personal': 'payroll_hr',
   'inventory-batches': 'inventory_batches',
   batches: 'inventory_batches',
+  'appointments-booking': 'appointments_booking',
+  appointments: 'appointments_booking',
+  booking: 'appointments_booking',
 };
 
 export function normalizePluginId(raw: string | null | undefined): PluginId | null {
@@ -209,6 +214,21 @@ export const PLUGIN_REGISTRY: Record<PluginId, PluginDefinition> = {
         block_expired_by_default: z.boolean().optional(),
       })
       .catchall(z.unknown()),
+  },
+  appointments_booking: {
+    id: 'appointments_booking',
+    name: 'Agenda & Citas Multi-Rubro',
+    category: 'vertical',
+    description:
+      'Motor universal de agenda pública/interna, sala de espera Realtime, señas/abonos (Pay to Book), consulta pública por cédula y doble bloqueo anti-choque.',
+    highlights: [
+      'Disponibilidad multi-sucursal y doble bloqueo anti-choque',
+      'Sala de espera en tiempo real y confirmación WhatsApp 1 clic',
+      'Señas/abonos configurables y portal público sin registro',
+    ],
+    adminPath: '/admin/appointments',
+    adminLabel: 'Agenda & Citas',
+    configSchema: AppointmentsBookingConfigSchema as unknown as z.ZodType<Record<string, unknown>>,
   },
 };
 

@@ -7,6 +7,7 @@ import {
   Bike,
   Briefcase,
   Building2,
+  CalendarClock,
   CheckCircle2,
   ChefHat,
   Coins,
@@ -40,6 +41,7 @@ const PLUGIN_ICONS: Record<PluginId, LucideIcon> = {
   payables_cxp: Building2,
   payroll_hr: Users,
   inventory_batches: Layers,
+  appointments_booking: CalendarClock,
 };
 
 export function PluginsManager({

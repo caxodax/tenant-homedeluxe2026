@@ -6,7 +6,8 @@ export type StaffRole =
   | 'DELIVERY'
   | 'WAITER'
   | 'KITCHEN'
-  | 'SALES_REP';
+  | 'SALES_REP'
+  | 'SPECIALIST';
 
 export type TenantPermission =
   | 'dashboard'
@@ -19,7 +20,8 @@ export type TenantPermission =
   | 'finance'
   | 'reports'
   | 'settings'
-  | 'staff';
+  | 'staff'
+  | 'appointments';
 
 export const STAFF_ROLES: StaffRole[] = [
   'OWNER',
@@ -30,6 +32,7 @@ export const STAFF_ROLES: StaffRole[] = [
   'WAITER',
   'KITCHEN',
   'SALES_REP',
+  'SPECIALIST',
 ];
 
 export const ROLE_LABELS_ES: Record<StaffRole, string> = {
@@ -41,17 +44,19 @@ export const ROLE_LABELS_ES: Record<StaffRole, string> = {
   WAITER: 'Mesero / Sala',
   KITCHEN: 'Cocina / KDS',
   SALES_REP: 'Vendedor / Asesor',
+  SPECIALIST: 'Especialista / Profesional',
 };
 
 export const ROLE_PERMISSIONS: Record<StaffRole, TenantPermission[]> = {
-  OWNER: ['dashboard', 'orders', 'inventory', 'pos', 'customers', 'quotes', 'cxc', 'finance', 'reports', 'settings', 'staff'],
-  MANAGER: ['dashboard', 'orders', 'inventory', 'pos', 'customers', 'quotes', 'cxc', 'finance', 'reports', 'settings'],
-  CASHIER: ['orders', 'pos', 'customers', 'cxc'],
+  OWNER: ['dashboard', 'orders', 'inventory', 'pos', 'customers', 'quotes', 'cxc', 'finance', 'reports', 'settings', 'staff', 'appointments'],
+  MANAGER: ['dashboard', 'orders', 'inventory', 'pos', 'customers', 'quotes', 'cxc', 'finance', 'reports', 'settings', 'appointments'],
+  CASHIER: ['orders', 'pos', 'customers', 'cxc', 'appointments'],
   INVENTORY: ['dashboard', 'inventory', 'orders'],
   DELIVERY: ['orders'],
   WAITER: ['pos', 'orders'],
   KITCHEN: ['orders'],
   SALES_REP: ['quotes', 'orders', 'customers'],
+  SPECIALIST: ['appointments'],
 };
 
 export interface PermissionDefinition {
@@ -66,6 +71,7 @@ export const ALL_PERMISSIONS: PermissionDefinition[] = [
   { id: 'inventory', label: 'Inventario & Catálogo', description: 'Productos, existencias y categorías' },
   { id: 'quotes', label: 'Cotizaciones & Preórdenes', description: 'Presupuestos y preórdenes', requiredPlugin: 'sales_team' },
   { id: 'cxc', label: 'Crédito & Apartados (CxC)', description: 'Cobranzas, cuotas y apartados de clientes', requiredPlugin: 'credit_cxc' },
+  { id: 'appointments', label: 'Agenda & Citas', description: 'Calendario, recepción, sala de espera y abonos de citas', requiredPlugin: 'appointments_booking' },
   { id: 'finance', label: 'Finanzas, CxP & Nómina', description: 'Proveedores, cuentas bancarias, tesorería y nómina' },
   { id: 'orders', label: 'Pedidos & Despachos', description: 'Órdenes, envíos y cocina' },
   { id: 'customers', label: 'Clientes', description: 'Directorio y libreta de clientes' },
@@ -80,6 +86,7 @@ export function getAvailableRoles(activePlugins: string[] = []): StaffRole[] {
     if (role === 'SALES_REP' && !activePlugins.includes('sales_team')) return false;
     if (role === 'DELIVERY' && !activePlugins.includes('delivery_fleet')) return false;
     if ((role === 'WAITER' || role === 'KITCHEN') && !activePlugins.includes('food_service')) return false;
+    if (role === 'SPECIALIST' && !activePlugins.includes('appointments_booking')) return false;
     return true;
   });
 }
@@ -120,5 +127,6 @@ export function getDefaultLandingPath(
   if (role === 'DELIVERY') return `/t/${slug}/admin/orders`;
   if (role === 'INVENTORY') return `/t/${slug}/admin/inventory`;
   if (role === 'SALES_REP') return `/t/${slug}/admin/sales/quotes`;
+  if (role === 'SPECIALIST') return `/t/${slug}/admin/appointments`;
   return `/t/${slug}/admin`;
 }

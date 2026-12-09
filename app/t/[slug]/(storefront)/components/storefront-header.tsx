@@ -6,7 +6,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useCart } from '@/lib/cart/cart-store';
 import { useFavorites } from '@/lib/favorites/favorites-store';
 import { useHasMounted } from '@/lib/cart/use-cart-hydrated';
-import { ShoppingCart, Store, Phone, Heart, Truck } from 'lucide-react';
+import { ShoppingCart, Store, Phone, Heart, Truck, CalendarClock } from 'lucide-react';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { OrderTrackerModal } from '@/components/storefront/order-tracker-modal';
 
@@ -18,6 +18,7 @@ interface StorefrontHeaderProps {
   primaryColor?: string | null;
   exchangeRate?: number | null;
   primaryCurrency?: string;
+  appointmentsMode?: 'OFF' | 'CATALOG' | 'HYBRID' | 'BOOKING';
   onOpenFavorites?: () => void;
 }
 
@@ -29,6 +30,7 @@ export function StorefrontHeader({
   primaryColor,
   exchangeRate,
   primaryCurrency = 'USD',
+  appointmentsMode = 'OFF',
   onOpenFavorites,
 }: StorefrontHeaderProps) {
   const hasMounted = useHasMounted();
@@ -115,70 +117,94 @@ export function StorefrontHeader({
             </a>
           )}
 
-          {/* Botón Core Rastrear Pedido (como V1) */}
-          <button
-            type="button"
-            onClick={() => setIsTrackerOpen(true)}
-            className="flex items-center gap-1.5 p-2 sm:px-3 sm:py-1.5 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 bg-stone-100 hover:bg-stone-200/80 dark:bg-zinc-800 dark:hover:bg-zinc-700 border border-stone-200/80 dark:border-zinc-700 transition-all cursor-pointer active:scale-95"
-            title="Rastrear mi Pedido"
-          >
-            <Truck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-            <span className="hidden md:inline">Rastrear</span>
-          </button>
+          {(appointmentsMode === 'HYBRID' || appointmentsMode === 'BOOKING') && (
+            <Link
+              href={`/t/${slug}/book`}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 transition-all shadow-xs"
+            >
+              <CalendarClock className="w-3.5 h-3.5" />
+              <span>Agendar Cita</span>
+            </Link>
+          )}
 
-          {/* Botón de Favoritos en Header */}
-          <button
-            type="button"
-            onClick={handleFavoritesClick}
-            className={`relative w-8 h-8 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
-              isFavoritesOnly
-                ? 'bg-rose-500/10 dark:bg-rose-500/20 border-rose-500/40 text-rose-600 dark:text-rose-400'
-                : 'bg-stone-100 dark:bg-zinc-800/80 hover:bg-stone-200/70 dark:hover:bg-zinc-700 border-stone-200/80 dark:border-zinc-700/80 text-stone-700 dark:text-zinc-300'
-            }`}
-            aria-label="Ver favoritos"
-            title={isFavoritesOnly ? "Ver catálogo completo" : "Mis Favoritos"}
-          >
-            <Heart className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${hasMounted && (favoritesCount > 0 || isFavoritesOnly) ? 'fill-rose-500 text-rose-500' : ''}`} />
-            {hasMounted && favoritesCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-0.5 rounded-full bg-rose-500 text-white text-[9px] font-black font-mono flex items-center justify-center ring-2 ring-white dark:ring-[#121214] shadow-xs">
-                {favoritesCount}
-              </span>
-            )}
-          </button>
+          {appointmentsMode === 'BOOKING' && (
+            <Link
+              href={`/t/${slug}/book?tab=lookup`}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 bg-stone-100 hover:bg-stone-200/80 dark:bg-zinc-800 border border-stone-200/80 dark:border-zinc-700"
+            >
+              <span>Mis Citas</span>
+            </Link>
+          )}
+
+          {appointmentsMode !== 'BOOKING' && (
+            <>
+              {/* Botón Core Rastrear Pedido (como V1) */}
+              <button
+                type="button"
+                onClick={() => setIsTrackerOpen(true)}
+                className="flex items-center gap-1.5 p-2 sm:px-3 sm:py-1.5 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 bg-stone-100 hover:bg-stone-200/80 dark:bg-zinc-800 dark:hover:bg-zinc-700 border border-stone-200/80 dark:border-zinc-700 transition-all cursor-pointer active:scale-95"
+                title="Rastrear mi Pedido"
+              >
+                <Truck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span className="hidden md:inline">Rastrear</span>
+              </button>
+
+              {/* Botón de Favoritos en Header */}
+              <button
+                type="button"
+                onClick={handleFavoritesClick}
+                className={`relative w-8 h-8 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
+                  isFavoritesOnly
+                    ? 'bg-rose-500/10 dark:bg-rose-500/20 border-rose-500/40 text-rose-600 dark:text-rose-400'
+                    : 'bg-stone-100 dark:bg-zinc-800/80 hover:bg-stone-200/70 dark:hover:bg-zinc-700 border-stone-200/80 dark:border-zinc-700/80 text-stone-700 dark:text-zinc-300'
+                }`}
+                aria-label="Ver favoritos"
+                title={isFavoritesOnly ? "Ver catálogo completo" : "Mis Favoritos"}
+              >
+                <Heart className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${hasMounted && (favoritesCount > 0 || isFavoritesOnly) ? 'fill-rose-500 text-rose-500' : ''}`} />
+                {hasMounted && favoritesCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-0.5 rounded-full bg-rose-500 text-white text-[9px] font-black font-mono flex items-center justify-center ring-2 ring-white dark:ring-[#121214] shadow-xs">
+                    {favoritesCount}
+                  </span>
+                )}
+              </button>
+            </>
+          )}
 
           <ThemeToggle />
 
-          {/* Botón Carrito en Header con Badge Despegado y Espaciado Óptico */}
-          <Link
-            href={`/t/${slug}/cart`}
-            title={totalItems > 0 ? `Ver carrito de compras (${totalItems} ${totalItems === 1 ? 'producto' : 'productos'})` : 'Ver carrito de compras'}
-            aria-label="Ver carrito de compras"
-            className="relative flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3.5 sm:py-2.5 rounded-xl sm:rounded-2xl tenant-primary-bg text-white font-extrabold text-xs shadow-md hover:brightness-105 active:scale-[0.98] transition-all group select-none shrink-0"
-            style={{ backgroundColor: 'var(--tenant-primary, #dc2626)', color: 'var(--tenant-contrast, #ffffff)' }}
-          >
-            <div className="relative flex items-center justify-center">
-              <ShoppingCart className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-white" />
-              {totalItems > 0 && (
-                <span 
-                  className="absolute -top-2.5 -right-2.5 sm:-right-3 min-w-[18px] sm:min-w-[20px] h-[18px] sm:h-[20px] px-1 rounded-full bg-white text-stone-950 font-black font-mono text-[9px] sm:text-[10px] flex items-center justify-center shadow-md border"
-                  style={{ borderColor: 'var(--tenant-primary, #dc2626)' }}
-                >
-                  {totalItems}
-                </span>
-              )}
-            </div>
+          {appointmentsMode !== 'BOOKING' && (
+            <Link
+              href={`/t/${slug}/cart`}
+              title={totalItems > 0 ? `Ver carrito de compras (${totalItems} ${totalItems === 1 ? 'producto' : 'productos'})` : 'Ver carrito de compras'}
+              aria-label="Ver carrito de compras"
+              className="relative flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3.5 sm:py-2.5 rounded-xl sm:rounded-2xl tenant-primary-bg text-white font-extrabold text-xs shadow-md hover:brightness-105 active:scale-[0.98] transition-all group select-none shrink-0"
+              style={{ backgroundColor: 'var(--tenant-primary, #dc2626)', color: 'var(--tenant-contrast, #ffffff)' }}
+            >
+              <div className="relative flex items-center justify-center">
+                <ShoppingCart className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-white" />
+                {totalItems > 0 && (
+                  <span 
+                    className="absolute -top-2.5 -right-2.5 sm:-right-3 min-w-[18px] sm:min-w-[20px] h-[18px] sm:h-[20px] px-1 rounded-full bg-white text-stone-950 font-black font-mono text-[9px] sm:text-[10px] flex items-center justify-center shadow-md border"
+                    style={{ borderColor: 'var(--tenant-primary, #dc2626)' }}
+                  >
+                    {totalItems}
+                  </span>
+                )}
+              </div>
 
-            <div className="hidden xs:flex flex-col text-left font-mono leading-tight pl-1">
-              <span className="font-black text-xs text-white">
-                {currencySymbol}{totalPrice.toFixed(2)}
-              </span>
-              {totalBs && (
-                <span className="hidden sm:inline text-[10px] font-bold text-white/90">
-                  Bs. {Number(totalBs).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              <div className="hidden xs:flex flex-col text-left font-mono leading-tight pl-1">
+                <span className="font-black text-xs text-white">
+                  {currencySymbol}{totalPrice.toFixed(2)}
                 </span>
-              )}
-            </div>
-          </Link>
+                {totalBs && (
+                  <span className="hidden sm:inline text-[10px] font-bold text-white/90">
+                    Bs. {Number(totalBs).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                )}
+              </div>
+            </Link>
+          )}
         </div>
       </div>
 

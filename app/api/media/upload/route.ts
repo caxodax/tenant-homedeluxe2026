@@ -6,6 +6,7 @@ import { hasPermission, type TenantPermission } from '@/lib/auth/rbac';
 import { pool } from '@/lib/db';
 import fs from 'fs/promises';
 import path from 'path';
+import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 
 export const dynamic = 'force-dynamic';
@@ -205,6 +206,7 @@ export async function POST(request: NextRequest) {
       success: true,
       url: relativeUrl,
       filename,
+      file_hash: createHash('sha256').update(rawBuffer).digest('hex'),
       size_bytes: finalBuffer.length,
       optimized: finalBuffer.length < rawBuffer.length,
       original_bytes: rawBuffer.length,

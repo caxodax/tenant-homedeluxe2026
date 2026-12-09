@@ -5,6 +5,8 @@ import type { Metadata } from 'next';
 import { StorefrontHeader } from './components/storefront-header';
 import { ContingencyBanner } from './components/contingency-banner';
 import { TenantThemeInjector } from '@/components/tenant-theme-injector';
+import { pool } from '@/lib/db';
+import { normalizeAppointmentsConfig } from '@/lib/plugins/appointments-booking';
 import { FavoritesProvider } from '@/lib/favorites/favorites-store';
 import { CartTenantSync } from '@/lib/cart/cart-tenant-sync';
 import { PwaSplashScreen } from '@/components/storefront/pwa-splash-screen';
@@ -59,6 +61,16 @@ export default async function StorefrontLayout({
   }
 
   const { tenant, settings, inContingency } = data;
+  const apptPluginRes = await pool
+    .query(
+      `SELECT config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'appointments_booking' AND is_active = true LIMIT 1`,
+      [tenant.id]
+    )
+    .catch(() => null);
+  const appointmentsMode =
+    apptPluginRes && (apptPluginRes.rowCount || 0) > 0
+      ? normalizeAppointmentsConfig(apptPluginRes.rows[0]?.config).public_landing_mode
+      : 'OFF';
 
   return (
     <FavoritesProvider slug={slug}>
@@ -91,6 +103,7 @@ export default async function StorefrontLayout({
           primaryColor={settings.primary_color}
           exchangeRate={settings.exchange_rate}
           primaryCurrency={settings.primary_currency || 'USD'}
+          appointmentsMode={appointmentsMode}
         />
 
         {/* Contenido principal de la vitrina */}

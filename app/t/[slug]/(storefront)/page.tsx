@@ -3,6 +3,8 @@ import { cookies } from 'next/headers';
 import { getCachedStorefrontCatalog, getCachedTenantShell } from '@/lib/tenant';
 import { pool, withTenantDb } from '@/lib/db';
 import { StorefrontCatalog } from './components/storefront-catalog';
+import { PublicBookingPortal } from './book/public-booking-portal';
+import { normalizeAppointmentsConfig } from '@/lib/plugins/appointments-booking';
 
 export const revalidate = 60;
 export const dynamicParams = true;
@@ -29,7 +31,22 @@ export default async function StorefrontPage({
     redirect(`/t/${slug}/login`);
   }
 
-  const [catalog, stores, isFoodServiceActive] = await Promise.all([
+  const pluginsRes = await pool
+    .query(
+      `SELECT plugin_id, config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id IN ('food_service', 'appointments_booking') AND is_active = true`,
+      [shell.tenant.id]
+    )
+    .catch(() => null);
+
+  const pluginRows = pluginsRes?.rows || [];
+  const apptRow = pluginRows.find((r: { plugin_id: string }) => r.plugin_id === 'appointments_booking');
+  if (apptRow && normalizeAppointmentsConfig(apptRow.config).public_landing_mode === 'BOOKING') {
+    return <PublicBookingPortal slug={slug} />;
+  }
+
+  const isFoodServiceActive = pluginRows.some((r: { plugin_id: string }) => r.plugin_id === 'food_service');
+
+  const [catalog, stores] = await Promise.all([
     getCachedStorefrontCatalog(
       slug,
       shell.tenant.db_schema_name,
@@ -58,13 +75,6 @@ export default async function StorefrontPage({
         is_default,
       }));
     }),
-    pool
-      .query(
-        `SELECT 1 FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'food_service' AND is_active = true LIMIT 1`,
-        [shell.tenant.id]
-      )
-      .then((r) => (r.rowCount || 0) > 0)
-      .catch(() => false),
   ]);
 
   return (

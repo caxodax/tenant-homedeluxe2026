@@ -25,6 +25,7 @@ import {
   ArrowLeftRight,
   Landmark,
   Layers,
+  CalendarClock,
 } from 'lucide-react';
 import { hasPermission, type CoreModuleId, type TenantPermission } from '@/lib/auth/rbac';
 import { usePendingOrdersBadge } from '@/components/admin/new-order-notification';
@@ -60,6 +61,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { label: 'Cocina (KDS)', href: '/kds', icon: ChefHat, permission: 'orders', badgeColor: 'amber', plugin: 'food_service' },
       { label: 'Salón & Mesas', href: '/food-service', icon: UtensilsCrossed, permission: 'pos', badgeColor: 'amber', plugin: 'food_service' },
       { label: 'Delivery', href: '/delivery', icon: Bike, permission: 'orders', badgeColor: 'emerald', plugin: 'delivery_fleet' },
+      { label: 'Agenda & Citas', href: '/appointments', icon: CalendarClock, permission: 'appointments', badgeColor: 'emerald', plugin: 'appointments_booking' },
       { label: 'Caja', href: '/pos', icon: Monitor, permission: 'pos', badgeColor: 'amber', coreModule: 'pos' },
     ],
   },

@@ -324,6 +324,7 @@ const OPERATIONAL_SCOPED_ROLES = new Set([
   'SALES_REP',
   'INVENTORY',
   'DELIVERY',
+  'SPECIALIST',
 ]);
 
 export function getStaffAllowedStoreIds(ctx: TenantStaffContext): string[] {
