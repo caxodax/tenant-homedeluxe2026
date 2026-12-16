@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { Package, X, Receipt } from 'lucide-react';
 import { ModalPortal } from '@/components/ui/modal-portal';
+import { getCurrencySymbol } from '@/lib/utils';
 
 interface OrderItem {
   product_name: string;
@@ -31,7 +32,7 @@ interface OrderItemsModalProps {
   totalSecondary?: number | null;
   exchangeRate?: number | null;
   primaryCurrency?: string;
-  secondaryCurrency?: string;
+  secondaryCurrency?: string | null;
 }
 
 export function OrderItemsModal({
@@ -44,17 +45,21 @@ export function OrderItemsModal({
   totalSecondary,
   exchangeRate,
   primaryCurrency = 'USD',
-  secondaryCurrency = 'VES',
+  secondaryCurrency = null,
 }: OrderItemsModalProps) {
   const [isOpen, setIsOpen] = useState(false);
 
-  const primarySymbol = primaryCurrency === 'EUR' ? '€' : '$';
-  const secondaryLabel = secondaryCurrency === 'VES' ? 'Bs.' : secondaryCurrency;
+  const primarySymbol = getCurrencySymbol(primaryCurrency);
+  const hasSecondary = Boolean(secondaryCurrency && secondaryCurrency !== primaryCurrency);
+  const secondaryLabel = hasSecondary && secondaryCurrency ? getCurrencySymbol(secondaryCurrency) : '';
 
-  const rate = exchangeRate && exchangeRate > 0 ? exchangeRate : null;
-  const secondaryTotal = totalSecondary && totalSecondary > 0
-    ? totalSecondary
-    : rate ? totalPrimary * rate : null;
+  const rate = hasSecondary && exchangeRate && exchangeRate > 0 ? exchangeRate : null;
+  const secondaryTotal =
+    hasSecondary && totalSecondary && totalSecondary > 0
+      ? totalSecondary
+      : rate
+        ? totalPrimary * rate
+        : null;
 
   const subtotal = typeof subtotalPrimary === 'number' && subtotalPrimary > 0
     ? subtotalPrimary
@@ -70,7 +75,7 @@ export function OrderItemsModal({
       <button
         type="button"
         onClick={() => setIsOpen(true)}
-        className="w-full mt-3 py-2.5 px-4 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:border-[var(--tenant-primary)] text-slate-800 dark:text-zinc-200 text-xs font-bold transition-all flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+        className="w-full mt-3 min-h-11 py-2.5 px-4 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:border-[var(--tenant-primary)] text-slate-800 dark:text-zinc-200 text-xs font-bold transition-all flex items-center justify-center gap-2 shadow-xs cursor-pointer"
       >
         <Receipt className="w-4 h-4 text-[var(--tenant-primary)]" />
         <span>Ver Detalle del Pedido ({items.length} {items.length === 1 ? 'producto' : 'productos'})</span>
@@ -83,7 +88,7 @@ export function OrderItemsModal({
         containerClassName="p-4 items-center"
       >
         <div
-          className="relative max-w-lg w-full bg-white dark:bg-[#121214] text-slate-900 dark:text-white rounded-3xl border border-slate-200 dark:border-zinc-800 shadow-2xl overflow-hidden flex flex-col max-h-[85vh] animate-in fade-in zoom-in-95 duration-150"
+          className="relative max-w-lg w-full bg-white dark:bg-[#121214] text-slate-900 dark:text-white rounded-3xl border border-slate-200 dark:border-zinc-800 shadow-2xl overflow-hidden flex flex-col max-h-[85dvh] animate-in fade-in zoom-in-95 duration-150"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-zinc-800">
@@ -99,7 +104,8 @@ export function OrderItemsModal({
             <button
               type="button"
               onClick={() => setIsOpen(false)}
-              className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
+              aria-label="Cerrar detalle de artículos"
+              className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -142,9 +148,9 @@ export function OrderItemsModal({
                     )}
                     <p className="text-xs font-mono text-slate-500 dark:text-zinc-400 mt-1">
                       {itemQty} × {primarySymbol}{itemUnitPrimary.toFixed(2)} {primaryCurrency}
-                      {itemUnitSecondary && (
+                      {itemUnitSecondary && secondaryLabel && (
                         <span className="text-slate-600 dark:text-zinc-400 font-semibold ml-1.5">
-                          ({secondaryLabel} {itemUnitSecondary.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                          ({secondaryLabel} {itemUnitSecondary.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
                         </span>
                       )}
                     </p>
@@ -153,9 +159,9 @@ export function OrderItemsModal({
                     <p className="font-mono font-black text-sm text-slate-950 dark:text-white">
                       {primarySymbol}{itemTotalPrimary.toFixed(2)}
                     </p>
-                    {itemTotalSecondary && (
+                    {itemTotalSecondary && secondaryLabel && (
                       <p className="text-xs font-mono font-bold text-slate-600 dark:text-zinc-400">
-                        {secondaryLabel} {itemTotalSecondary.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {secondaryLabel} {itemTotalSecondary.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </p>
                     )}
                   </div>
@@ -169,9 +175,9 @@ export function OrderItemsModal({
               <span>Subtotal ({items.length} {items.length === 1 ? 'producto' : 'productos'}):</span>
               <div className="text-right font-mono font-medium">
                 <span className="text-slate-900 dark:text-white font-bold">{primarySymbol}{subtotal.toFixed(2)} {primaryCurrency}</span>
-                {subtotalSecondary && (
+                {subtotalSecondary && secondaryLabel && (
                   <span className="text-[11px] text-slate-500 ml-1.5">
-                    ({secondaryLabel} {subtotalSecondary.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                    ({secondaryLabel} {subtotalSecondary.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
                   </span>
                 )}
               </div>
@@ -184,9 +190,9 @@ export function OrderItemsModal({
                   shipping > 0 ? (
                     <>
                       <span className="text-emerald-700 dark:text-emerald-400 font-bold">+{primarySymbol}{shipping.toFixed(2)} {primaryCurrency}</span>
-                      {shippingSecondary && (
+                      {shippingSecondary && secondaryLabel && (
                         <span className="text-[11px] text-emerald-700/80 dark:text-emerald-400/80 ml-1.5 font-semibold">
-                          ({secondaryLabel} {shippingSecondary.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                          ({secondaryLabel} {shippingSecondary.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
                         </span>
                       )}
                     </>
@@ -205,16 +211,16 @@ export function OrderItemsModal({
                 <span className="text-lg font-black font-mono text-[var(--tenant-primary)]">
                   {primarySymbol}{totalPrimary.toFixed(2)} {primaryCurrency}
                 </span>
-                {secondaryTotal && (
+                {secondaryTotal && secondaryLabel && (
                   <p className="text-xs font-mono font-black text-slate-900 dark:text-white">
-                    {secondaryLabel} {secondaryTotal.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    {secondaryLabel} {secondaryTotal.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </p>
                 )}
               </div>
             </div>
-            {rate && (
+            {rate && secondaryLabel && (
               <p className="text-right text-[10px] text-slate-500 dark:text-zinc-400 font-mono">
-                Tasa Aplicada: {secondaryLabel} {rate.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 4 })} / {primaryCurrency}
+                Tasa Aplicada: {secondaryLabel} {rate.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 4 })} / {primaryCurrency}
               </p>
             )}
           </div>

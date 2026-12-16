@@ -25,6 +25,9 @@ import {
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { ResponsiveDataView } from '@/components/ui/responsive-data-view';
+import { getCurrencySymbol } from '@/lib/utils';
 
 interface QuoteDetailViewProps {
   slug: string;
@@ -98,16 +101,22 @@ export function QuoteDetailView({
   const router = useRouter();
   const [quote, setQuote] = useState(initialQuote);
   const [acting, setActing] = useState(false);
+  const [confirmConvertOpen, setConfirmConvertOpen] = useState(false);
 
   const primaryCurrency = settings?.primary_currency || 'USD';
-  const secondaryCurrency = settings?.secondary_currency || 'BS';
-  const rate = parseFloat(String(settings?.exchange_rate || '1.0000'));
+  const secondaryCurrency = settings?.secondary_currency || '';
+  const primarySymbol = getCurrencySymbol(primaryCurrency);
+  const secondarySymbol = secondaryCurrency ? getCurrencySymbol(secondaryCurrency) : '';
+  const showSecondaryCurrency = Boolean(secondaryCurrency && secondaryCurrency !== primaryCurrency);
+  const rate = parseFloat(String(settings?.exchange_rate || '0'));
 
   const totalPrimary = parseFloat(String(quote.total_primary));
-  const totalSecondary = rate > 0 ? (totalPrimary * rate).toFixed(2) : null;
+  const totalSecondary = showSecondaryCurrency && rate > 0 ? (totalPrimary * rate).toFixed(2) : null;
   const isClosed = quote.status === 'CONVERTED' || quote.status === 'REJECTED' || quote.status === 'EXPIRED';
 
-  const handleStatusChange = async (newStatus: string) => {
+  const handleStatusChange = async (
+    newStatus: QuoteDetailViewProps['quote']['status']
+  ) => {
     setActing(true);
     try {
       const res = await fetch(`/api/admin/${slug}/sales/quotes/${quote.id}/status`, {
@@ -119,7 +128,7 @@ export function QuoteDetailView({
       if (!res.ok) throw new Error(data.error || 'Error al cambiar estado');
 
       toast.success(`Estado actualizado a ${STATUS_MAP[newStatus]?.label || newStatus}`);
-      setQuote((prev) => ({ ...prev, status: newStatus as any }));
+      setQuote((prev) => ({ ...prev, status: newStatus }));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Error al cambiar estado');
     } finally {
@@ -145,9 +154,11 @@ export function QuoteDetailView({
     }
   };
 
-  const handleConvertToOrder = async () => {
-    if (!confirm(`¿Deseas convertir la cotización ${quote.quote_number} en un pedido facturado en el POS?`)) return;
+  const handleConvertToOrder = () => {
+    setConfirmConvertOpen(true);
+  };
 
+  const executeConvertToOrder = async () => {
     setActing(true);
     try {
       const res = await fetch(`/api/admin/${slug}/sales/quotes/${quote.id}/convert`, {
@@ -159,6 +170,7 @@ export function QuoteDetailView({
       if (!res.ok) throw new Error(data.error || 'Error al convertir');
 
       toast.success(`¡Pedido ${data.order_number} generado con éxito!`);
+      setConfirmConvertOpen(false);
       setQuote((prev) => ({
         ...prev,
         status: 'CONVERTED',
@@ -176,24 +188,24 @@ export function QuoteDetailView({
     const phone = quote.customer_whatsapp.replace(/\D/g, '');
     const total = totalPrimary.toFixed(2);
     
-    let msg = `Hola *${quote.customer_name}*, te compartimos tu presupuesto *${quote.quote_number}* de *${settings?.business_name || 'Home Deluxe'}*:\n\n`;
+    let msg = `Hola *${quote.customer_name}*, te compartimos tu presupuesto *${quote.quote_number}* de *${settings?.business_name || 'Nuestro comercio'}*:\n\n`;
     items.forEach((it, idx) => {
-      msg += `${idx + 1}. *${it.product_name}* x${it.quantity} = $${(parseFloat(String(it.total_price_primary))).toFixed(2)}\n`;
+      msg += `${idx + 1}. *${it.product_name}* x${it.quantity} = ${primarySymbol}${(parseFloat(String(it.total_price_primary))).toFixed(2)}\n`;
     });
 
     if (parseFloat(String(quote.additional_services_primary)) > 0) {
-      msg += `+ *${quote.additional_services_note || 'Servicios Adicionales'}:* $${parseFloat(String(quote.additional_services_primary)).toFixed(2)}\n`;
+      msg += `+ *${quote.additional_services_note || 'Servicios Adicionales'}:* ${primarySymbol}${parseFloat(String(quote.additional_services_primary)).toFixed(2)}\n`;
     }
 
     if (parseFloat(String(quote.discount_primary)) > 0) {
-      msg += `- *Descuento:* -$${parseFloat(String(quote.discount_primary)).toFixed(2)}\n`;
+      msg += `- *Descuento:* -${primarySymbol}${parseFloat(String(quote.discount_primary)).toFixed(2)}\n`;
     }
 
-    msg += `\n💰 *Total:* $${total} ${primaryCurrency}`;
-    if (totalSecondary) msg += ` (Bs. ${totalSecondary})`;
+    msg += `\n💰 *Total:* ${primarySymbol}${total} ${primaryCurrency}`;
+    if (totalSecondary && secondarySymbol) msg += ` (${secondarySymbol} ${totalSecondary})`;
 
     if (quote.expires_at) {
-      const expDate = new Date(quote.expires_at).toLocaleDateString('es-VE');
+      const expDate = new Date(quote.expires_at).toLocaleDateString('es-ES');
       msg += `\n⏳ *Válido hasta:* ${expDate}`;
     }
 
@@ -209,8 +221,8 @@ export function QuoteDetailView({
       {/* Barra de Acciones (Oculta en Impresión) */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 print:hidden border-b border-stone-200/80 dark:border-zinc-800/80 pb-4">
         <div className="flex items-center gap-3">
-          <Link href={`/t/${slug}/admin/sales/quotes`}>
-            <Button variant="outline" size="sm" className="h-9 px-2.5">
+          <Link href={`/t/${slug}/admin/sales/quotes`} className="hidden md:inline-flex">
+            <Button variant="outline" size="sm" className="min-h-11 sm:min-h-9 sm:h-9 px-2.5">
               <ArrowLeft className="w-4 h-4 mr-1" />
               Cotizaciones
             </Button>
@@ -232,16 +244,16 @@ export function QuoteDetailView({
           </div>
         </div>
 
-        {/* Botonera de Acción Impeccable (Barra de Iconos Simétricos 36x36px) */}
-        <div className="flex items-center gap-1.5 flex-nowrap shrink-0">
-          <div className="flex items-center gap-1 bg-stone-100 dark:bg-zinc-800/80 p-0.5 rounded-xl border border-stone-200/80 dark:border-zinc-700/80">
+        {/* Botonera de Acción */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1 bg-stone-100 dark:bg-zinc-800/80 p-1 rounded-xl border border-stone-200/80 dark:border-zinc-700/80">
             {/* 1. Imprimir / PDF */}
             <Button
               type="button"
               variant="ghost"
               size="sm"
               onClick={() => window.print()}
-              className="w-9 h-9 p-0 rounded-lg text-stone-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-700 shadow-none cursor-pointer"
+              className="min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 sm:w-9 sm:h-9 p-0 rounded-lg text-stone-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-700 shadow-none cursor-pointer"
               title="Imprimir o Descargar PDF"
               aria-label="Imprimir o Descargar PDF"
             >
@@ -253,7 +265,7 @@ export function QuoteDetailView({
               href={buildWhatsAppLink()}
               target="_blank"
               rel="noopener noreferrer"
-              className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500 hover:text-white dark:hover:bg-emerald-600 transition cursor-pointer"
+              className="min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 sm:w-9 sm:h-9 rounded-lg inline-flex items-center justify-center text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500 hover:text-white dark:hover:bg-emerald-600 transition cursor-pointer"
               title="Enviar Cotización por WhatsApp"
               aria-label="Enviar Cotización por WhatsApp"
             >
@@ -267,7 +279,7 @@ export function QuoteDetailView({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="w-9 h-9 p-0 rounded-lg text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-950/50 shadow-none cursor-pointer"
+                  className="min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 sm:w-9 sm:h-9 p-0 rounded-lg text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-950/50 shadow-none cursor-pointer"
                   title="Editar Cotización"
                   aria-label="Editar Cotización"
                 >
@@ -283,7 +295,7 @@ export function QuoteDetailView({
               size="sm"
               onClick={handleDuplicate}
               disabled={acting}
-              className="w-9 h-9 p-0 rounded-lg text-stone-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-700 shadow-none cursor-pointer"
+              className="min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 sm:w-9 sm:h-9 p-0 rounded-lg text-stone-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-700 shadow-none cursor-pointer"
               title="Duplicar Cotización"
               aria-label="Duplicar Cotización"
             >
@@ -298,7 +310,7 @@ export function QuoteDetailView({
                 size="sm"
                 onClick={() => handleStatusChange('SENT')}
                 disabled={acting}
-                className="w-9 h-9 p-0 rounded-lg text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-950/50 shadow-none cursor-pointer"
+                className="min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 sm:w-9 sm:h-9 p-0 rounded-lg text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-950/50 shadow-none cursor-pointer"
                 title="Marcar como Enviada al Cliente"
                 aria-label="Marcar como Enviada"
               >
@@ -313,7 +325,7 @@ export function QuoteDetailView({
                 size="sm"
                 onClick={() => handleStatusChange('ACCEPTED')}
                 disabled={acting}
-                className="w-9 h-9 p-0 rounded-lg text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 shadow-none cursor-pointer"
+                className="min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 sm:w-9 sm:h-9 p-0 rounded-lg text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-950/50 shadow-none cursor-pointer"
                 title="Marcar como Aceptada por el Cliente"
                 aria-label="Marcar como Aceptada"
               >
@@ -328,11 +340,12 @@ export function QuoteDetailView({
                 size="sm"
                 onClick={handleConvertToOrder}
                 disabled={acting}
-                className="w-9 h-9 p-0 rounded-lg bg-purple-600 hover:bg-purple-700 text-white shadow-xs transition cursor-pointer"
+                className="min-h-11 sm:min-h-9 px-3 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition cursor-pointer"
                 title="Convertir a Pedido (Crear Orden y Descontar Inventario)"
                 aria-label="Convertir a Pedido"
               >
                 <ShoppingBag className="w-4 h-4" />
+                <span>Convertir a Pedido</span>
               </Button>
             )}
           </div>
@@ -353,7 +366,7 @@ export function QuoteDetailView({
               />
             ) : (
               <h2 className="text-xl font-extrabold text-stone-950 dark:text-white">
-                {settings?.business_name || 'Home Deluxe'}
+                {settings?.business_name || 'Comercio'}
               </h2>
             )}
             {settings?.address && (
@@ -376,11 +389,11 @@ export function QuoteDetailView({
               {quote.quote_number}
             </p>
             <p className="text-xs text-stone-500 dark:text-zinc-400">
-              Fecha de emisión: {new Date(quote.created_at).toLocaleDateString('es-VE')}
+              Fecha de emisión: {new Date(quote.created_at).toLocaleDateString('es-ES')}
             </p>
             {quote.expires_at && (
               <p className="text-xs text-amber-700 dark:text-amber-400 font-semibold">
-                Válido hasta: {new Date(quote.expires_at).toLocaleDateString('es-VE')}
+                Válido hasta: {new Date(quote.expires_at).toLocaleDateString('es-ES')}
               </p>
             )}
           </div>
@@ -429,62 +442,110 @@ export function QuoteDetailView({
         </div>
 
         {/* Tabla de Productos */}
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b-2 border-stone-200 dark:border-zinc-800 text-[11px] font-extrabold uppercase text-stone-500 dark:text-zinc-400">
-                <th className="py-2.5 px-3">#</th>
-                <th className="py-2.5 px-3">Descripción</th>
-                <th className="py-2.5 px-3 text-center">Cant</th>
-                <th className="py-2.5 px-3 text-right">P. Unitario</th>
-                <th className="py-2.5 px-3 text-right">Total ({primaryCurrency})</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/60">
-              {items.map((it, idx) => {
-                const uPrice = parseFloat(String(it.unit_price_primary)).toFixed(2);
-                const lTotal = parseFloat(String(it.total_price_primary)).toFixed(2);
-                return (
-                  <tr key={it.id}>
-                    <td className="py-3 px-3 text-stone-400 font-mono text-[11px]">{idx + 1}</td>
-                    <td className="py-3 px-3">
-                      <p className="font-bold text-stone-900 dark:text-white">{it.product_name}</p>
-                      {it.sku && <span className="text-[10px] text-stone-400 font-mono">SKU: {it.sku}</span>}
-                      {it.notes && (
-                        <p className="text-[11px] text-stone-500 dark:text-zinc-400 italic mt-0.5">
-                          Nota: {it.notes}
-                        </p>
-                      )}
-                    </td>
-                    <td className="py-3 px-3 text-center font-mono font-bold">{it.quantity}</td>
-                    <td className="py-3 px-3 text-right font-mono">${uPrice}</td>
-                    <td className="py-3 px-3 text-right font-mono font-black">${lTotal}</td>
+        <ResponsiveDataView
+          items={items}
+          getKey={(it) => it.id}
+          desktopClassName="print:block"
+          mobileClassName="print:hidden"
+          mobileFooter={
+            parseFloat(String(quote.additional_services_primary)) > 0 ? (
+              <div className="rounded-xl border border-amber-200/80 dark:border-amber-800/50 bg-amber-50/50 dark:bg-amber-950/20 p-3.5 flex items-start justify-between gap-2 text-xs">
+                <div>
+                  <p className="font-bold text-amber-900 dark:text-amber-300">Servicios Adicionales</p>
+                  {quote.additional_services_note && (
+                    <p className="text-[11px] text-amber-800 dark:text-amber-400 mt-0.5">{quote.additional_services_note}</p>
+                  )}
+                </div>
+                <span className="font-mono font-black text-amber-900 dark:text-amber-300 shrink-0">
+                  {primarySymbol}{parseFloat(String(quote.additional_services_primary)).toFixed(2)}
+                </span>
+              </div>
+            ) : undefined
+          }
+          renderDesktop={() => (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b-2 border-stone-200 dark:border-zinc-800 text-[11px] font-extrabold uppercase text-stone-500 dark:text-zinc-400">
+                    <th className="py-2.5 px-3">#</th>
+                    <th className="py-2.5 px-3">Descripción</th>
+                    <th className="py-2.5 px-3 text-center">Cant</th>
+                    <th className="py-2.5 px-3 text-right">P. Unitario</th>
+                    <th className="py-2.5 px-3 text-right">Total ({primaryCurrency})</th>
                   </tr>
-                );
-              })}
+                </thead>
+                <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/60">
+                  {items.map((it, idx) => {
+                    const uPrice = parseFloat(String(it.unit_price_primary)).toFixed(2);
+                    const lTotal = parseFloat(String(it.total_price_primary)).toFixed(2);
+                    return (
+                      <tr key={it.id}>
+                        <td className="py-3 px-3 text-stone-400 font-mono text-[11px]">{idx + 1}</td>
+                        <td className="py-3 px-3">
+                          <p className="font-bold text-stone-900 dark:text-white">{it.product_name}</p>
+                          {it.sku && <span className="text-[10px] text-stone-400 font-mono">SKU: {it.sku}</span>}
+                          {it.notes && (
+                            <p className="text-[11px] text-stone-500 dark:text-zinc-400 italic mt-0.5">
+                              Nota: {it.notes}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-center font-mono font-bold">{it.quantity}</td>
+                        <td className="py-3 px-3 text-right font-mono">{primarySymbol}{uPrice}</td>
+                        <td className="py-3 px-3 text-right font-mono font-black">{primarySymbol}{lTotal}</td>
+                      </tr>
+                    );
+                  })}
 
-              {/* Renglón de Servicios Adicionales */}
-              {parseFloat(String(quote.additional_services_primary)) > 0 && (
-                <tr className="bg-amber-50/40 dark:bg-amber-950/20">
-                  <td className="py-3 px-3 text-amber-500 font-mono text-[11px]">+</td>
-                  <td className="py-3 px-3" colSpan={3}>
-                    <p className="font-bold text-amber-900 dark:text-amber-300">
-                      Servicios Adicionales
+                  {/* Renglón de Servicios Adicionales */}
+                  {parseFloat(String(quote.additional_services_primary)) > 0 && (
+                    <tr className="bg-amber-50/40 dark:bg-amber-950/20">
+                      <td className="py-3 px-3 text-amber-500 font-mono text-[11px]">+</td>
+                      <td className="py-3 px-3" colSpan={3}>
+                        <p className="font-bold text-amber-900 dark:text-amber-300">
+                          Servicios Adicionales
+                        </p>
+                        {quote.additional_services_note && (
+                          <p className="text-[11px] text-amber-800 dark:text-amber-400">
+                            {quote.additional_services_note}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono font-black text-amber-900 dark:text-amber-300">
+                        {primarySymbol}{parseFloat(String(quote.additional_services_primary)).toFixed(2)}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+          renderMobileCard={(it, idx) => {
+            const uPrice = parseFloat(String(it.unit_price_primary)).toFixed(2);
+            const lTotal = parseFloat(String(it.total_price_primary)).toFixed(2);
+            return (
+              <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50/50 dark:bg-zinc-900/40 p-3.5 space-y-2 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-bold text-stone-900 dark:text-white">
+                      <span className="font-mono text-stone-400 mr-1.5">#{idx + 1}</span>
+                      {it.product_name}
                     </p>
-                    {quote.additional_services_note && (
-                      <p className="text-[11px] text-amber-800 dark:text-amber-400">
-                        {quote.additional_services_note}
-                      </p>
-                    )}
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono font-black text-amber-900 dark:text-amber-300">
-                    ${parseFloat(String(quote.additional_services_primary)).toFixed(2)}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+                    {it.sku && <p className="text-[10px] text-stone-400 font-mono">SKU: {it.sku}</p>}
+                  </div>
+                  <span className="font-mono font-black text-sm text-stone-950 dark:text-white shrink-0">{primarySymbol}{lTotal}</span>
+                </div>
+                {it.notes && (
+                  <p className="text-[11px] text-stone-500 dark:text-zinc-400 italic">Nota: {it.notes}</p>
+                )}
+                <div className="flex items-center justify-between pt-2 border-t border-stone-200/70 dark:border-zinc-800 font-mono text-[11px] text-stone-600 dark:text-zinc-400">
+                  <span>Cant: <strong className="text-stone-900 dark:text-white">{it.quantity}</strong></span>
+                  <span>P. Unit: {primarySymbol}{uPrice}</span>
+                </div>
+              </div>
+            );
+          }}
+        />
 
         {/* Desglose de Totales */}
         <div className="flex flex-col sm:flex-row justify-between items-start gap-6 border-t-2 border-stone-200 dark:border-zinc-800 pt-6">
@@ -508,14 +569,14 @@ export function QuoteDetailView({
             <div className="flex justify-between text-stone-600 dark:text-zinc-400">
               <span>Subtotal:</span>
               <span className="font-mono font-bold text-stone-900 dark:text-white">
-                ${parseFloat(String(quote.subtotal_primary)).toFixed(2)}
+                {primarySymbol}{parseFloat(String(quote.subtotal_primary)).toFixed(2)}
               </span>
             </div>
 
             {parseFloat(String(quote.discount_primary)) > 0 && (
               <div className="flex justify-between text-emerald-600 font-semibold">
                 <span>Descuento aplicado:</span>
-                <span className="font-mono">-${parseFloat(String(quote.discount_primary)).toFixed(2)}</span>
+                <span className="font-mono">-{primarySymbol}{parseFloat(String(quote.discount_primary)).toFixed(2)}</span>
               </div>
             )}
 
@@ -525,19 +586,30 @@ export function QuoteDetailView({
                   Total Final:
                 </span>
                 <span className="font-mono font-black text-2xl text-stone-950 dark:text-white">
-                  ${totalPrimary.toFixed(2)} {primaryCurrency}
+                  {primarySymbol}{totalPrimary.toFixed(2)} {primaryCurrency}
                 </span>
               </div>
 
-              {totalSecondary && (
+              {totalSecondary && secondarySymbol && (
                 <div className="text-right text-xs font-mono font-bold text-stone-500 dark:text-zinc-400">
-                  Equivalente: Bs. {totalSecondary}
+                  Equivalente: {secondarySymbol} {totalSecondary}
                 </div>
               )}
             </div>
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        isOpen={confirmConvertOpen}
+        variant="primary"
+        title="Convertir cotización a pedido"
+        description={`¿Deseas convertir la cotización ${quote.quote_number} en un pedido facturado en el POS?`}
+        confirmLabel="Convertir a pedido"
+        busy={acting}
+        onConfirm={executeConvertToOrder}
+        onCancel={() => setConfirmConvertOpen(false)}
+      />
     </div>
   );
 }

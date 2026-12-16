@@ -1,3 +1,4 @@
+import { Suspense } from 'react';
 import { requireTenantStaff } from '@/lib/auth/tenant-guard';
 import { withTenantDb } from '@/lib/db';
 import { CategoriesClientView, CategoryData } from './CategoriesClientView';
@@ -24,5 +25,9 @@ export default async function CategoriesPage({ params }: { params: Promise<{ slu
     })) as CategoryData[];
   });
 
-  return <CategoriesClientView slug={slug} initialCategories={categories} />;
+  return (
+    <Suspense fallback={null}>
+      <CategoriesClientView slug={slug} initialCategories={categories} />
+    </Suspense>
+  );
 }

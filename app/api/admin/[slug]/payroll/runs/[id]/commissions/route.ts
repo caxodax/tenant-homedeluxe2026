@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi } from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,9 +11,11 @@ export async function POST(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant, staffProfileId } = ctx;
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const res = await client.query(
         'SELECT platform.rpc_pay_import_sales_commissions($1, $2, $3) as result',
         [tenant.db_schema_name, id, staffProfileId]
@@ -21,11 +24,10 @@ export async function POST(
       const result = res.rows[0]?.result;
       return NextResponse.json(result);
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error in POST /payroll/runs/[id]/commissions:', error);
-    return NextResponse.json({ error: error.message || 'Error al importar comisiones' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al importar comisiones', {
+      defaultStatus: 500,
+      logLabel: '[payroll/runs/commissions POST]',
+    });
   }
 }

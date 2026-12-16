@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertQuoteStoreScope,
+  readPersistedAdminStoreId,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+} from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -22,14 +28,31 @@ const saveRepProfileSchema = z.object({
 });
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ slug: string }> }
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'staff', 'sales_team');
+    const ctx = await requireTenantStaffApi(slug, 'staff', 'sales_team');
+    const { tenant } = ctx;
+    const { searchParams } = new URL(request.url);
+    const requestedStoreId = await readPersistedAdminStoreId(ctx, searchParams.get('store_id'));
+    const scope = await resolveAccessibleStoreScope(ctx, requestedStoreId);
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
+    const limit = Math.min(500, Math.max(1, parseInt(searchParams.get('limit') || '200', 10) || 200));
+    const offset = (page - 1) * limit;
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      const baseParams: unknown[] = [];
+      const storeFilter =
+        scope.storeIds !== null
+          ? (() => {
+              baseParams.push(scope.storeIds);
+              return `AND (sp.assigned_store_id = ANY($1::uuid[]) OR COALESCE(sp.accessible_store_ids, '{}'::uuid[]) && $1::uuid[])`;
+            })()
+          : '';
+      const limitIdx = baseParams.length + 1;
+      const offsetIdx = baseParams.length + 2;
       const res = await client.query(`
         SELECT 
           sp.id,
@@ -50,24 +73,41 @@ export async function GET(
           COALESCE(srp.can_view_all_reports, false) AS can_view_all_reports,
           COALESCE(srp.can_adjust_prices, false) AS can_adjust_prices,
           COALESCE(srp.max_discount_pct, 0.00) AS max_discount_pct,
-          COALESCE(srp.is_active, true) AS rep_is_active
+          COALESCE(srp.is_active, true) AS rep_is_active,
+          COUNT(*) OVER()::int AS _total_count
         FROM ${tenant.db_schema_name}.staff_profiles sp
         LEFT JOIN ${tenant.db_schema_name}.sales_rep_profiles srp ON srp.staff_id = sp.id
-        WHERE sp.role = 'SALES_REP'
+        WHERE sp.role = 'SALES_REP' ${storeFilter}
         ORDER BY sp.full_name ASC
-      `);
+        LIMIT $${limitIdx} OFFSET $${offsetIdx}
+      `, [...baseParams, limit, offset]);
+      let total = Number(res.rows[0]?._total_count ?? 0);
+      if (page > 1 && res.rows.length === 0) {
+        const cnt = await client.query<{ total: number }>(
+          `SELECT COUNT(*)::int AS total
+           FROM ${tenant.db_schema_name}.staff_profiles sp
+           WHERE sp.role = 'SALES_REP' ${storeFilter}`,
+          baseParams
+        );
+        total = Number(cnt.rows[0]?.total ?? 0);
+      }
+      const reps = res.rows.map(({ _total_count: _ignored, ...rest }) => rest);
 
-      return NextResponse.json({ reps: res.rows });
+      return NextResponse.json({
+        reps,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
+      });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    console.error('Error fetching sales reps:', err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Error al obtener vendedores' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(err, 'Error al obtener vendedores', {
+      defaultStatus: 500,
+      logLabel: '[sales/reps GET]',
+    });
   }
 }
 
@@ -77,11 +117,14 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff, staffProfileId } = await requireTenantStaffApi(slug, 'staff', 'sales_team');
+    const ctx = await requireTenantStaffApi(slug, 'staff', 'sales_team');
+    const { tenant, staff, staffProfileId } = ctx;
+    const scope = await resolveAccessibleStoreScope(ctx);
     const json = await request.json();
     const data = saveRepProfileSchema.parse(json);
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      await assertQuoteStoreScope(client, scope, { sales_rep_id: data.staff_id });
       await client.query(`
         INSERT INTO ${tenant.db_schema_name}.sales_rep_profiles (
           staff_id, zone_or_route, monthly_target_primary, default_commission_percent,
@@ -130,16 +173,9 @@ export async function POST(
       return NextResponse.json({ success: true });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    if (err instanceof z.ZodError) {
-      return NextResponse.json({ error: (err as z.ZodError).issues?.[0]?.message || 'Datos inválidos' }, { status: 400 });
-    }
-    console.error('Error saving sales rep profile:', err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Error al guardar perfil de vendedor' },
-      { status: 400 }
-    );
+    return safeApiErrorResponse(err, 'Error al guardar perfil de vendedor', {
+      defaultStatus: 400,
+      logLabel: '[sales/reps POST]',
+    });
   }
 }

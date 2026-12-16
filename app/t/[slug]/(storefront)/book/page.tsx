@@ -1,5 +1,6 @@
 import { notFound } from 'next/navigation';
 import { resolvePublicAppointmentsTenant } from '@/lib/plugins/appointments-server';
+import { createProofUploadToken } from '@/lib/auth/session';
 import { PublicBookingPortal } from './public-booking-portal';
 
 export const dynamic = 'force-dynamic';
@@ -25,6 +26,7 @@ export default async function PublicBookPage({
       initialSpecialtySlug={sp.specialty}
       initialServiceSlug={sp.service}
       initialStoreId={sp.store}
+      proofUploadToken={createProofUploadToken(apptCtx.slug)}
     />
   );
 }

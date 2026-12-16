@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertGlobalStoreAccess,
+  assertValidUuid,
+  requireTenantStaffApi,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
 import { DeliveryZoneInputSchema } from '@/lib/plugins/delivery-fleet';
+import { invalidateTenantCache } from '@/lib/tenant';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,7 +17,10 @@ export async function PATCH(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertValidUuid(id, 'ID de zona');
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertGlobalStoreAccess(ctx, 'configuración de zonas de delivery');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const body = await request.json();
 
@@ -24,7 +33,7 @@ export async function PATCH(
     }
 
     const updates: string[] = [];
-    const values: any[] = [];
+    const values: unknown[] = [];
     let idx = 1;
 
     for (const [key, val] of Object.entries(parsed.data)) {
@@ -56,6 +65,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'Zona no encontrada' }, { status: 404 });
     }
 
+    await invalidateTenantCache(slug, 'settings');
     return NextResponse.json({
       success: true,
       zone: updatedZone,
@@ -75,13 +85,17 @@ export async function DELETE(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertValidUuid(id, 'ID de zona');
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertGlobalStoreAccess(ctx, 'configuración de zonas de delivery');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
 
     await withTenantDb(schema, null, async (client) => {
       await client.query(`DELETE FROM df_zones WHERE id = $1`, [id]);
     });
 
+    await invalidateTenantCache(slug, 'settings');
     return NextResponse.json({
       success: true,
       deleted_id: id,

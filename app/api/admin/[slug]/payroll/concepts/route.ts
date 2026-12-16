@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi } from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -22,12 +23,15 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const query = `
         SELECT * FROM ${tenant.db_schema_name}.pay_concepts
-        ORDER BY concept_type ASC, name ASC;
+        ORDER BY concept_type ASC, name ASC
+        LIMIT 200;
       `;
       const res = await client.query(query);
 
@@ -40,12 +44,11 @@ export async function GET(
         })),
       });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error in GET /payroll/concepts:', error);
-    return NextResponse.json({ error: error.message || 'Error al listar conceptos' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al listar conceptos', {
+      defaultStatus: 500,
+      logLabel: '[payroll/concepts GET]',
+    });
   }
 }
 
@@ -55,12 +58,14 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
     const body = await request.json();
     const validated = conceptSchema.parse(body);
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const query = `
         INSERT INTO ${tenant.db_schema_name}.pay_concepts (
           code, name, concept_type, calculation_mode,
@@ -86,14 +91,10 @@ export async function POST(
       const res = await client.query(query, values);
       return NextResponse.json({ success: true, concept: res.rows[0] }, { status: 201 });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.issues[0]?.message || 'Datos inválidos' }, { status: 400 });
-    }
-    console.error('Error in POST /payroll/concepts:', error);
-    return NextResponse.json({ error: error.message || 'Error al crear concepto' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al crear concepto', {
+      defaultStatus: 500,
+      logLabel: '[payroll/concepts POST]',
+    });
   }
 }

@@ -6,8 +6,9 @@ import {
   mapAppointmentSqlError,
   resolvePublicAppointmentsTenant,
 } from '@/lib/plugins/appointments-server';
-import { checkMemoryRateLimit } from '@/lib/rate-limit';
-import { broadcastTenantAppointmentEvent } from '@/lib/realtime/tenant-appointments-channel';
+import { createAppointmentIcsToken } from '@/lib/auth/session';
+import { checkRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
+import { scheduleTenantAppointmentBroadcast } from '@/lib/realtime/server-broadcast';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,12 +39,9 @@ export async function POST(
     }
 
     const ip = getRequestClientIp(req);
-    const rl = checkMemoryRateLimit(`appt_lookup:${apptCtx.slug}:${ip}`, 10, 60_000);
+    const rl = await checkRateLimit(`appt_lookup:${apptCtx.slug}:${ip}`, 10, 60_000);
     if (!rl.allowed) {
-      return NextResponse.json(
-        { error: 'Demasiadas consultas seguidas. Intenta en un minuto.' },
-        { status: 429 }
-      );
+      return rateLimitExceededResponse(rl.resetAt, 'Demasiadas consultas seguidas. Intenta en un minuto.');
     }
 
     const body = await req.json();
@@ -82,7 +80,7 @@ export async function POST(
         return r.rows[0].res;
       });
 
-      void broadcastTenantAppointmentEvent(apptCtx.slug, {
+      scheduleTenantAppointmentBroadcast(apptCtx.slug, {
         type: 'STATUS_CHANGED',
         bookingId: cancelRes.booking?.id,
         bookingCode: cancelRes.booking?.booking_code,
@@ -102,11 +100,15 @@ export async function POST(
     });
 
     const bookings = Array.isArray(lookupRes.bookings)
-      ? lookupRes.bookings.map((b: Record<string, unknown>) => ({
-          ...b,
-          can_cancel: apptCtx.config.allow_public_cancellation ? Boolean(b.can_cancel) : false,
-          ics_url: `/api/tenant/${apptCtx.slug}/appointments/ics/${encodeURIComponent(String(b.booking_code || ''))}?phone4=${d.phone_last4}`,
-        }))
+      ? lookupRes.bookings.map((b: Record<string, unknown>) => {
+          const bookingCode = String(b.booking_code || '');
+          const icsToken = createAppointmentIcsToken(apptCtx.slug, bookingCode);
+          return {
+            ...b,
+            can_cancel: apptCtx.config.allow_public_cancellation ? Boolean(b.can_cancel) : false,
+            ics_url: `/api/tenant/${apptCtx.slug}/appointments/ics/${encodeURIComponent(bookingCode)}?token=${encodeURIComponent(icsToken)}`,
+          };
+        })
       : [];
 
     return NextResponse.json({ success: true, bookings });

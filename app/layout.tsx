@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { headers } from "next/headers";
 import { Plus_Jakarta_Sans, JetBrains_Mono } from "next/font/google";
 import { ThemeInitializer } from "@/components/theme-initializer";
 import { Toaster } from "sonner";
@@ -22,6 +23,7 @@ const jetbrainsMono = JetBrains_Mono({
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
+  viewportFit: "cover",
   themeColor: [
     { media: "(prefers-color-scheme: light)", color: "#FAF8F5" },
     { media: "(prefers-color-scheme: dark)", color: "#0D0D0E" },
@@ -46,11 +48,15 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  // Leer cabecera x-csp-nonce por request fuerza render dinámico para que Next.js emita <script nonce="..."> acorde al proxy CSP.
+  const requestNonce = (await headers()).get("x-csp-nonce") ?? undefined;
+  void requestNonce;
+
   return (
     <html
       lang="es"

@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { withTenantDb } from '@/lib/db';
+import { extractIdempotencyKey } from '@/lib/idempotency';
 import {
+  readPersistedAdminStoreId,
   requireTenantStaffApi,
   resolveAccessibleStoreScope,
   resolveOperationalStoreId,
@@ -11,7 +13,8 @@ import {
   mapAppointmentSqlError,
   resolveAppointmentsActorId,
 } from '@/lib/plugins/appointments-server';
-import { broadcastTenantAppointmentEvent } from '@/lib/realtime/tenant-appointments-channel';
+import { isSafeExternalAssetUrl } from '@/lib/r2';
+import { scheduleTenantAppointmentBroadcast } from '@/lib/realtime/server-broadcast';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,11 +31,18 @@ const createAdminBookingSchema = z.object({
   source: z.enum(['ADMIN_DESK', 'WALK_IN']).default('ADMIN_DESK'),
   internal_notes: z.string().trim().max(500).optional().nullable(),
   meeting_url: z.string().trim().max(300).optional().nullable(),
-  answers_json: z.record(z.string(), z.unknown()).optional(),
+  answers_json: z
+    .record(z.string().max(120), z.unknown())
+    .refine(
+      (obj) => Object.keys(obj).length <= 50 && JSON.stringify(obj).length <= 8192,
+      'Las respuestas del formulario exceden el tamaño permitido.'
+    )
+    .optional(),
   ignore_schedule: z.boolean().optional().default(false),
   allow_time_override: z.boolean().optional().default(false),
   allow_specialty_override: z.boolean().optional().default(false),
   override_reason: z.string().trim().max(240).optional().nullable(),
+  idempotency_key: z.string().trim().uuid().optional().nullable(),
 });
 
 export async function GET(
@@ -43,8 +53,8 @@ export async function GET(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'appointments', 'appointments_booking');
     const sp = req.nextUrl.searchParams;
-    const requestedStoreId = sp.get('store_id');
-    const storeScope = await resolveAccessibleStoreScope(ctx, requestedStoreId);
+    const effectiveStoreParam = await readPersistedAdminStoreId(ctx, sp.get('store_id'));
+    const storeScope = await resolveAccessibleStoreScope(ctx, effectiveStoreParam);
     const dateFrom = sp.get('date_from');
     const dateTo = sp.get('date_to');
     const resourceId = sp.get('resource_id');
@@ -78,11 +88,11 @@ export async function GET(
 
       if (dateFrom) {
         values.push(dateFrom);
-        clauses.push(`(b.starts_at AT TIME ZONE COALESCE(NULLIF(st.timezone, ''), 'America/Caracas'))::date >= $${values.length}::date`);
+        clauses.push(`b.starts_at >= ($${values.length}::date::timestamp AT TIME ZONE COALESCE(NULLIF(st.timezone, ''), 'America/Caracas'))`);
       }
       if (dateTo) {
         values.push(dateTo);
-        clauses.push(`(b.starts_at AT TIME ZONE COALESCE(NULLIF(st.timezone, ''), 'America/Caracas'))::date <= $${values.length}::date`);
+        clauses.push(`b.starts_at < (($${values.length}::date + 1)::timestamp AT TIME ZONE COALESCE(NULLIF(st.timezone, ''), 'America/Caracas'))`);
       }
       if (statusFilter && statusFilter !== 'ALL') {
         values.push(statusFilter);
@@ -143,7 +153,11 @@ export async function POST(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'appointments', 'appointments_booking');
     const body = await req.json();
-    const parsed = createAdminBookingSchema.safeParse(body);
+    const headerKey = extractIdempotencyKey(body?.idempotency_key, req.headers);
+    const parsed = createAdminBookingSchema.safeParse({
+      ...body,
+      idempotency_key: headerKey ?? body?.idempotency_key,
+    });
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message || 'Datos de reserva inválidos' },
@@ -151,15 +165,38 @@ export async function POST(
       );
     }
     const d = parsed.data;
+    if (d.meeting_url && !isSafeExternalAssetUrl(d.meeting_url)) {
+      return NextResponse.json(
+        { error: 'meeting_url inválida. Debe ser una URL https:// pública válida.' },
+        { status: 400 }
+      );
+    }
+    const idempKey = d.idempotency_key ?? headerKey ?? null;
 
-    if ((d.allow_specialty_override || d.allow_time_override) && ctx.staff.role === 'SPECIALIST' && !ctx.isSuperAdmin) {
-      throw new TenantAuthError('Solo Recepción/Caja, Gerencia o Propietario puede autorizar excepciones de agenda.', 403);
+    if (
+      (d.allow_specialty_override || d.allow_time_override || d.ignore_schedule || d.source === 'WALK_IN') &&
+      ctx.staff.role === 'SPECIALIST' &&
+      !ctx.isSuperAdmin
+    ) {
+      throw new TenantAuthError('Solo Recepción/Caja, Gerencia o Propietario puede autorizar excepciones de agenda o WALK_IN.', 403);
     }
 
     const storeId = await resolveOperationalStoreId(ctx, d.store_id || null);
     const startsAtIso = d.starts_at || new Date().toISOString();
 
-    const resData = await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
+    const resData = await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
+      if (ctx.staff.role === 'SPECIALIST' && !ctx.isSuperAdmin) {
+        if (!d.primary_resource_id || !ctx.staffProfileId) {
+          throw new TenantAuthError('Solo puedes agendar citas sobre tu propio perfil de especialista.', 403);
+        }
+        const ownRes = await client.query(
+          `SELECT id FROM appt_resources WHERE id = $1 AND staff_id = $2 AND is_active = true LIMIT 1`,
+          [d.primary_resource_id, ctx.staffProfileId]
+        );
+        if ((ownRes.rowCount || 0) === 0) {
+          throw new TenantAuthError('No autorizado para agendar citas en nombre de otro especialista.', 403);
+        }
+      }
       const actorId = await resolveAppointmentsActorId(client, ctx);
       const rpcRes = await client.query(
         `SELECT platform.rpc_appt_book_slot($1, $2::jsonb, $3) AS res`,
@@ -169,7 +206,13 @@ export async function POST(
             ...d,
             store_id: storeId,
             starts_at: startsAtIso,
-            ignore_schedule: d.source === 'WALK_IN' ? true : d.ignore_schedule,
+            idempotency_key: idempKey,
+            ignore_schedule:
+              ctx.staff.role === 'SPECIALIST' && !ctx.isSuperAdmin
+                ? false
+                : d.source === 'WALK_IN'
+                  ? true
+                  : d.ignore_schedule,
           }),
           actorId,
         ]
@@ -177,15 +220,18 @@ export async function POST(
       return rpcRes.rows[0].res;
     });
 
-    void broadcastTenantAppointmentEvent(ctx.tenant.slug, {
-      type: d.source === 'WALK_IN' ? 'CHECKED_IN' : 'BOOKING_CREATED',
-      bookingId: resData.booking?.id,
-      bookingCode: resData.booking?.booking_code,
-      status: resData.booking?.status,
-      storeId: resData.booking?.store_id,
-    });
+    const isIdempotent = Boolean(resData.idempotent);
+    if (!isIdempotent) {
+      scheduleTenantAppointmentBroadcast(ctx.tenant.slug, {
+        type: d.source === 'WALK_IN' ? 'CHECKED_IN' : 'BOOKING_CREATED',
+        bookingId: resData.booking?.id,
+        bookingCode: resData.booking?.booking_code,
+        status: resData.booking?.status,
+        storeId: resData.booking?.store_id,
+      });
+    }
 
-    return NextResponse.json(resData, { status: 201 });
+    return NextResponse.json({ ...resData, idempotent: isIdempotent }, { status: isIdempotent ? 200 : 201 });
   } catch (err) {
     return mapAppointmentSqlError(err);
   }

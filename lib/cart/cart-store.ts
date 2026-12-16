@@ -72,6 +72,22 @@ interface CartState {
   getTotalPrice: (tenantSlug?: string) => number;
 }
 
+/**
+ * PERF-05: Selector primitivo por producto para evitar re-renders globales de Catalogo
+ * al agregar o modificar otro producto (Zustand compara número primitivo vía Object.is).
+ */
+export function selectProductCartQuantity(productId: string) {
+  return (state: CartState): number => {
+    let total = 0;
+    for (const item of state.items) {
+      if (item.product_id === productId) {
+        total += item.quantity;
+      }
+    }
+    return total;
+  };
+}
+
 export const useCart = create<CartState>()(
   persist(
     (set, get) => ({
@@ -288,9 +304,11 @@ export const useCart = create<CartState>()(
     {
       name: 'marketos-cart',
       version: 2,
-      migrate: (persistedState: any, version: number) => {
-        const state = persistedState as any;
-        if (!state) return state;
+      migrate: (persistedState: unknown, version: number) => {
+        const state = (persistedState && typeof persistedState === 'object'
+          ? persistedState
+          : null) as Partial<CartState> | null;
+        if (!state) return persistedState;
 
         if (version < 2 || !state.tenantCarts) {
           const activeSlug = typeof window !== 'undefined' ? getCurrentTenantSlug() : 'default';

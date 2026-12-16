@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi } from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -19,9 +20,16 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    const sp = new URL(request.url).searchParams;
+    const page = Math.max(1, parseInt(sp.get('page') || '1', 10) || 1);
+    const limit = Math.min(200, Math.max(1, parseInt(sp.get('limit') || '100', 10) || 100));
+    const offset = (page - 1) * limit;
+
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const query = `
         SELECT 
           p.*,
@@ -34,33 +42,51 @@ export async function GET(
           r.total_base_primary,
           r.total_commissions_primary,
           r.total_deductions_primary,
-          (SELECT COUNT(*) FROM ${tenant.db_schema_name}.pay_run_lines rl WHERE rl.run_id = r.id) as employees_in_run
+          (SELECT COUNT(*) FROM ${tenant.db_schema_name}.pay_run_lines rl WHERE rl.run_id = r.id) as employees_in_run,
+          COUNT(*) OVER()::int AS _total_count
         FROM ${tenant.db_schema_name}.pay_periods p
         LEFT JOIN ${tenant.db_schema_name}.pay_runs r ON r.period_id = p.id
-        ORDER BY p.start_date DESC;
+        ORDER BY p.start_date DESC
+        LIMIT $1 OFFSET $2;
       `;
-      const res = await client.query(query);
+      const res = await client.query(query, [limit, offset]);
+      let total = Number(res.rows[0]?._total_count ?? 0);
+      if (page > 1 && res.rows.length === 0) {
+        const cnt = await client.query<{ total: number }>(
+          `SELECT COUNT(*)::int AS total FROM ${tenant.db_schema_name}.pay_periods`
+        );
+        total = Number(cnt.rows[0]?.total ?? 0);
+      }
 
       return NextResponse.json({
         success: true,
-        periods: res.rows.map((row) => ({
-          ...row,
-          total_net_primary: parseFloat(row.total_net_primary || '0'),
-          total_net_secondary: parseFloat(row.total_net_secondary || '0'),
-          total_base_primary: parseFloat(row.total_base_primary || '0'),
-          total_commissions_primary: parseFloat(row.total_commissions_primary || '0'),
-          total_deductions_primary: parseFloat(row.total_deductions_primary || '0'),
-          exchange_rate_snapshot: parseFloat(row.exchange_rate_snapshot || '1'),
-          employees_in_run: parseInt(row.employees_in_run || '0', 10),
-        })),
+        periods: res.rows.map((row) => {
+          const rest = { ...row };
+          delete rest._total_count;
+          return {
+            ...rest,
+            total_net_primary: parseFloat(row.total_net_primary || '0'),
+            total_net_secondary: parseFloat(row.total_net_secondary || '0'),
+            total_base_primary: parseFloat(row.total_base_primary || '0'),
+            total_commissions_primary: parseFloat(row.total_commissions_primary || '0'),
+            total_deductions_primary: parseFloat(row.total_deductions_primary || '0'),
+            exchange_rate_snapshot: parseFloat(row.exchange_rate_snapshot || '1'),
+            employees_in_run: parseInt(row.employees_in_run || '0', 10),
+          };
+        }),
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
       });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error in GET /payroll/periods:', error);
-    return NextResponse.json({ error: error.message || 'Error al listar períodos' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al listar períodos', {
+      defaultStatus: 500,
+      logLabel: '[payroll/periods GET]',
+    });
   }
 }
 
@@ -70,12 +96,14 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
     const body = await request.json();
     const validated = periodSchema.parse(body);
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const query = `
         INSERT INTO ${tenant.db_schema_name}.pay_periods (
           period_code, start_date, end_date, payment_frequency, status, notes
@@ -96,14 +124,10 @@ export async function POST(
       const res = await client.query(query, values);
       return NextResponse.json({ success: true, period: res.rows[0] }, { status: 201 });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.issues[0]?.message || 'Datos inválidos' }, { status: 400 });
-    }
-    console.error('Error in POST /payroll/periods:', error);
-    return NextResponse.json({ error: error.message || 'Error al crear período' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al crear período', {
+      defaultStatus: 500,
+      logLabel: '[payroll/periods POST]',
+    });
   }
 }

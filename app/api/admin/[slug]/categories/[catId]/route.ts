@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertGlobalStoreAccess,
+  assertValidUuid,
+  requireTenantStaffApi,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { isValidTenantPublicMediaUrl } from '@/lib/r2';
+import { invalidateTenantCache } from '@/lib/tenant';
 import { slugify } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
@@ -11,8 +18,33 @@ export async function PATCH(
 ) {
   try {
     const { slug, catId } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'inventory');
+    assertValidUuid(catId, 'ID de categoría');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    assertGlobalStoreAccess(ctx, 'gestión global de categorías');
+    const { tenant } = ctx;
     const body = await request.json();
+
+    let nextImageUrl: string | null | undefined;
+    if (body.restore !== true && body.image_url !== undefined) {
+      if (body.image_url === null) {
+        nextImageUrl = null;
+      } else if (typeof body.image_url !== 'string') {
+        return NextResponse.json({ error: 'image_url inválida' }, { status: 400 });
+      } else {
+        const trimmedUrl = body.image_url.trim();
+        if (trimmedUrl.length === 0) {
+          nextImageUrl = null;
+        } else {
+          if (!isValidTenantPublicMediaUrl(trimmedUrl, slug, ['categories', 'products', 'general'])) {
+            return NextResponse.json(
+              { error: 'La URL de imagen no es válida o no pertenece a este comercio' },
+              { status: 400 }
+            );
+          }
+          nextImageUrl = trimmedUrl;
+        }
+      }
+    }
 
     const updated = await withTenantDb(tenant.db_schema_name, null, async (client) => {
       // Soporte para restaurar categoría archivada (soft-deleted)
@@ -65,8 +97,8 @@ export async function PATCH(
         vals.push(Boolean(body.is_active));
         sets.push(`is_active = $${vals.length}`);
       }
-      if (body.image_url !== undefined) {
-        vals.push(body.image_url);
+      if (nextImageUrl !== undefined) {
+        vals.push(nextImageUrl);
         sets.push(`image_url = $${vals.length}`);
       }
 
@@ -84,6 +116,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'Categoría no encontrada' }, { status: 404 });
     }
 
+    invalidateTenantCache(slug, 'catalog');
     return NextResponse.json({ category: updated });
   } catch (error) {
     if (error instanceof TenantAuthError) {
@@ -100,7 +133,10 @@ export async function DELETE(
 ) {
   try {
     const { slug, catId } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'inventory');
+    assertValidUuid(catId, 'ID de categoría');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    assertGlobalStoreAccess(ctx, 'gestión global de categorías');
+    const { tenant } = ctx;
 
     const result = await withTenantDb(tenant.db_schema_name, null, async (client) => {
       // Eliminación lógica canónica (Soft-Delete)
@@ -120,6 +156,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Categoría no encontrada o ya archivada' }, { status: 404 });
     }
 
+    invalidateTenantCache(slug, 'catalog');
     return NextResponse.json({ success: true, softDeleted: true, deletedCategory: result });
   } catch (error) {
     if (error instanceof TenantAuthError) {

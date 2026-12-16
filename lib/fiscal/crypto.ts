@@ -1,10 +1,12 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 
 function deriveAesKey(): Buffer {
-  const secret =
-    process.env.EDI_CONFIG_SECRET ||
-    process.env.AUTH_SESSION_SECRET ||
-    'marketos-local-dev-edi-secret-do-not-use-prod';
+  const secret = (process.env.EDI_CONFIG_SECRET || process.env.AUTH_SESSION_SECRET || '').trim();
+  if (secret.length < 32) {
+    throw new Error(
+      'EDI_CONFIG_SECRET o AUTH_SESSION_SECRET (>= 32 caracteres) es obligatorio para cifrado EDI.'
+    );
+  }
   return createHash('sha256').update(secret).digest();
 }
 

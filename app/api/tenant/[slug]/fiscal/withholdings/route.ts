@@ -9,6 +9,11 @@ import {
 } from '@/lib/auth/tenant-guard';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
 import { tryAutoDispatchEntity } from '@/lib/fiscal/edi-dispatcher';
+import { scheduleAfterResponse } from '@/lib/realtime/server-broadcast';
+import { extractIdempotencyKey } from '@/lib/idempotency';
+import { isValidTenantScopedMediaRef } from '@/lib/r2';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -119,10 +124,10 @@ export async function GET(
       return NextResponse.json({ success: true, vouchers: res.rows });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error listando retenciones' }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error listando retenciones', {
+      defaultStatus: 500,
+      logLabel: '[fiscal/withholdings GET]',
+    });
   }
 }
 
@@ -133,24 +138,70 @@ export async function POST(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug);
-    if (
-      !ctx.isSuperAdmin &&
-      !hasPermission(ctx.staff.role, 'orders', ctx.staff.custom_permissions) &&
-      !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) &&
-      !hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions) &&
-      !hasPermission(ctx.staff.role, 'cxc', ctx.staff.custom_permissions)
-    ) {
-      throw new TenantAuthError('Sin permisos para registrar retenciones.', 403);
-    }
-
-    const parsed = createWithholdingSchema.safeParse(await request.json());
+    const rawBody = (await request.json()) as Record<string, unknown> | null;
+    const idempKey = extractIdempotencyKey(rawBody?.idempotency_key, request.headers);
+    const parsed = createWithholdingSchema.safeParse({
+      ...(rawBody || {}),
+      ...(idempKey ? { idempotency_key: idempKey } : {}),
+    });
     if (!parsed.success) {
       return NextResponse.json({ error: 'Datos inválidos', details: parsed.error.flatten() }, { status: 400 });
     }
     const schema = ctx.tenant.db_schema_name;
     const data = parsed.data;
+    if (
+      data.proof_r2_key &&
+      !isValidTenantScopedMediaRef(data.proof_r2_key, slug, [
+        'fiscal',
+        'proofs',
+        'payment-proofs',
+      ])
+    ) {
+      return NextResponse.json(
+        { error: 'proof_r2_key inválido o fuera del ámbito del comercio.' },
+        { status: 400 }
+      );
+    }
+    const hasFinance = ctx.isSuperAdmin || hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions);
+    const hasCxc = hasPermission(ctx.staff.role, 'cxc', ctx.staff.custom_permissions);
+    const allowed =
+      data.direction === 'OUTBOUND_PURCHASE' ? hasFinance : hasFinance || hasCxc;
 
+    if (!allowed) {
+      throw new TenantAuthError('Sin permisos para registrar comprobantes de retención fiscal.', 403);
+    }
+
+    const scope = await resolveAccessibleStoreScope(ctx);
     const out = await withTenantDb(schema, ctx.staffProfileId, async (client) => {
+      const docIds = Array.from(
+        new Set(
+          [data.document_id, ...(data.lines?.map((l) => l.document_id) || [])].filter(Boolean) as string[]
+        )
+      );
+      if (docIds.length > 0) {
+        const docsRes = await client.query<{ id: string; store_id: string }>(
+          `SELECT id, store_id FROM commercial_documents WHERE id = ANY($1::uuid[])`,
+          [docIds]
+        );
+        if ((docsRes.rowCount || 0) !== docIds.length) {
+          throw new TenantAuthError('Documento fiscal asociado no encontrado.', 404);
+        }
+        for (const doc of docsRes.rows) {
+          assertStoreInScope(scope, doc.store_id, 'documento fiscal');
+        }
+      }
+      if (data.shift_id) {
+        const shiftRes = await client.query<{ store_id: string }>(
+          `SELECT cr.store_id
+           FROM cash_shifts cs
+           JOIN cash_registers cr ON cr.id = cs.register_id
+           WHERE cs.id = $1 LIMIT 1`,
+          [data.shift_id]
+        );
+        if ((shiftRes.rowCount || 0) === 0) throw new TenantAuthError('Turno de caja no encontrado.', 404);
+        assertStoreInScope(scope, shiftRes.rows[0].store_id, 'turno de caja');
+      }
+
       const res = await client.query(`SELECT platform.rpc_core_record_withholding($1, $2::jsonb, $3) AS res`, [
         schema,
         JSON.stringify(data),
@@ -173,14 +224,20 @@ export async function POST(
     });
 
     if (out?.voucher?.id && out.voucher.edi_status === 'PENDING_SEND') {
-      await tryAutoDispatchEntity(schema, slug, 'WITHHOLDING_VOUCHER', out.voucher.id);
+      const voucherId = out.voucher.id;
+      scheduleAfterResponse(() =>
+        tryAutoDispatchEntity(schema, slug, 'WITHHOLDING_VOUCHER', voucherId).catch((err) => {
+          console.error('[fiscal/withholdings after EDI dispatch]', err);
+          return null;
+        })
+      );
     }
 
     return NextResponse.json(out, { status: 201 });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error registrando retención' }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error registrando retención', {
+      defaultStatus: 400,
+      logLabel: '[fiscal/withholdings POST]',
+    });
   }
 }

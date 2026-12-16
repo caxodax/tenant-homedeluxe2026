@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
 import { hasPermission } from '@/lib/auth/rbac';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { encryptEdiSecret, maskSecret } from '@/lib/fiscal/crypto';
 import { dispatchEdiById } from '@/lib/fiscal/edi-dispatcher';
+import { assertSafeExternalUrl } from '@/lib/security/safe-fetch';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
 import { z } from 'zod';
 
@@ -40,24 +42,23 @@ export async function GET(
     ) {
       throw new TenantAuthError('Sin permisos para consultar configuración EDI.', 403);
     }
+    assertGlobalStoreAccess(ctx, 'configuración EDI');
 
     return await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
-      const [cfgRes, queueRes] = await Promise.all([
-        client.query(
-          `SELECT id, provider_code, environment, base_url, api_token_masked,
-                  default_branch_code, extra_config, is_active, updated_at
-           FROM edi_provider_configs
-           ORDER BY updated_at DESC`
-        ),
-        client.query(
-          `SELECT id, entity_type, entity_id, provider_code, action, status, http_status,
-                  external_uuid, assigned_control_code, error_code, last_error, attempt_count,
-                  next_retry_at, certified_at, created_at
-           FROM edi_dispatches
-           ORDER BY created_at DESC
-           LIMIT 40`
-        ),
-      ]);
+      const cfgRes = await client.query(
+        `SELECT id, provider_code, environment, base_url, api_token_masked,
+                default_branch_code, extra_config, is_active, updated_at
+         FROM edi_provider_configs
+         ORDER BY updated_at DESC`
+      );
+      const queueRes = await client.query(
+        `SELECT id, entity_type, entity_id, provider_code, action, status, http_status,
+                external_uuid, assigned_control_code, error_code, last_error, attempt_count,
+                next_retry_at, certified_at, created_at
+         FROM edi_dispatches
+         ORDER BY created_at DESC
+         LIMIT 40`
+      );
       return NextResponse.json({
         success: true,
         configs: cfgRes.rows,
@@ -65,10 +66,10 @@ export async function GET(
       });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error listando config EDI' }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error listando config EDI', {
+      defaultStatus: 500,
+      logLabel: '[fiscal/edi-config GET]',
+    });
   }
 }
 
@@ -86,6 +87,7 @@ export async function POST(
     ) {
       throw new TenantAuthError('Sin permisos para configurar o despachar EDI.', 403);
     }
+    assertGlobalStoreAccess(ctx, 'configuración EDI');
 
     const parsed = ediPostSchema.safeParse(await request.json());
     if (!parsed.success) {
@@ -98,6 +100,8 @@ export async function POST(
       const res = await dispatchEdiById(schema, slug, data.dispatch_id);
       return NextResponse.json({ success: true, result: res });
     }
+
+    await assertSafeExternalUrl(data.base_url);
 
     return await withTenantDb(schema, ctx.staffProfileId, async (client) => {
       const existingRes = await client.query(
@@ -151,9 +155,9 @@ export async function POST(
       return NextResponse.json({ success: true, config: saved.rows[0] }, { status: 201 });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error EDI' }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error en configuración EDI', {
+      defaultStatus: 400,
+      logLabel: '[fiscal/edi-config POST]',
+    });
   }
 }

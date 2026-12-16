@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useState, useMemo, useEffect } from 'react';
-import { X, Check, Plus, Minus, Utensils, Sparkles, ChefHat } from 'lucide-react';
+import React, { useState, useMemo } from 'react';
+import { X, Check, Plus, Minus, Utensils, ChefHat } from 'lucide-react';
 import { ModalPortal } from '@/components/ui/modal-portal';
+import { getCurrencySymbol } from '@/lib/utils';
 
 export interface ProductVariant {
   id: string;
@@ -65,19 +66,28 @@ interface FoodProductCustomizerModalProps {
   onClose: () => void;
   onConfirm: (result: CustomizerResult) => void;
   primaryCurrency?: string;
+  secondaryCurrency?: string | null;
   exchangeRate?: number | null;
 }
 
-export function FoodProductCustomizerModal({
+export function FoodProductCustomizerModal(props: FoodProductCustomizerModalProps) {
+  if (!props.isOpen) return null;
+  return <FoodProductCustomizerModalInner key={props.product.id} {...props} />;
+}
+
+function FoodProductCustomizerModalInner({
   product,
   isOpen,
   onClose,
   onConfirm,
   primaryCurrency = 'USD',
+  secondaryCurrency = null,
   exchangeRate,
 }: FoodProductCustomizerModalProps) {
-  const currencySymbol = primaryCurrency === 'EUR' ? '€' : '$';
+  const currencySymbol = getCurrencySymbol(primaryCurrency);
   const effectiveRate = Number(exchangeRate || 0);
+  const hasSecondary = Boolean(secondaryCurrency && secondaryCurrency !== primaryCurrency && effectiveRate > 0);
+  const secondarySymbol = secondaryCurrency ? getCurrencySymbol(secondaryCurrency) : '';
   const basePrice = Number(product.price_usd || product.price_primary || 0);
 
   const variants = useMemo(() => product.variants || [], [product.variants]);
@@ -118,8 +128,6 @@ export function FoodProductCustomizerModal({
 
   // Selección de tamaño por defecto para matriz 2D
   const defaultSizeKey = useMemo(() => {
-    const grande = realSizes.find((s) => s.key.toUpperCase() === 'GRANDE');
-    if (grande) return grande.key;
     const marked = realSizes.find((s) => s.isDefault);
     if (marked) return marked.key;
     return realSizes[0]?.key || '';
@@ -129,7 +137,7 @@ export function FoodProductCustomizerModal({
     return realProteins[0]?.key || '';
   }, [realProteins]);
 
-  // Selección por defecto para variantes 1D (como Nachos con Queso vs Chilli, o Churros)
+  // Selección por defecto para variantes 1D
   const defaultVariantId = useMemo(() => {
     if (variants.length === 0) return '';
     const marked = variants.find((v) => Boolean(v.attributes?.is_default));
@@ -142,18 +150,6 @@ export function FoodProductCustomizerModal({
   const [selectedModifiers, setSelectedModifiers] = useState<Record<string, ModifierOption>>({});
   const [prepNotes, setPrepNotes] = useState<string>('');
   const [quantity, setQuantity] = useState<number>(1);
-
-  // Sincronizar defaults al abrir
-  useEffect(() => {
-    if (isOpen) {
-      setSelectedSize(defaultSizeKey);
-      setSelectedProtein(defaultProteinKey);
-      setSelectedVariantId(defaultVariantId);
-      setSelectedModifiers({});
-      setPrepNotes('');
-      setQuantity(1);
-    }
-  }, [isOpen, defaultSizeKey, defaultProteinKey, defaultVariantId]);
 
   // Encontrar la variante activa seleccionada
   const activeVariant = useMemo(() => {
@@ -195,7 +191,7 @@ export function FoodProductCustomizerModal({
   }, [basePrice, activeVariant, selectedModifiers]);
 
   const totalPrice = Math.round(unitPrice * quantity * 100) / 100;
-  const totalVes = effectiveRate > 0 ? (totalPrice * effectiveRate).toFixed(2) : null;
+  const totalSecondary = hasSecondary ? (totalPrice * effectiveRate).toFixed(2) : null;
 
   const toggleModifier = (group: ModifierGroup, option: ModifierOption) => {
     setSelectedModifiers((prev) => {
@@ -258,50 +254,31 @@ export function FoodProductCustomizerModal({
     onClose();
   };
 
-  if (!isOpen) return null;
-
-  // Detección de acompañantes incluidos (solo para Burritos y Bowls)
-  const isBurritoOrBowl =
-    (product.name || '').toLowerCase().includes('burrito') ||
-    (product.name || '').toLowerCase().includes('bowl') ||
-    (product.name || '').toLowerCase().includes('desnudo') ||
-    (product.description || '').toLowerCase().includes('tortilla') ||
-    (product.description || '').toLowerCase().includes('frijoles');
-
-  const includedItems = [
-    'Arroz blanco',
-    'Pico de gallo',
-    'Frijoles refritos',
-    'Full quesito',
-    'Totopos / Nachos',
-  ];
-
-  // Título contextual para variantes 1D
-  const getSingleVariantTitle = () => {
-    const n = (product.name || '').toLowerCase();
-    if (n.includes('nacho') || n.includes('totopo')) return 'Escoge tu Cobertura';
-    if (n.includes('churro') || n.includes('postre')) return 'Escoge tu Sabor';
-    return 'Escoge tu Opción';
-  };
+  // Título contextual para variantes 1D configurado en attributes si existe
+  const singleVariantTitle =
+    (variants[0]?.attributes?.option_group_label as string | undefined)?.trim() || 'Escoge tu Opción';
 
   return (
-    <ModalPortal isOpen={isOpen} onClose={onClose}>
-      <div
-        role="dialog"
-        aria-modal="true"
-        className="relative w-full sm:max-w-xl bg-white dark:bg-[#121214] sm:rounded-3xl rounded-t-3xl border border-slate-200 dark:border-zinc-800 shadow-2xl flex flex-col max-h-[90vh] overflow-hidden"
-      >
+    <ModalPortal
+      isOpen={isOpen}
+      onClose={onClose}
+      mobileSheet
+      ariaLabel={`Personalizar ${product.name}`}
+    >
+      <div className="relative w-full sm:max-w-xl bg-white dark:bg-[#121214] sm:rounded-3xl rounded-t-3xl rounded-b-none border border-slate-200 dark:border-zinc-800 shadow-2xl flex flex-col max-h-[90dvh] max-sm:!pb-0 overflow-hidden">
         {/* Header */}
-        <div className="relative px-6 pt-6 pb-4 border-b border-slate-100 dark:border-zinc-800/80 shrink-0">
+        <div className="relative px-6 pt-6 pb-4 pr-16 border-b border-slate-100 dark:border-zinc-800/80 shrink-0">
           <button
+            type="button"
             onClick={onClose}
-            className="absolute top-5 right-5 w-9 h-9 rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-white flex items-center justify-center transition cursor-pointer"
+            aria-label="Cerrar personalizador"
+            className="absolute top-4 right-4 w-11 h-11 sm:w-9 sm:h-9 rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-white flex items-center justify-center transition cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-orange-500/10 text-orange-600 dark:text-orange-400">
-              Personalizar Platillo
+              Personalizar Producto
             </span>
           </div>
           <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white mt-1">
@@ -316,7 +293,7 @@ export function FoodProductCustomizerModal({
 
         {/* Cuerpo Scrolleable */}
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
-          {/* CASO A: Matriz 2D (Tamaño x Proteína) - Burritos y Desnudo/Bowl */}
+          {/* Matriz 2D (Tamaño x Proteína) */}
           {is2DMatrix && (
             <>
               {/* 1. Selector de Tamaño (Porción) */}
@@ -331,7 +308,6 @@ export function FoodProductCustomizerModal({
                 <div className="grid grid-cols-2 gap-3">
                   {realSizes.map((s) => {
                     const isSelected = selectedSize === s.key;
-                    const isGrande = s.key.toUpperCase() === 'GRANDE';
                     return (
                       <button
                         key={s.key}
@@ -358,7 +334,7 @@ export function FoodProductCustomizerModal({
                           </div>
                         </div>
                         <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-1">
-                          {isGrande ? 'Porción generosa (Recomendado)' : 'Porción personal estándar'}
+                          {s.isDefault ? 'Opción sugerida' : 'Tamaño disponible'}
                         </p>
                       </button>
                     );
@@ -415,13 +391,13 @@ export function FoodProductCustomizerModal({
             </>
           )}
 
-          {/* CASO B: Variantes 1D (como Nachos con Queso vs Chilli, o Churros con Azúcar, Canela, Dulce de Leche) */}
+          {/* Variantes 1D configuradas en el producto */}
           {!is2DMatrix && variants.length > 0 && (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-300 flex items-center gap-1.5">
                   <Utensils className="w-3.5 h-3.5 text-orange-500" />
-                  {getSingleVariantTitle()}
+                  {singleVariantTitle}
                 </label>
                 <span className="text-[11px] font-medium text-slate-400">Requerido</span>
               </div>
@@ -472,28 +448,7 @@ export function FoodProductCustomizerModal({
             </div>
           )}
 
-          {/* Bloque Informativo: Acompañantes Incluidos (solo para Burritos y Bowls) */}
-          {isBurritoOrBowl && (
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-zinc-900/60 border border-slate-200/60 dark:border-zinc-800 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-zinc-300">
-                <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                Acompañantes Incluidos:
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {includedItems.map((item) => (
-                  <span
-                    key={item}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 border border-slate-200/80 dark:border-zinc-700 shadow-2xs"
-                  >
-                    <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                    {item}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Modificadores y Extras (Salsas, Bebidas Opcionales, Hazlo Combo) */}
+          {/* Modificadores y Extras configurados en BD */}
           {modifierGroups.map((group) => {
             const currentCount = group.options.filter((opt) => Boolean(selectedModifiers[opt.product_id])).length;
             const isGroupMaxReached = group.max_select > 0 && currentCount >= group.max_select;
@@ -576,32 +531,33 @@ export function FoodProductCustomizerModal({
             );
           })}
 
-          {/* Notas especiales para la cocina */}
+          {/* Notas especiales de preparación */}
           <div className="space-y-1.5">
             <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-zinc-300">
-              Notas especiales para cocina
+              Notas especiales
             </label>
             <input
               type="text"
-              placeholder="Ej. Salsa picante aparte, sin cebolla..."
+              placeholder="Ej. Sin cebolla o instrucciones especiales..."
               value={prepNotes}
               onChange={(e) => setPrepNotes(e.target.value)}
               maxLength={140}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/50 dark:bg-zinc-900 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-orange-500"
+              className="w-full min-h-11 sm:min-h-0 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/50 dark:bg-zinc-900 text-base sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-orange-500"
             />
           </div>
         </div>
 
         {/* Footer de Acción con Precio Dinámico */}
-        <div className="px-6 py-4 border-t border-slate-100 dark:border-zinc-800/80 bg-slate-50/80 dark:bg-zinc-900/80 shrink-0 flex items-center justify-between gap-4">
+        <div className="px-6 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-4 border-t border-slate-100 dark:border-zinc-800/80 bg-slate-50/80 dark:bg-zinc-900/80 shrink-0 flex items-center justify-between gap-4">
           {/* Selector de cantidad */}
           <div className="flex items-center gap-1.5 bg-white dark:bg-zinc-800 p-1 rounded-xl border border-slate-200 dark:border-zinc-700 shrink-0">
             <button
               type="button"
               onClick={() => setQuantity((q) => Math.max(1, q - 1))}
-              className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-zinc-700 text-slate-700 dark:text-zinc-200 flex items-center justify-center hover:bg-slate-200 transition cursor-pointer"
+              aria-label="Disminuir cantidad"
+              className="w-11 h-11 sm:w-9 sm:h-9 rounded-lg bg-slate-100 dark:bg-zinc-700 text-slate-700 dark:text-zinc-200 flex items-center justify-center hover:bg-slate-200 transition cursor-pointer"
             >
-              <Minus className="w-3.5 h-3.5" />
+              <Minus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
             </button>
             <span className="w-8 text-center font-mono font-bold text-sm text-slate-900 dark:text-white">
               {quantity}
@@ -609,9 +565,10 @@ export function FoodProductCustomizerModal({
             <button
               type="button"
               onClick={() => setQuantity((q) => q + 1)}
-              className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-zinc-700 text-slate-700 dark:text-zinc-200 flex items-center justify-center hover:bg-slate-200 transition cursor-pointer"
+              aria-label="Aumentar cantidad"
+              className="w-11 h-11 sm:w-9 sm:h-9 rounded-lg bg-slate-100 dark:bg-zinc-700 text-slate-700 dark:text-zinc-200 flex items-center justify-center hover:bg-slate-200 transition cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
             </button>
           </div>
 
@@ -641,9 +598,9 @@ export function FoodProductCustomizerModal({
             </span>
             <div className="text-right font-mono">
               <span>{currencySymbol}{totalPrice.toFixed(2)}</span>
-              {totalVes && effectiveRate > 0 && (
+              {totalSecondary && (
                 <span className="block text-[10px] font-normal opacity-80">
-                  Bs. {totalVes}
+                  {secondarySymbol} {totalSecondary}
                 </span>
               )}
             </div>

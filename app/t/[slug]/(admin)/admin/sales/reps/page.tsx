@@ -10,18 +10,13 @@ export default async function SalesRepsPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'staff', 'sales_team');
+  const { tenant, staff, activePlugins } = await requireTenantStaff(slug, 'staff', 'sales_team');
+  const isPluginActive = activePlugins.includes('sales_team');
 
-  const { reps, isPluginActive } = await withTenantDb(
+  const reps = await withTenantDb(
     tenant.db_schema_name,
     null,
     async (client) => {
-      // Verificar si sales_team o sales_commission está activo
-      const pRes = await client.query(`
-        SELECT 1 FROM platform.tenant_plugins 
-        WHERE tenant_id = $1 AND plugin_id IN ('sales_team', 'sales_commission') AND is_active = true
-      `, [tenant.id]);
-
       const repsRes = await client.query(`
         SELECT 
           sp.id,
@@ -49,10 +44,7 @@ export default async function SalesRepsPage({
         ORDER BY sp.full_name ASC
       `);
 
-      return {
-        isPluginActive: pRes.rows.length > 0,
-        reps: repsRes.rows,
-      };
+      return repsRes.rows;
     }
   );
 

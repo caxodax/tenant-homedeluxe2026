@@ -1,8 +1,7 @@
-import { PutObjectCommand } from '@aws-sdk/client-s3';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { assertValidTenantSchema, withTenantDb } from '@/lib/db';
-import { getR2Client, R2_BUCKET_NAME, resolveSafeLocalPath } from '@/lib/r2';
+import { putMediaObject, resolveSafeLocalPath } from '@/lib/r2';
 import { decryptEdiSecret } from './crypto';
 import { ublGenericAdapter } from './adapters/ubl-generic';
 import { ediRestGatewayAdapter } from './adapters/edi-rest-gateway';
@@ -17,29 +16,24 @@ export function registerEdiAdapter(adapter: EdiProviderAdapter): void {
   ADAPTER_REGISTRY[adapter.providerCode] = adapter;
 }
 
-async function storePrivateFiscalArtifact(
+export async function storePrivateFiscalArtifact(
   tenantSlug: string,
   filename: string,
   buf: Buffer,
   contentType: string
 ): Promise<string> {
-  const key = `${tenantSlug}/fiscal/${filename}`;
-  const s3 = getR2Client();
-  if (s3) {
-    try {
-      await s3.send(
-        new PutObjectCommand({
-          Bucket: R2_BUCKET_NAME,
-          Key: key,
-          Body: buf,
-          ContentType: contentType,
-          CacheControl: 'private, no-store',
-        })
-      );
-      return key;
-    } catch {
-      // fallback local
-    }
+  const normalizedSlug = tenantSlug.toLowerCase().trim();
+  const key = `${normalizedSlug}/fiscal/${filename}`;
+  const res = await putMediaObject({
+    tenantSlug: normalizedSlug,
+    folder: 'fiscal',
+    key,
+    body: buf,
+    contentType,
+    cacheControl: 'private, no-store',
+  });
+  if (res.stored) {
+    return key;
   }
   const localRoot = path.resolve(process.cwd(), '.private-media');
   const safePath = resolveSafeLocalPath(localRoot, key);
@@ -58,11 +52,33 @@ export async function dispatchEdiById(
   const safeSchema = assertValidTenantSchema(schema);
 
   const loaded = await withTenantDb(safeSchema, null, async (client) => {
-    const dRes = await client.query(`SELECT * FROM edi_dispatches WHERE id = $1 LIMIT 1`, [dispatchId]);
-    const dispatch = dRes.rows[0];
-    if (!dispatch) return null;
-    if (dispatch.status === 'ACCEPTED') {
-      return { alreadyAccepted: true as const, dispatch };
+    const claimedRes = await client.query(
+      `UPDATE edi_dispatches d
+       SET status = 'PROCESSING', updated_at = now()
+       WHERE d.id = $1
+         AND d.status IN ('QUEUED', 'ERROR_RETRYABLE')
+         AND EXISTS (
+           SELECT 1 FROM edi_provider_configs c
+           WHERE c.is_active = true AND c.provider_code = d.provider_code
+         )
+       RETURNING d.*`,
+      [dispatchId]
+    );
+    let dispatch = claimedRes.rows[0];
+    if (!dispatch) {
+      const dRes = await client.query(`SELECT * FROM edi_dispatches WHERE id = $1 LIMIT 1`, [dispatchId]);
+      dispatch = dRes.rows[0];
+      if (!dispatch) return null;
+      if (dispatch.status === 'ACCEPTED') {
+        return { terminal: true as const, status: 'ACCEPTED', dispatch };
+      }
+      if (dispatch.status === 'PROCESSING') {
+        return { inFlight: true as const, dispatch };
+      }
+      if (dispatch.status === 'REJECTED' || dispatch.status === 'ERROR_FATAL') {
+        return { terminal: true as const, status: dispatch.status as string, dispatch };
+      }
+      return { missingConfig: true as const, dispatch };
     }
 
     const cfgRes = await client.query(
@@ -106,12 +122,19 @@ export async function dispatchEdiById(
       payload = { header: hRes.rows[0], lines: lRes.rows };
     }
 
-    return { alreadyAccepted: false as const, missingConfig: false as const, dispatch, cfg, payload };
+    return { terminal: false as const, inFlight: false as const, missingConfig: false as const, dispatch, cfg, payload };
   });
 
   if (!loaded) throw new Error('Despacho EDI no encontrado');
-  if (loaded.alreadyAccepted) {
-    return { status: 'ACCEPTED', assignedControlCode: loaded.dispatch.assigned_control_code };
+  if (loaded.terminal) {
+    return {
+      status: loaded.status,
+      assignedControlCode: loaded.dispatch.assigned_control_code,
+      errorMessage: loaded.dispatch.last_error || null,
+    };
+  }
+  if (loaded.inFlight) {
+    return { status: 'PROCESSING', assignedControlCode: loaded.dispatch.assigned_control_code };
   }
   if (loaded.missingConfig) {
     return { status: loaded.dispatch.status, errorMessage: 'No hay proveedor EDI configurado/activo para esta serie.' };
@@ -120,17 +143,38 @@ export async function dispatchEdiById(
   const adapter = ADAPTER_REGISTRY[loaded.dispatch.provider_code] || ublGenericAdapter;
   const apiToken = decryptEdiSecret(loaded.cfg.api_token_encrypted);
 
-  const result = await adapter.submitDocument({
-    schema: safeSchema,
-    dispatchId,
-    entityType: loaded.dispatch.entity_type,
-    config: {
-      baseUrl: loaded.cfg.base_url,
-      apiToken,
-      extraConfig: loaded.cfg.extra_config || {},
-    },
-    universalPayload: loaded.payload,
-  });
+  const nextAttempt = Number(loaded.dispatch.attempt_count || 0) + 1;
+  let result;
+  try {
+    result = await adapter.submitDocument({
+      schema: safeSchema,
+      dispatchId,
+      entityType: loaded.dispatch.entity_type,
+      config: {
+        baseUrl: loaded.cfg.base_url,
+        apiToken,
+        extraConfig: loaded.cfg.extra_config || {},
+      },
+      universalPayload: loaded.payload,
+    });
+  } catch (adapterErr) {
+    const errMsg = adapterErr instanceof Error ? adapterErr.message : 'Error invocando proveedor EDI';
+    const isFatal = nextAttempt >= 5;
+    const delayMin = Math.min(60, Math.pow(2, nextAttempt));
+    await withTenantDb(safeSchema, null, async (client) => {
+      await client.query(
+        `UPDATE edi_dispatches
+         SET status = $1,
+             error_code = 'ADAPTER_EXCEPTION',
+             last_error = $2,
+             attempt_count = $3,
+             next_retry_at = CASE WHEN $1 = 'ERROR_FATAL' THEN NULL ELSE now() + ($4 || ' minutes')::interval END
+         WHERE id = $5`,
+        [isFatal ? 'ERROR_FATAL' : 'ERROR_RETRYABLE', errMsg, nextAttempt, String(delayMin), dispatchId]
+      );
+    });
+    throw adapterErr;
+  }
 
   let artifactKey: string | null = null;
   let pdfKey: string | null = null;
@@ -151,7 +195,6 @@ export async function dispatchEdiById(
     );
   }
 
-  const nextAttempt = Number(loaded.dispatch.attempt_count || 0) + 1;
   const targetTable =
     loaded.dispatch.entity_type === 'DOCUMENT'
       ? 'commercial_documents'

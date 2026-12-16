@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { pool } from '@/lib/db';
+import { pool, withTenantDb } from '@/lib/db';
+import { checkRateLimit, getTrustedClientIp, rateLimitExceededResponse } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -23,6 +24,14 @@ async function handleResolveZone(
 ) {
   try {
     const { slug } = await paramsPromise;
+    const rl = await checkRateLimit(
+      `pub-df-resolve:${slug.toLowerCase()}:${getTrustedClientIp(request.headers)}`,
+      60,
+      60_000
+    );
+    if (!rl.allowed) {
+      return rateLimitExceededResponse(rl.resetAt);
+    }
     let lat: number | null = null;
     let lng: number | null = null;
 
@@ -46,9 +55,18 @@ async function handleResolveZone(
       }
     }
 
-    if (lat === null || lng === null || isNaN(lat) || isNaN(lng)) {
+    if (
+      lat === null ||
+      lng === null ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
       return NextResponse.json(
-        { error: 'Coordenadas inválidas. Se requieren latitud y longitud numéricas.' },
+        { error: 'Coordenadas inválidas. Se requieren latitud y longitud numéricas en rango válido.' },
         { status: 400 }
       );
     }
@@ -77,20 +95,27 @@ async function handleResolveZone(
 
     const schema = tenantRes.rows[0].db_schema_name;
 
-    // Llamada a la RPC nativa en PostgreSQL (Haversine < 2ms)
-    const rpcRes = await pool.query(
-      `SELECT platform.rpc_df_resolve_zone($1, $2, $3) AS zone`,
-      [schema, lat, lng]
+    // Llamada a la RPC nativa en PostgreSQL (Haversine < 2ms) bajo sesión role_tenant_* scoped
+    const rpcRes = await withTenantDb(schema, null, (client) =>
+      client.query(`SELECT platform.rpc_df_resolve_zone($1, $2, $3) AS zone`, [schema, lat, lng])
     );
 
     const zone = rpcRes.rows[0]?.zone || null;
 
-    return NextResponse.json({
-      success: true,
-      found: zone !== null,
-      zone,
-      coordinates: { lat, lng },
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        found: zone !== null,
+        zone,
+        coordinates: { lat, lng },
+      },
+      {
+        headers: {
+          'Cache-Control':
+            request.method === 'GET' ? 'public, max-age=30, s-maxage=60' : 'private, no-store',
+        },
+      }
+    );
   } catch (error) {
     console.error('Error resolving delivery zone:', error);
     return NextResponse.json({ error: 'Error al resolver zona de delivery' }, { status: 500 });

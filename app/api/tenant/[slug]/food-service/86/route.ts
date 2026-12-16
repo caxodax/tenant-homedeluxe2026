@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { invalidateTenantCache } from '@/lib/tenant';
 import {
   getDaily86Products,
   toggleProduct86,
@@ -59,6 +60,7 @@ export async function POST(
       parsed.data.is_86,
       storeId
     );
+    invalidateTenantCache(slug, 'overlay', 'immediate', storeId);
 
     return NextResponse.json({ success: true, result });
   } catch (error) {

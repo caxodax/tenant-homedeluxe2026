@@ -1,11 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { assertValidTenantSchema, pool } from '@/lib/db';
+import { withTenantDb } from '@/lib/db';
 import { assertValidUuid, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
-import { broadcastTenantOrderEvent } from '@/lib/realtime/tenant-orders-channel';
-import {
-  updateKitchenStatus,
-  FsKitchenUpdateInputSchema,
-} from '@/lib/plugins/food-service';
+import { scheduleTenantKdsBroadcast, scheduleTenantOrderBroadcast } from '@/lib/realtime/server-broadcast';
+import { FsKitchenUpdateInputSchema } from '@/lib/plugins/food-service';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,21 +16,8 @@ export async function PATCH(
     const { tenant } = ctx;
     assertValidUuid(kitchenTicketId, 'ID de comanda');
     const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
-    const safeSchema = assertValidTenantSchema(tenant.db_schema_name);
-
-    const ticketCheck = await pool.query(
-      `SELECT store_id FROM "${safeSchema}".fs_kitchen_tickets WHERE id = $1 LIMIT 1`,
-      [kitchenTicketId]
-    );
-    if ((ticketCheck.rowCount || 0) === 0) {
-      return NextResponse.json({ error: 'Comanda no encontrada' }, { status: 404 });
-    }
-    if (scopedStoreId && ticketCheck.rows[0].store_id !== scopedStoreId) {
-      throw new TenantAuthError('No autorizado para actualizar comandas de otra sucursal', 403);
-    }
 
     const body = await request.json();
-
     const parsed = FsKitchenUpdateInputSchema.safeParse({
       ...body,
       kitchen_ticket_id: kitchenTicketId,
@@ -46,28 +30,42 @@ export async function PATCH(
       );
     }
 
-    const result = await updateKitchenStatus(
-      tenant.db_schema_name,
-      parsed.data.kitchen_ticket_id,
-      parsed.data.item_ids || null,
-      parsed.data.action
-    );
+    const { result, orderBroadcast, ticketStoreId, ticketOrderId } = await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      const ticketCheck = await client.query<{ store_id: string; order_id: string | null }>(
+        `SELECT store_id, order_id FROM fs_kitchen_tickets WHERE id = $1 FOR UPDATE`,
+        [kitchenTicketId]
+      );
+      if ((ticketCheck.rowCount || 0) === 0) {
+        throw new TenantAuthError('Comanda no encontrada', 404);
+      }
+      if (scopedStoreId && ticketCheck.rows[0].store_id !== scopedStoreId) {
+        throw new TenantAuthError('No autorizado para actualizar comandas de otra sucursal', 403);
+      }
 
-    // Sincronización milimétrica con el Core de Pedidos
-    try {
-      if (result?.status === 'READY') {
-        const safeSchema = assertValidTenantSchema(tenant.db_schema_name);
-        const orderUp = await pool.query(
-          `UPDATE "${safeSchema}".orders
+      const rpcRes = await client.query(
+        `SELECT platform.rpc_fs_kitchen_update($1, $2, $3, $4) AS result`,
+        [
+          tenant.db_schema_name,
+          parsed.data.kitchen_ticket_id,
+          parsed.data.item_ids || null,
+          parsed.data.action,
+        ]
+      );
+      const updResult = rpcRes.rows[0]?.result;
+
+      let broadcastPayload: Parameters<typeof scheduleTenantOrderBroadcast>[1] | null = null;
+      if (updResult?.status === 'READY' && ticketCheck.rows[0].order_id) {
+        const orderUp = await client.query(
+          `UPDATE orders
            SET status = 'READY_FOR_PICKUP', updated_at = now()
-           WHERE id = (SELECT order_id FROM "${safeSchema}".fs_kitchen_tickets WHERE id = $1)
+           WHERE id = $1
              AND status IN ('CONFIRMED', 'PREPARING')
            RETURNING id, order_number, total_primary, customer_name`,
-          [parsed.data.kitchen_ticket_id]
+          [ticketCheck.rows[0].order_id]
         );
         if ((orderUp.rowCount || 0) > 0) {
           const o = orderUp.rows[0];
-          await broadcastTenantOrderEvent(slug, {
+          broadcastPayload = {
             type: 'ORDER_UPDATED',
             orderId: o.id,
             orderNumber: String(o.order_number),
@@ -75,12 +73,28 @@ export async function PATCH(
             totalPrimary: Number(o.total_primary || 0),
             customerName: o.customer_name || undefined,
             source: 'ADMIN',
-          });
+          };
         }
       }
-    } catch (syncErr) {
-      console.error('Error sincronizando estado de orden desde KDS:', syncErr);
+
+      return {
+        result: updResult,
+        orderBroadcast: broadcastPayload,
+        ticketStoreId: ticketCheck.rows[0].store_id,
+        ticketOrderId: ticketCheck.rows[0].order_id,
+      };
+    });
+
+    if (orderBroadcast) {
+      scheduleTenantOrderBroadcast(slug, orderBroadcast);
     }
+    scheduleTenantKdsBroadcast(slug, {
+      type: 'TICKET_UPDATED',
+      ticketId: kitchenTicketId,
+      orderId: ticketOrderId || undefined,
+      storeId: ticketStoreId,
+      status: result?.status || undefined,
+    });
 
     return NextResponse.json({ success: true, result });
   } catch (error) {

@@ -4,6 +4,8 @@ import { NextResponse } from 'next/server';
 import { assertValidTenantSchema, pool } from '@/lib/db';
 import { hasPermission } from '@/lib/auth/rbac';
 import { TenantAuthError, type TenantStaffContext } from '@/lib/auth/tenant-guard';
+import { isSqlOrInternalErrorLeak } from '@/lib/security/http-sanitize';
+import { getTrustedClientIp } from '@/lib/rate-limit';
 import {
   normalizeAppointmentsConfig,
   type NormalizedAppointmentsConfig,
@@ -112,35 +114,49 @@ export function mapAppointmentSqlError(err: unknown): NextResponse {
 
   const pgCode = (err as { code?: string } | null)?.code;
   if (pgCode === 'P0001') {
-    return NextResponse.json({ error: msg }, { status: 400 });
+    const safeMsg = isSqlOrInternalErrorLeak(msg)
+      ? 'No se pudo procesar la solicitud de agenda.'
+      : msg;
+    return NextResponse.json({ error: safeMsg }, { status: 400 });
   }
 
   console.error('[Appointments API Error]:', err);
-  return NextResponse.json({ error: msg }, { status: 500 });
+  return NextResponse.json(
+    { error: 'Error interno procesando la solicitud de agenda.' },
+    { status: 500 }
+  );
 }
 
 export function canManageAppointmentsCatalog(ctx: TenantStaffContext): boolean {
   return (
     Boolean(ctx.isSuperAdmin) ||
     ctx.staff.role === 'OWNER' ||
-    ctx.staff.role === 'MANAGER' ||
     hasPermission(ctx.staff.role, 'settings', ctx.staff.custom_permissions)
   );
 }
 
 export function getRequestClientIp(req: NextRequest): string {
-  const fwd = req.headers.get('x-forwarded-for');
-  if (fwd) return fwd.split(',')[0].trim();
-  return req.headers.get('x-real-ip') || 'unknown';
+  return getTrustedClientIp(req.headers);
 }
 
-export function slugifyApptText(input: string): string {
-  const base = input
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 60);
-  return base || `item-${Date.now().toString(36)}`;
+/**
+ * Elimina cualquier metadato privado de cliente en respuestas públicas de /appointments/slots
+ * para impedir enumeración / oráculo de citas por cédula.
+ */
+export function stripPrivateSlotFields<T extends Record<string, unknown>>(payload: T): Record<string, unknown> {
+  if (!payload || typeof payload !== 'object') return payload;
+  const copy: Record<string, unknown> = { ...payload };
+  delete copy.has_active_specialty_booking;
+  delete copy.active_specialty_booking_code;
+
+  if (Array.isArray(copy.slots)) {
+    copy.slots = copy.slots.map((slot) => {
+      if (!slot || typeof slot !== 'object') return slot;
+      const sanitizedSlot = { ...(slot as Record<string, unknown>) };
+      delete sanitizedSlot.customer_conflict;
+      return sanitizedSlot;
+    });
+  }
+
+  return copy;
 }

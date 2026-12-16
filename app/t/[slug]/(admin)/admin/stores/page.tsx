@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { Store, Plus, CheckCircle2, MapPin, Phone, Star, Pencil, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { ModalPortal } from '@/components/ui/modal-portal';
 
 type StoreType = 'STORE' | 'WAREHOUSE_HUB' | 'DARK_STORE';
 
@@ -50,6 +51,10 @@ export default function StoresAdminPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
+  const defaultTz =
+    typeof Intl !== 'undefined'
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+      : 'UTC';
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<StoreRow | null>(null);
   const [form, setForm] = useState({
@@ -63,7 +68,7 @@ export default function StoresAdminPage() {
     is_public_pickup: true,
     parent_store_id: '',
     resupply_from_store_id: '',
-    timezone: 'America/Caracas',
+    timezone: defaultTz,
   });
 
   const loadStores = useCallback(async () => {
@@ -84,7 +89,13 @@ export default function StoresAdminPage() {
   }, [slug]);
 
   useEffect(() => {
-    loadStores();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadStores();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadStores]);
 
   const activeCount = stores.filter((s) => s.is_active).length;
@@ -104,7 +115,7 @@ export default function StoresAdminPage() {
       is_public_pickup: true,
       parent_store_id: '',
       resupply_from_store_id: '',
-      timezone: 'America/Caracas',
+      timezone: defaultTz,
     });
     setModalOpen(true);
   };
@@ -122,7 +133,7 @@ export default function StoresAdminPage() {
       is_public_pickup: s.store_type === 'WAREHOUSE_HUB' ? false : s.is_public_pickup !== false,
       parent_store_id: s.parent_store_id || '',
       resupply_from_store_id: s.resupply_from_store_id || '',
-      timezone: s.timezone || 'America/Caracas',
+      timezone: s.timezone || defaultTz,
     });
     setModalOpen(true);
   };
@@ -180,16 +191,16 @@ export default function StoresAdminPage() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <Store className="h-6 w-6 text-primary" />
+            <Store className="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
             Red de Tiendas y Sucursales
           </h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            Sedes activas: <span className="font-semibold text-foreground">{activeCount}</span> de{' '}
-            <span className="font-semibold text-foreground">{maxStores}</span> permitidas por tu plan.
+          <p className="text-sm text-stone-500 dark:text-zinc-400 mt-1">
+            Sedes activas: <span className="font-semibold text-stone-950 dark:text-white">{activeCount}</span> de{' '}
+            <span className="font-semibold text-stone-950 dark:text-white">{maxStores}</span> permitidas por tu plan.
           </p>
         </div>
 
-        <Button onClick={openCreate} disabled={quotaReached} className="gap-2">
+        <Button onClick={openCreate} disabled={quotaReached} className="min-h-11 sm:min-h-0 gap-2">
           <Plus className="h-4 w-4" />
           {quotaReached ? 'Límite de plan alcanzado' : 'Nueva Sucursal'}
         </Button>
@@ -211,7 +222,7 @@ export default function StoresAdminPage() {
               <div className="space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <span className="text-xs font-mono text-muted-foreground">{s.code}</span>
+                    <span className="text-xs font-mono text-stone-500 dark:text-zinc-400">{s.code}</span>
                     <h3 className="font-semibold text-lg leading-tight">{s.name}</h3>
                   </div>
                   {s.is_default ? (
@@ -219,13 +230,13 @@ export default function StoresAdminPage() {
                       <CheckCircle2 className="h-3.5 w-3.5" /> Principal
                     </span>
                   ) : (
-                    <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+                    <span className="inline-flex items-center rounded-full bg-stone-100 dark:bg-zinc-800 px-2.5 py-0.5 text-xs font-medium text-stone-500 dark:text-zinc-400">
                       {s.is_active ? 'Activa' : 'Inactiva'}
                     </span>
                   )}
                 </div>
 
-                <div className="text-sm text-muted-foreground space-y-1 pt-1">
+                <div className="text-sm text-stone-500 dark:text-zinc-400 space-y-1 pt-1">
                   <p className="flex items-start gap-2">
                     <MapPin className="h-4 w-4 shrink-0 mt-0.5" />
                     <span>{s.address}</span>
@@ -246,12 +257,12 @@ export default function StoresAdminPage() {
                       );
                     })()}
                     {s.store_type !== 'WAREHOUSE_HUB' && (
-                      <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px]">
+                      <span className="inline-flex items-center rounded-full bg-stone-100 dark:bg-zinc-800 px-2 py-0.5 text-[11px]">
                         {s.is_public_pickup !== false ? 'Pickup público' : 'Sin pickup'}
                       </span>
                     )}
                     {s.resupply_from_store_id && storeNameById[s.resupply_from_store_id] && (
-                      <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px]">
+                      <span className="inline-flex items-center rounded-full bg-stone-100 dark:bg-zinc-800 px-2 py-0.5 text-[11px]">
                         Pull: {storeNameById[s.resupply_from_store_id]}
                       </span>
                     )}
@@ -260,11 +271,11 @@ export default function StoresAdminPage() {
               </div>
 
               <div className="flex items-center justify-between pt-3 border-t gap-2">
-                <Button variant="outline" size="sm" onClick={() => openEdit(s)} className="gap-1.5">
+                <Button variant="outline" size="sm" onClick={() => openEdit(s)} className="min-h-11 sm:min-h-0 gap-1.5">
                   <Pencil className="h-3.5 w-3.5" /> Editar
                 </Button>
                 {!s.is_default && s.is_active && s.store_type !== 'WAREHOUSE_HUB' && (
-                  <Button variant="ghost" size="sm" onClick={() => handleSetDefault(s)} className="gap-1.5 text-xs">
+                  <Button variant="ghost" size="sm" onClick={() => handleSetDefault(s)} className="min-h-11 sm:min-h-0 gap-1.5 text-xs">
                     <Star className="h-3.5 w-3.5" /> Hacer Principal
                   </Button>
                 )}
@@ -275,13 +286,18 @@ export default function StoresAdminPage() {
       )}
 
       {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 text-stone-950 dark:text-zinc-100 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+        <ModalPortal
+          isOpen={modalOpen}
+          onClose={() => !saving && setModalOpen(false)}
+          closeOnBackdropClick={!saving}
+          closeOnEscape={!saving}
+        >
+          <div className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 text-stone-950 dark:text-zinc-100 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-2xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-semibold">
                 {editing ? 'Editar Sucursal' : 'Registrar Nueva Sucursal'}
               </h2>
-              <button onClick={() => setModalOpen(false)} className="text-muted-foreground hover:text-foreground">
+              <button type="button" onClick={() => setModalOpen(false)} aria-label="Cerrar modal de sucursal" className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center text-stone-500 dark:text-zinc-400 hover:text-stone-950 dark:hover:text-white cursor-pointer">
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -325,7 +341,7 @@ export default function StoresAdminPage() {
                   <Input
                     value={form.phone}
                     onChange={(e) => setForm({ ...form, phone: e.target.value })}
-                    placeholder="+58..."
+                    placeholder="+1 555 000 0000"
                   />
                 </div>
                 <div>
@@ -333,7 +349,7 @@ export default function StoresAdminPage() {
                   <Input
                     value={form.whatsapp_number}
                     onChange={(e) => setForm({ ...form, whatsapp_number: e.target.value })}
-                    placeholder="+58..."
+                    placeholder="+1 555 000 0000"
                   />
                 </div>
               </div>
@@ -351,7 +367,7 @@ export default function StoresAdminPage() {
                         is_public_pickup: nextType === 'STORE',
                       });
                     }}
-                    className="w-full h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+                    className="w-full min-h-11 sm:min-h-0 sm:h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-base sm:text-xs"
                   >
                     <option value="STORE">Tienda Pública (STORE)</option>
                     <option value="WAREHOUSE_HUB">Galpón / CEDIS (WAREHOUSE_HUB)</option>
@@ -359,13 +375,13 @@ export default function StoresAdminPage() {
                   </select>
                 </div>
                 <div className="flex items-end pb-1.5">
-                  <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                  <label className="min-h-11 sm:min-h-0 flex items-center gap-2 text-xs font-medium cursor-pointer">
                     <input
                       type="checkbox"
                       checked={form.store_type === 'WAREHOUSE_HUB' ? false : form.is_public_pickup}
                       disabled={form.store_type === 'WAREHOUSE_HUB'}
                       onChange={(e) => setForm({ ...form, is_public_pickup: e.target.checked })}
-                      className="rounded border-input"
+                      className="w-5 h-5 sm:w-4 sm:h-4 rounded border-stone-300 dark:border-zinc-700"
                     />
                     Permite Retiro Público (PICKUP)
                   </label>
@@ -379,7 +395,7 @@ export default function StoresAdminPage() {
                     <select
                       value={form.parent_store_id}
                       onChange={(e) => setForm({ ...form, parent_store_id: e.target.value })}
-                      className="w-full h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+                      className="w-full min-h-11 sm:min-h-0 sm:h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-base sm:text-xs"
                     >
                       <option value="">Ninguna (Independiente)</option>
                       {stores
@@ -394,7 +410,7 @@ export default function StoresAdminPage() {
                     <select
                       value={form.resupply_from_store_id}
                       onChange={(e) => setForm({ ...form, resupply_from_store_id: e.target.value })}
-                      className="w-full h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs"
+                      className="w-full min-h-11 sm:min-h-0 sm:h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-base sm:text-xs"
                     >
                       <option value="">Sin Pull automático</option>
                       {stores
@@ -408,25 +424,25 @@ export default function StoresAdminPage() {
               )}
 
               <div>
-                <label className="text-xs font-medium">RIF / Tax ID (Opcional)</label>
+                <label className="text-xs font-medium">ID Fiscal / Tax ID (Opcional)</label>
                 <Input
                   value={form.tax_id}
                   onChange={(e) => setForm({ ...form, tax_id: e.target.value })}
-                  placeholder="J-..."
+                  placeholder="Ej. TAX-123456"
                 />
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
-                <Button type="button" variant="outline" onClick={() => setModalOpen(false)}>
+                <Button type="button" variant="outline" onClick={() => setModalOpen(false)} className="min-h-11 sm:min-h-0">
                   Cancelar
                 </Button>
-                <Button type="submit" disabled={saving}>
+                <Button type="submit" disabled={saving} className="min-h-11 sm:min-h-0">
                   {saving ? 'Guardando...' : editing ? 'Actualizar' : 'Crear Sucursal'}
                 </Button>
               </div>
             </form>
           </div>
-        </div>
+        </ModalPortal>
       )}
     </div>
   );

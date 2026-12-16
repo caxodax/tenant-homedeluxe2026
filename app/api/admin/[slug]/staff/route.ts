@@ -1,9 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
-import { assertTenantPlanQuota, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertTenantPlanQuota,
+  getStaffAllowedStoreIds,
+  isGlobalStoreAccess,
+  requireTenantStaffApi,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
 import { hashPassword } from '@/lib/auth/session';
-import { STAFF_ROLES } from '@/lib/auth/rbac';
+import { ALL_TENANT_PERMISSIONS, STAFF_ROLES } from '@/lib/auth/rbac';
+import { assertStaffMutationAllowed } from '@/lib/security/rbac-policy';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -13,8 +21,8 @@ const createStaffSchema = z.object({
   email: z.string().trim().email('Correo electrónico inválido').toLowerCase(),
   phone: z.string().trim().max(30).optional().nullable(),
   role: z.enum(['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY', 'DELIVERY', 'WAITER', 'KITCHEN', 'SALES_REP', 'SPECIALIST']),
-  password: z.string().min(6, 'La contraseña debe tener al menos 6 caracteres').max(100),
-  custom_permissions: z.array(z.string()).optional().nullable(),
+  password: z.string().min(8, 'La contraseña debe tener al menos 8 caracteres').max(100),
+  custom_permissions: z.array(z.enum(ALL_TENANT_PERMISSIONS)).optional().nullable(),
   assigned_store_id: z.string().uuid().optional().nullable(),
   accessible_store_ids: z.array(z.string().uuid('ID de sucursal inválido')).optional().nullable(),
 });
@@ -25,8 +33,8 @@ const updateStaffSchema = z.object({
   phone: z.string().trim().max(30).optional().nullable(),
   role: z.enum(['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY', 'DELIVERY', 'WAITER', 'KITCHEN', 'SALES_REP', 'SPECIALIST']).optional(),
   is_active: z.boolean().optional(),
-  password: z.string().min(6).max(100).optional(),
-  custom_permissions: z.array(z.string()).optional().nullable(),
+  password: z.string().min(8, 'La contraseña debe tener al menos 8 caracteres').max(100).optional(),
+  custom_permissions: z.array(z.enum(ALL_TENANT_PERMISSIONS)).optional().nullable(),
   assigned_store_id: z.string().uuid().optional().nullable(),
   accessible_store_ids: z.array(z.string().uuid('ID de sucursal inválido')).optional().nullable(),
 });
@@ -44,17 +52,10 @@ async function assertTenantStoresExist(
 }
 
 function handleAuthOrError(err: unknown) {
-  if (err instanceof TenantAuthError) {
-    return NextResponse.json(
-      { error: err.message, ...(err.code ? { code: err.code } : {}) },
-      { status: err.statusCode }
-    );
-  }
-  console.error('Staff API error:', err);
-  return NextResponse.json(
-    { error: err instanceof Error ? err.message : 'Error interno del servidor' },
-    { status: 400 }
-  );
+  return safeApiErrorResponse(err, 'Error interno del servidor', {
+    defaultStatus: 400,
+    logLabel: '[admin/staff]',
+  });
 }
 
 export async function GET(
@@ -63,7 +64,10 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'staff');
+    const ctx = await requireTenantStaffApi(slug, 'staff');
+    const { tenant } = ctx;
+    const allowedIds = getStaffAllowedStoreIds(ctx);
+    const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
 
     const pluginsRes = await pool.query(
       `SELECT plugin_id FROM platform.tenant_plugins WHERE tenant_id = $1 AND is_active = true`,
@@ -72,27 +76,34 @@ export async function GET(
     const activePlugins = pluginsRes.rows.map((r: { plugin_id: string }) => r.plugin_id);
 
     const { staffList, stores } = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const [res, storesRes] = await Promise.all([
-        client.query(`
-          SELECT sp.id, sp.email, sp.full_name, sp.phone, sp.role, sp.is_active, sp.custom_permissions,
-                 sp.assigned_store_id, sp.accessible_store_ids, s.name AS assigned_store_name,
-                 (sp.auth_user_id IS NOT NULL) AS has_supabase_link,
-                 (sp.password_hash IS NOT NULL) AS has_password,
-                 sp.created_at, sp.updated_at
-          FROM staff_profiles sp
-          LEFT JOIN stores s ON s.id = sp.assigned_store_id
-          ORDER BY
-            CASE sp.role
-              WHEN 'OWNER' THEN 1
-              WHEN 'MANAGER' THEN 2
-              WHEN 'CASHIER' THEN 3
-              WHEN 'INVENTORY' THEN 4
-              ELSE 5
-            END,
-            sp.created_at ASC
-        `),
-        client.query(`SELECT id, name, code, store_type, is_default FROM stores WHERE is_active = true ORDER BY is_default DESC, name ASC`),
-      ]);
+      const staffFilter = !isGlobal
+        ? `WHERE (sp.assigned_store_id = ANY($1::uuid[]) OR COALESCE(sp.accessible_store_ids, '{}'::uuid[]) && $1::uuid[])`
+        : '';
+      const storeFilter = !isGlobal ? `AND id = ANY($1::uuid[])` : '';
+      const qParams = !isGlobal ? [allowedIds] : [];
+      const res = await client.query(`
+        SELECT sp.id, sp.email, sp.full_name, sp.phone, sp.role, sp.is_active, sp.custom_permissions,
+               sp.assigned_store_id, sp.accessible_store_ids, s.name AS assigned_store_name,
+               (sp.auth_user_id IS NOT NULL) AS has_supabase_link,
+               (sp.password_hash IS NOT NULL) AS has_password,
+               sp.created_at, sp.updated_at
+        FROM staff_profiles sp
+        LEFT JOIN stores s ON s.id = sp.assigned_store_id
+        ${staffFilter}
+        ORDER BY
+          CASE sp.role
+            WHEN 'OWNER' THEN 1
+            WHEN 'MANAGER' THEN 2
+            WHEN 'CASHIER' THEN 3
+            WHEN 'INVENTORY' THEN 4
+            ELSE 5
+          END,
+          sp.created_at ASC
+      `, qParams);
+      const storesRes = await client.query(
+        `SELECT id, name, code, store_type, is_default FROM stores WHERE is_active = true ${storeFilter} ORDER BY is_default DESC, name ASC`,
+        qParams
+      );
       return { staffList: res.rows, stores: storesRes.rows };
     });
 
@@ -113,7 +124,8 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff: actor } = await requireTenantStaffApi(slug, 'staff');
+    const ctx = await requireTenantStaffApi(slug, 'staff');
+    const { tenant, staff: actor } = ctx;
 
     const body = await request.json();
     const parsed = createStaffSchema.safeParse(body);
@@ -125,9 +137,42 @@ export async function POST(
     }
 
     const d = parsed.data;
-    const passwordHash = hashPassword(d.password);
+    const actorAllowedIds = getStaffAllowedStoreIds(ctx);
+    const actorIsGlobal = isGlobalStoreAccess(ctx, actorAllowedIds);
+    const passwordHash = await hashPassword(d.password);
 
     const created = await withTenantDb(tenant.db_schema_name, actor.id, async (client) => {
+      const normalizedAccessible =
+        Array.isArray(d.accessible_store_ids) && d.accessible_store_ids.length > 0
+          ? Array.from(new Set(d.accessible_store_ids))
+          : null;
+
+      let assignedStoreId = d.assigned_store_id || null;
+      if (!assignedStoreId && !['OWNER', 'MANAGER'].includes(d.role)) {
+        if (normalizedAccessible && normalizedAccessible.length > 0) {
+          assignedStoreId = normalizedAccessible[0];
+        } else if (!actorIsGlobal) {
+          assignedStoreId = actor.assigned_store_id || actorAllowedIds[0] || null;
+        } else {
+          const defStore = await client.query(`SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`);
+          assignedStoreId = defStore.rows[0]?.id || null;
+        }
+      }
+
+      assertStaffMutationAllowed(
+        { role: actor.role, isSuperAdmin: ctx.isSuperAdmin },
+        null,
+        d.role,
+        {
+          actorCustomPermissions: actor.custom_permissions,
+          actorIsGlobalStore: actorIsGlobal,
+          actorAllowedStoreIds: actorAllowedIds,
+          nextCustomPermissions: d.custom_permissions ?? null,
+          nextAssignedStoreId: assignedStoreId,
+          nextAccessibleStoreIds: normalizedAccessible,
+        }
+      );
+
       await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
 
       const exists = await client.query(
@@ -135,25 +180,10 @@ export async function POST(
         [d.email]
       );
       if ((exists.rowCount || 0) > 0) {
-        throw new Error(`Ya existe un miembro del equipo con el correo ${d.email}`);
+        throw new TenantAuthError(`Ya existe un miembro del equipo con el correo ${d.email}`, 409);
       }
 
-      const normalizedAccessible =
-        Array.isArray(d.accessible_store_ids) && d.accessible_store_ids.length > 0
-          ? Array.from(new Set(d.accessible_store_ids))
-          : null;
-
-      await assertTenantStoresExist(client, [d.assigned_store_id, ...(normalizedAccessible || [])]);
-
-      let assignedStoreId = d.assigned_store_id || null;
-      if (!assignedStoreId && !['OWNER', 'MANAGER'].includes(d.role)) {
-        if (normalizedAccessible && normalizedAccessible.length > 0) {
-          assignedStoreId = normalizedAccessible[0];
-        } else {
-          const defStore = await client.query(`SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`);
-          assignedStoreId = defStore.rows[0]?.id || null;
-        }
-      }
+      await assertTenantStoresExist(client, [assignedStoreId, ...(normalizedAccessible || [])]);
 
       const ins = await client.query(
         `INSERT INTO staff_profiles (email, full_name, phone, role, password_hash, is_active, custom_permissions, assigned_store_id, accessible_store_ids)
@@ -208,7 +238,8 @@ export async function PATCH(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff: actor } = await requireTenantStaffApi(slug, 'staff');
+    const ctx = await requireTenantStaffApi(slug, 'staff');
+    const { tenant, staff: actor } = ctx;
 
     const body = await request.json();
     const parsed = updateStaffSchema.safeParse(body);
@@ -220,20 +251,62 @@ export async function PATCH(
     }
 
     const d = parsed.data;
-    const newPasswordHash = d.password ? hashPassword(d.password) : null;
+    const actorAllowedIds = getStaffAllowedStoreIds(ctx);
+    const actorIsGlobal = isGlobalStoreAccess(ctx, actorAllowedIds);
+    const newPasswordHash = d.password ? await hashPassword(d.password) : null;
 
     const updated = await withTenantDb(tenant.db_schema_name, actor.id, async (client) => {
       const curRes = await client.query(
-        `SELECT id, email, full_name, phone, role, is_active FROM staff_profiles WHERE id = $1 LIMIT 1 FOR UPDATE`,
+        `SELECT id, email, full_name, phone, role, is_active, custom_permissions, assigned_store_id, accessible_store_ids
+         FROM staff_profiles WHERE id = $1 LIMIT 1 FOR UPDATE`,
         [d.id]
       );
       if ((curRes.rowCount || 0) === 0) {
-        throw new Error('Miembro de staff no encontrado');
+        throw new TenantAuthError('Miembro de staff no encontrado', 404);
       }
       const prev = curRes.rows[0];
 
-      // Impedir dejar el comercio sin ningún OWNER activo
+      const hasAccessibleUpdate = d.accessible_store_ids !== undefined;
+      const normalizedAccessible =
+        hasAccessibleUpdate && Array.isArray(d.accessible_store_ids) && d.accessible_store_ids.length > 0
+          ? Array.from(new Set(d.accessible_store_ids))
+          : null;
+
       const nextRole = d.role ?? prev.role;
+      const nextCustomPermissions =
+        d.custom_permissions !== undefined
+          ? (d.custom_permissions ?? null)
+          : (prev.custom_permissions as string[] | null);
+      const nextAssignedStoreId =
+        d.assigned_store_id !== undefined
+          ? (d.assigned_store_id ?? null)
+          : (prev.assigned_store_id as string | null);
+      const nextAccessibleStoreIds = hasAccessibleUpdate
+        ? normalizedAccessible
+        : (prev.accessible_store_ids as string[] | null);
+
+      assertStaffMutationAllowed(
+        { role: actor.role, isSuperAdmin: ctx.isSuperAdmin },
+        prev.role,
+        nextRole,
+        {
+          isSelf: d.id === actor.id,
+          hasRoleChange: d.role !== undefined && d.role !== prev.role,
+          hasCustomPermissionsUpdate: d.custom_permissions !== undefined,
+          hasAssignedStoreUpdate: d.assigned_store_id !== undefined,
+          hasAccessibleStoresUpdate: hasAccessibleUpdate,
+          actorCustomPermissions: actor.custom_permissions,
+          actorIsGlobalStore: actorIsGlobal,
+          actorAllowedStoreIds: actorAllowedIds,
+          targetPrevAssignedStoreId: prev.assigned_store_id as string | null,
+          targetPrevAccessibleStoreIds: prev.accessible_store_ids as string[] | null,
+          nextCustomPermissions,
+          nextAssignedStoreId,
+          nextAccessibleStoreIds,
+        }
+      );
+
+      // Impedir dejar el comercio sin ningún OWNER activo
       const nextActive = d.is_active ?? prev.is_active;
       if (!prev.is_active && nextActive) {
         await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
@@ -244,15 +317,12 @@ export async function PATCH(
           [d.id]
         );
         if ((ownersRes.rows[0]?.cnt || 0) === 0) {
-          throw new Error('Debe permanecer al menos un Propietario (OWNER) activo en el comercio.');
+          throw new TenantAuthError(
+            'Debe permanecer al menos un Propietario (OWNER) activo en el comercio.',
+            400
+          );
         }
       }
-
-      const hasAccessibleUpdate = d.accessible_store_ids !== undefined;
-      const normalizedAccessible =
-        hasAccessibleUpdate && Array.isArray(d.accessible_store_ids) && d.accessible_store_ids.length > 0
-          ? Array.from(new Set(d.accessible_store_ids))
-          : null;
 
       await assertTenantStoresExist(client, [d.assigned_store_id, ...(normalizedAccessible || [])]);
 
@@ -263,6 +333,7 @@ export async function PATCH(
              role = COALESCE($3, role),
              is_active = COALESCE($4, is_active),
              password_hash = COALESCE($5, password_hash),
+             token_version = CASE WHEN ($5::text IS NOT NULL OR $4::boolean IS FALSE) THEN token_version + 1 ELSE token_version END,
              custom_permissions = CASE WHEN $6::boolean THEN $7 ELSE custom_permissions END,
              assigned_store_id = CASE WHEN $8::boolean THEN $9 ELSE assigned_store_id END,
              accessible_store_ids = CASE WHEN $10::boolean THEN $11::uuid[] ELSE accessible_store_ids END,

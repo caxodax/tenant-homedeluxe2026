@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { PackageCheck, AlertTriangle, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { ModalPortal } from '@/components/ui/modal-portal';
 
 export interface ReceiveModalTransferItem {
   id: string;
@@ -133,19 +134,24 @@ export function TransferReceiveModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 text-stone-950 dark:text-zinc-100 rounded-2xl w-full max-w-2xl p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+    <ModalPortal
+      isOpen={true}
+      onClose={() => !submitting && onClose()}
+      closeOnBackdropClick={!submitting}
+      closeOnEscape={!submitting}
+    >
+      <div className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 text-stone-950 dark:text-zinc-100 rounded-2xl w-full max-w-2xl p-6 space-y-4 shadow-2xl max-h-[90dvh] overflow-y-auto">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold flex items-center gap-2">
               <PackageCheck className="h-5 w-5 text-emerald-600" />
               Confirmar Recepción — {transfer.transfer_number}
             </h2>
-            <p className="text-xs text-muted-foreground mt-0.5">
+            <p className="text-xs text-stone-500 dark:text-zinc-400 mt-0.5">
               {transfer.origin_store_name} → {transfer.destination_store_name}
             </p>
           </div>
-          <button type="button" onClick={onClose} className="text-muted-foreground hover:text-foreground">
+          <button type="button" onClick={onClose} aria-label="Cerrar recepción de traslado" className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center text-stone-500 dark:text-zinc-400 hover:text-stone-950 dark:hover:text-white cursor-pointer">
             <X className="h-5 w-5" />
           </button>
         </div>
@@ -162,13 +168,13 @@ export function TransferReceiveModal({
                       <p className="text-sm font-medium">
                         {it.product_name} {it.variant_name ? `(${it.variant_name})` : ''}
                       </p>
-                      <p className="text-xs text-muted-foreground">
+                      <p className="text-xs text-stone-500 dark:text-zinc-400">
                         Despachado: <strong>{st.dispatched}</strong> und
                         {Number(it.unit_cost_primary || 0) > 0 && ` · Costo: $${Number(it.unit_cost_primary).toFixed(2)}/und`}
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
-                      <label className="text-xs text-muted-foreground">Recibido:</label>
+                      <label className="text-xs text-stone-500 dark:text-zinc-400">Recibido:</label>
                       <Input
                         type="number"
                         min={0}
@@ -195,7 +201,7 @@ export function TransferReceiveModal({
                               discrepancy_resolution: e.target.value as 'SHRINKAGE' | 'BACKORDER',
                             })
                           }
-                          className="h-8 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-xs font-medium"
+                          className="h-8 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-base sm:text-xs font-medium"
                         >
                           <option value="BACKORDER">Backorder (Pendiente por enviar)</option>
                           <option value="SHRINKAGE">Merma en Ruta (Pérdida / Avería)</option>
@@ -206,7 +212,7 @@ export function TransferReceiveModal({
                         placeholder="Motivo obligatorio del faltante (ej. caja dañada en transporte)"
                         value={st.discrepancy_reason}
                         onChange={(e) => updateLine(it.id, { discrepancy_reason: e.target.value })}
-                        className="h-8 text-xs bg-white dark:bg-zinc-900 border-stone-300 dark:border-zinc-700"
+                        className="h-8 sm:text-xs bg-white dark:bg-zinc-900 border-stone-300 dark:border-zinc-700"
                       />
                     </div>
                   )}
@@ -226,6 +232,6 @@ export function TransferReceiveModal({
           </div>
         </form>
       </div>
-    </div>
+    </ModalPortal>
   );
 }

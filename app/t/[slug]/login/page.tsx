@@ -1,8 +1,9 @@
-import { notFound } from 'next/navigation';
-import { pool, withTenantDb } from '@/lib/db';
+import { notFound, redirect } from 'next/navigation';
 import { LoginCard } from '@/components/auth/login-card';
 import type { Metadata } from 'next';
-import { getCachedTenantShell } from '@/lib/tenant';
+import { getCachedTenantShell, getTenantRecordRaw } from '@/lib/tenant';
+import { resolveTenantContext } from '@/lib/auth/tenant-guard';
+import { sanitizeNextPath } from '@/lib/auth/safe-redirect';
 
 export async function generateMetadata({
   params,
@@ -33,35 +34,52 @@ export async function generateMetadata({
 
 export default async function TenantLoginPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ slug: string }>;
+  searchParams?: Promise<{ next?: string }>;
 }) {
   const { slug } = await params;
+  const sp = searchParams ? await searchParams : {};
   const normalizedSlug = slug.toLowerCase().trim();
+  const tenant = await getTenantRecordRaw(normalizedSlug);
 
-  const tRes = await pool.query(
-    `SELECT name, slug, db_schema_name, status FROM platform.tenants WHERE slug = $1 LIMIT 1`,
-    [normalizedSlug]
-  );
-
-  if ((tRes.rowCount || 0) === 0) {
+  if (!tenant) {
     notFound();
   }
 
-  const tenant = tRes.rows[0];
-  const settings = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-    const r = await client.query(
-      `SELECT business_name, logo_url, primary_color FROM settings WHERE key = 'general' LIMIT 1`
+  if (tenant.status !== 'active' && tenant.status !== 'trial') {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-gray-950 text-white p-6">
+        <div className="max-w-md w-full rounded-2xl border border-white/10 bg-gray-900/80 p-8 text-center space-y-3">
+          <h1 className="text-xl font-semibold">Comercio temporalmente suspendido</h1>
+          <p className="text-sm text-gray-400">
+            El acceso administrativo para este comercio se encuentra deshabilitado en este momento.
+          </p>
+        </div>
+      </div>
     );
-    return r.rows[0] ?? null;
-  });
+  }
+
+  const nextPath = sanitizeNextPath(
+    sp.next,
+    `/t/${normalizedSlug}/admin`,
+    `/t/${normalizedSlug}/`
+  );
+  const authRes = await resolveTenantContext(normalizedSlug);
+  if (authRes.ok) {
+    redirect(nextPath);
+  }
+
+  const shell = await getCachedTenantShell(normalizedSlug);
 
   return (
     <LoginCard
       slug={tenant.slug}
-      businessName={settings?.business_name || tenant.name}
-      logoUrl={settings?.logo_url || null}
-      primaryColor={settings?.primary_color || '#18181b'}
+      businessName={shell?.settings.business_name || tenant.name}
+      logoUrl={shell?.settings.logo_url || null}
+      primaryColor={shell?.settings.primary_color || '#18181b'}
+      nextPath={nextPath}
     />
   );
 }

@@ -47,6 +47,7 @@ export const FsOpenTableInputSchema = z.object({
   staff_id: z.string().uuid().optional().nullable(),
   covers: z.number().int().min(1).default(1),
   notes: z.string().max(300).optional().nullable(),
+  idempotency_key: z.string().uuid().optional().nullable(),
 });
 export type FsOpenTableInput = z.infer<typeof FsOpenTableInputSchema>;
 
@@ -85,6 +86,7 @@ export const FsPayTableInputSchema = z.object({
   staff_id: z.string().uuid().optional().nullable(),
   reference_number: z.string().max(60).optional().nullable(),
   mark_pending: z.boolean().optional().default(false),
+  idempotency_key: z.string().uuid().optional().nullable(),
 });
 export type FsPayTableInput = z.infer<typeof FsPayTableInputSchema>;
 
@@ -315,11 +317,12 @@ export function calculateTipOrServiceCharge(
 export function getKdsTimeStatus(
   firedAt: string | Date | null,
   warnMinutes = 12,
-  endedAt: string | Date | null = null
+  endedAt: string | Date | null = null,
+  nowMs: number = Date.now()
 ): { elapsedMinutes: number; level: 'NORMAL' | 'WARN' | 'DANGER' } {
   if (!firedAt) return { elapsedMinutes: 0, level: 'NORMAL' };
   const firedTime = new Date(firedAt).getTime();
-  const endTime = endedAt ? new Date(endedAt).getTime() : Date.now();
+  const endTime = endedAt ? new Date(endedAt).getTime() : nowMs;
   const elapsedMinutes = Math.max(0, Math.floor((endTime - firedTime) / 60000));
 
   if (elapsedMinutes >= warnMinutes * 1.5) {
@@ -329,4 +332,49 @@ export function getKdsTimeStatus(
     return { elapsedMinutes, level: 'WARN' };
   }
   return { elapsedMinutes, level: 'NORMAL' };
+}
+
+/**
+ * Resuelve el nombre exacto del esquema PostgreSQL para suscripciones Realtime KDS
+ * (soportando slugs con guiones como `mi-cafe` -> `tenant_mi_cafe`).
+ */
+export function resolveKdsRealtimeSchema(
+  dbSchemaName: string | null | undefined,
+  slug: string
+): string {
+  const trimmed = dbSchemaName?.trim() || '';
+  if (/^tenant_[a-z0-9_]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  const normalizedSlug = slug
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `tenant_${normalizedSlug}`;
+}
+
+/**
+ * Crea un invocador con debounce para agrupar ráfagas de eventos Realtime en 1 refetch.
+ */
+export function createDebouncedInvoker(
+  fn: () => void,
+  delayMs = 450
+): { trigger: () => void; cancel: () => void } {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return {
+    trigger: () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn();
+      }, delayMs);
+    },
+    cancel: () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
 }

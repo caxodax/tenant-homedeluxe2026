@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
 import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { extractIdempotencyKey } from '@/lib/idempotency';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -14,6 +16,7 @@ const quarantineSchema = z.object({
   direction: z.enum(['TO_QUARANTINE', 'RELEASE_TO_SELLABLE']),
   notes: z.string().trim().min(2, 'Indica un motivo para mover a/desde cuarentena').max(300),
   batch_id: z.string().uuid().optional().nullable(),
+  idempotency_key: z.string().trim().max(120).optional().nullable(),
 });
 
 export async function POST(
@@ -24,7 +27,11 @@ export async function POST(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'inventory');
     const body = await request.json();
-    const parsed = quarantineSchema.safeParse(body);
+    const idempKey = extractIdempotencyKey(body?.idempotency_key, request.headers);
+    const parsed = quarantineSchema.safeParse({
+      ...body,
+      idempotency_key: idempKey ?? body?.idempotency_key,
+    });
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -42,7 +49,7 @@ export async function POST(
     const out = await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const res = await client.query(
         `SELECT platform.rpc_core_toggle_quarantine(
-           $1::text, $2::uuid, $3::uuid, $4::uuid, $5::numeric, $6::text, $7::text, $8::uuid, $9::uuid
+           $1::text, $2::uuid, $3::uuid, $4::uuid, $5::numeric, $6::text, $7::text, $8::uuid, $9::uuid, $10::text
          ) AS res`,
         [
           ctx.tenant.db_schema_name,
@@ -54,22 +61,22 @@ export async function POST(
           d.notes,
           ctx.staffProfileId,
           d.batch_id || null,
+          d.idempotency_key ?? idempKey ?? null,
         ]
       );
       const result = res.rows[0]?.res;
       if (!result?.success) {
-        throw new Error(result?.error || 'No se pudo actualizar cuarentena');
+        throw new TenantAuthError(result?.error || 'No se pudo actualizar cuarentena', 400);
       }
       return result;
     });
 
-    invalidateTenantCache(slug, 'catalog');
+    invalidateTenantCache(slug, 'overlay', 'immediate', storeId);
     return NextResponse.json(out);
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    const message = err instanceof Error ? err.message : 'Error moviendo stock de cuarentena';
-    return NextResponse.json({ error: message }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error moviendo stock de cuarentena', {
+      defaultStatus: 400,
+      logLabel: '[inventory/quarantine POST]',
+    });
   }
 }

@@ -122,7 +122,7 @@ export function PagoMovilCard({
               onClick={() => handleCopy(cleanPhone, 'phone')}
               title="Copiar número para la app bancaria (solo dígitos)"
               className={cn(
-                'px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
+                'min-h-11 sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
                 copiedField === 'phone'
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'bg-white dark:bg-zinc-800 hover:bg-lime-500 hover:text-black text-slate-700 dark:text-zinc-200 border border-slate-300 dark:border-zinc-700'
@@ -159,7 +159,7 @@ export function PagoMovilCard({
               onClick={() => handleCopy(cleanIdDoc, 'id_doc')}
               title="Copiar documento limpio para la app bancaria"
               className={cn(
-                'px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
+                'min-h-11 sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
                 copiedField === 'id_doc'
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'bg-white dark:bg-zinc-800 hover:bg-lime-500 hover:text-black text-slate-700 dark:text-zinc-200 border border-slate-300 dark:border-zinc-700'
@@ -195,7 +195,7 @@ export function PagoMovilCard({
               type="button"
               onClick={() => handleCopy(resolved.beneficiary.trim(), 'beneficiary')}
               className={cn(
-                'px-2 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0 opacity-80 hover:opacity-100',
+                'min-h-11 min-w-11 sm:min-h-0 sm:min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0 opacity-80 hover:opacity-100',
                 copiedField === 'beneficiary' ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'
               )}
               title="Copiar titular"
@@ -214,7 +214,7 @@ export function PagoMovilCard({
               Monto Exacto a Transferir
             </span>
             <span className="text-base sm:text-lg font-black font-mono text-slate-950 dark:text-white truncate block">
-              Bs. {amountBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              Bs. {amountBs.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
             {exchangeRate && exchangeRate > 0 && (
               <span className="text-[10px] text-slate-600 dark:text-zinc-400 font-mono block">
@@ -226,7 +226,7 @@ export function PagoMovilCard({
             type="button"
             onClick={() => handleCopy(amountBs.toFixed(2), 'amount')}
             className={cn(
-              'px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-xs',
+              'min-h-11 sm:min-h-0 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-xs',
               copiedField === 'amount'
                 ? 'bg-emerald-600 text-white'
                 : 'bg-lime-500 hover:bg-lime-400 text-black font-extrabold'

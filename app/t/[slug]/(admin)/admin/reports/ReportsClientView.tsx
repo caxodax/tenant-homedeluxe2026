@@ -8,6 +8,9 @@ import {
   Download, Filter, Bike, UserCheck, Tag, ShieldAlert,
 } from 'lucide-react';
 import { SalesChart, type TrendItem } from '../components/sales-chart';
+import { buildCustomRangeUrl } from '@/lib/reports/chart-currency';
+import { formatIsoDateInTimeZone } from '@/lib/reports/date-range';
+import { writeClientAdminStoreCookie } from '@/lib/admin/admin-shell-logic';
 import { toast } from 'sonner';
 
 const CHANNEL_LABELS: Record<string, string> = {
@@ -17,23 +20,10 @@ const CHANNEL_LABELS: Record<string, string> = {
   DELIVERY: 'Vitrina Web (Delivery)',
 };
 
-export interface ExportOrderItem {
-  order_number: string;
-  created_at: string;
-  customer_name: string;
-  customer_phone: string;
-  channel: string;
-  total_primary: number;
-  total_secondary: number;
-  discount_primary?: number;
-  exchange_rate_applied: number;
-  status: string;
-  payment_method: string;
-}
-
 export interface ReportDataPayload {
   primaryCurrency: string;
   secondaryCurrency?: string | null;
+  timeZone?: string;
   summary: {
     total_orders: number;
     total_revenue_primary: number;
@@ -74,7 +64,6 @@ export interface ReportDataPayload {
   activeFrom?: string;
   activeTo?: string;
   rangeLabel: string;
-  exportOrders: ExportOrderItem[];
   tenantSlug: string;
   businessName: string;
   stores?: Array<{ id: string; name: string }>;
@@ -129,12 +118,6 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
     return pri;
   };
 
-  const trendData: TrendItem[] = data.trend.map((t) => ({
-    day: t.day,
-    revenue: isSec ? t.revenue * rate : t.revenue,
-    orders: t.orders,
-  }));
-
   function handlePresetChange(newPreset: string) {
     setSelectedPreset(newPreset);
     if (newPreset !== 'custom') {
@@ -144,7 +127,9 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
   }
 
   function handleStoreFilterChange(nextStoreId: string) {
-    const storeQuery = nextStoreId && nextStoreId !== 'ALL' ? `&store_id=${nextStoreId}` : '&store_id=ALL';
+    const normalized = nextStoreId || 'ALL';
+    writeClientAdminStoreCookie(data.tenantSlug, normalized);
+    const storeQuery = normalized !== 'ALL' ? `&store_id=${normalized}` : '&store_id=ALL';
     const customQuery = selectedPreset === 'custom' && customFrom ? `&from=${customFrom}&to=${customTo}` : '';
     router.push(`${pathname}?preset=${selectedPreset}${customQuery}${storeQuery}`);
   }
@@ -154,61 +139,44 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
       toast.error('Por favor selecciona la fecha de inicio');
       return;
     }
-    const qp = new URLSearchParams();
-    qp.set('preset', 'custom');
-    qp.set('from', customFrom);
-    if (customTo) qp.set('to', customTo);
-    router.push(`${pathname}?${qp.toString()}`);
+    router.push(buildCustomRangeUrl(pathname, customFrom, customTo, data.activeStoreId));
   }
 
-  function handleExportCsv() {
-    if (!data.exportOrders || data.exportOrders.length === 0) {
+  async function handleExportCsv() {
+    if (data.summary.total_orders === 0) {
       toast.error('No hay ventas registradas en el período seleccionado');
       return;
     }
 
     try {
       setIsExporting(true);
-      const secHeader = secondaryCur ? `Total ${secondaryCur}` : 'Total Secundario';
-      const rateHeader = secondaryCur ? `Tasa (${secondaryCur}/${primaryCur})` : 'Tasa Aplicada';
-      const headers = [
-        'Numero de Orden', 'Fecha y Hora', 'Cliente', 'Telefono', 'Canal',
-        `Total ${primaryCur}`, secHeader, rateHeader, 'Metodo de Pago', 'Estado',
-      ];
+      const qp = new URLSearchParams({ preset: data.activePreset || '7d' });
+      if (data.activePreset === 'custom' && data.activeFrom) {
+        qp.set('from', data.activeFrom);
+        if (data.activeTo) qp.set('to', data.activeTo);
+      }
+      if (data.activeStoreId) {
+        qp.set('store_id', data.activeStoreId);
+      }
 
-      const rows = data.exportOrders.map((o) => {
-        const displaySec =
-          o.total_secondary > 0
-            ? o.total_secondary
-            : o.exchange_rate_applied > 0
-              ? o.total_primary * o.exchange_rate_applied
-              : 0;
-        return [
-          `"${o.order_number}"`,
-          `"${new Date(o.created_at).toLocaleString('es-ES')}"`,
-          `"${(o.customer_name || 'Cliente mostrador').replace(/"/g, '""')}"`,
-          `"${(o.customer_phone || '-').replace(/"/g, '""')}"`,
-          `"${o.channel}"`,
-          o.total_primary.toFixed(2),
-          displaySec.toFixed(2),
-          o.exchange_rate_applied.toFixed(4),
-          `"${o.payment_method}"`,
-          `"${o.status}"`,
-        ].join(';');
+      const res = await fetch(`/api/admin/${data.tenantSlug}/reports/export?${qp.toString()}`, {
+        cache: 'no-store',
       });
+      if (!res.ok) {
+        throw new Error('No se pudo exportar el archivo CSV');
+      }
 
-      const csvContent = '\uFEFF' + [headers.join(';'), ...rows].join('\r\n');
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      const todayStr = new Date().toISOString().slice(0, 10);
+      const todayStr = formatIsoDateInTimeZone(new Date(), data.timeZone);
       link.setAttribute('href', url);
       link.setAttribute('download', `Reporte_Ventas_${data.tenantSlug}_${data.activePreset}_${todayStr}.csv`);
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-      toast.success(`Reporte CSV descargado con éxito (${data.exportOrders.length} registros)`);
+      toast.success('Reporte CSV descargado con éxito');
     } catch {
       toast.error('Error al generar el archivo CSV');
     } finally {
@@ -234,9 +202,10 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
           <div className="flex flex-wrap items-center gap-2">
             {data.canSelectStore && data.stores && data.stores.length > 1 && (
               <select
+                aria-label="Filtrar reporte por sucursal"
                 value={data.activeStoreId || 'ALL'}
                 onChange={(e) => handleStoreFilterChange(e.target.value)}
-                className="px-3 py-2 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-100 shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
+                className="hidden sm:block min-h-11 sm:min-h-0 sm:h-9 px-3 py-2 sm:py-0 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-base sm:text-xs font-bold text-slate-900 dark:text-zinc-100 shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
                 title="Filtrar reporte por sucursal"
               >
                 <option value="ALL">Todas las sedes (Consolidado)</option>
@@ -250,7 +219,7 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
               <select
                 value={selectedPreset}
                 onChange={(e) => handlePresetChange(e.target.value)}
-                className="pl-8 pr-3 py-2 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-100 shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
+                className="pl-8 pr-3 py-2 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl text-base sm:text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-100 shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
                 title="Seleccionar período de reporte"
               >
                 <option value="today">Hoy</option>
@@ -270,7 +239,7 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
                     key={mode}
                     type="button"
                     onClick={() => setCurrency(mode)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    className={`min-h-11 sm:min-h-0 px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                       currency === mode
                         ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-white shadow-xs'
                         : 'text-slate-600 dark:text-zinc-400 hover:text-slate-950 dark:hover:text-white'
@@ -285,8 +254,8 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
             <button
               type="button"
               onClick={handleExportCsv}
-              disabled={isExporting || data.exportOrders.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold shadow-xs transition active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              disabled={isExporting || data.summary.total_orders === 0}
+              className="inline-flex items-center gap-1.5 min-h-11 sm:min-h-0 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold shadow-xs transition active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               title="Descargar listado detallado de ventas en formato CSV"
             >
               <Download className="w-3.5 h-3.5" />
@@ -301,12 +270,12 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
               <Filter className="w-3.5 h-3.5" /> Rango de fechas:
             </span>
             <input type="date" value={customFrom} onChange={(e) => setCustomFrom(e.target.value)}
-              className="px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-700 rounded-xl text-xs font-medium text-slate-900 dark:text-white" />
+              className="min-h-11 sm:min-h-0 px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-700 rounded-xl text-base sm:text-xs font-medium text-slate-900 dark:text-white" />
             <span className="text-xs text-slate-400">hasta</span>
             <input type="date" value={customTo} onChange={(e) => setCustomTo(e.target.value)}
-              className="px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-700 rounded-xl text-xs font-medium text-slate-900 dark:text-white" />
+              className="min-h-11 sm:min-h-0 px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-700 rounded-xl text-base sm:text-xs font-medium text-slate-900 dark:text-white" />
             <button type="button" onClick={handleApplyCustomRange}
-              className="px-3.5 py-1.5 bg-slate-900 dark:bg-white text-white dark:text-slate-950 rounded-xl text-xs font-bold hover:bg-slate-800 dark:hover:bg-zinc-100 transition cursor-pointer">
+              className="min-h-11 sm:min-h-0 px-3.5 py-1.5 bg-slate-900 dark:bg-white text-white dark:text-slate-950 rounded-xl text-xs font-bold hover:bg-slate-800 dark:hover:bg-zinc-100 transition cursor-pointer">
               Aplicar Filtro
             </button>
           </div>
@@ -314,7 +283,7 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-zinc-400 pt-1">
           <span>
-            Período actual: <strong className="text-slate-900 dark:text-white">{data.rangeLabel}</strong> ({data.exportOrders.length} transacciones registradas)
+            Período actual: <strong className="text-slate-900 dark:text-white">{data.rangeLabel}</strong> ({data.summary.total_orders} transacciones registradas)
           </span>
           {(isSec || isBoth) && secondaryCur && (
             <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
@@ -325,17 +294,17 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3 sm:gap-4">
-        <Card className="bg-white dark:bg-[#121214] border-slate-200 dark:border-zinc-800 shadow-xs">
+        <Card className="col-span-2 sm:col-span-1 bg-white dark:bg-[#121214] border-slate-200 dark:border-zinc-800 shadow-xs">
           <CardContent className="p-3.5 sm:p-4">
             <div className="flex items-center justify-between gap-2 text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-zinc-400">
               <span>Ingresos Totales</span>
               <DollarSign className="w-4 h-4 text-emerald-600 shrink-0" />
             </div>
-            <p className="text-lg xl:text-xl font-black font-mono text-slate-950 dark:text-white mt-1.5 truncate">
+            <p className="text-lg xl:text-xl font-black font-mono tabular-nums text-slate-950 dark:text-white mt-1.5 truncate">
               {formatMoney(data.summary.total_revenue_primary)}
             </p>
             {isBoth && (
-              <p className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 truncate">
+              <p className="text-xs font-mono tabular-nums font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 truncate">
                 {getAmounts(data.summary.total_revenue_primary).sec}
               </p>
             )}
@@ -348,11 +317,11 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
               <span>Descuentos</span>
               <Tag className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
             </div>
-            <p className="text-lg xl:text-xl font-black font-mono text-amber-600 dark:text-amber-400 mt-1.5 truncate">
+            <p className="text-lg xl:text-xl font-black font-mono tabular-nums text-amber-600 dark:text-amber-400 mt-1.5 truncate">
               {formatMoney(data.summary.total_discounts_primary || 0)}
             </p>
             {isBoth && (
-              <p className="text-xs font-mono font-bold text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
+              <p className="text-xs font-mono tabular-nums font-bold text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
                 {getAmounts(data.summary.total_discounts_primary || 0).sec}
               </p>
             )}
@@ -365,7 +334,7 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
               <span>Órdenes Válidas</span>
               <ShoppingBag className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
             </div>
-            <p className="text-lg xl:text-xl font-black font-mono text-slate-950 dark:text-white mt-1.5 truncate">
+            <p className="text-lg xl:text-xl font-black font-mono tabular-nums text-slate-950 dark:text-white mt-1.5 truncate">
               {data.summary.total_orders}
             </p>
           </CardContent>
@@ -377,11 +346,11 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
               <span>Ticket Promedio</span>
               <BarChart3 className="w-4 h-4 text-indigo-600 shrink-0" />
             </div>
-            <p className="text-lg xl:text-xl font-black font-mono text-slate-950 dark:text-white mt-1.5 truncate">
+            <p className="text-lg xl:text-xl font-black font-mono tabular-nums text-slate-950 dark:text-white mt-1.5 truncate">
               {formatMoney(data.summary.avg_ticket_primary)}
             </p>
             {isBoth && (
-              <p className="text-xs font-mono font-bold text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
+              <p className="text-xs font-mono tabular-nums font-bold text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
                 {getAmounts(data.summary.avg_ticket_primary).sec}
               </p>
             )}
@@ -394,7 +363,7 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
               <span>Margen Bruto</span>
               <Percent className="w-4 h-4 text-amber-600 shrink-0" />
             </div>
-            <p className="text-lg xl:text-xl font-black font-mono text-slate-950 dark:text-white mt-1.5 truncate">
+            <p className="text-lg xl:text-xl font-black font-mono tabular-nums text-slate-950 dark:text-white mt-1.5 truncate">
               {data.grossMarginPct ? `${data.grossMarginPct}%` : 'N/D'}
             </p>
           </CardContent>
@@ -446,10 +415,11 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
         </CardHeader>
         <CardContent>
           <SalesChart
-            data={isSec ? trendData : data.trend}
+            data={data.trend}
             exchangeRate={data.exchangeRate}
             primaryCurrency={primaryCur}
             secondaryCurrency={secondaryCur || primaryCur}
+            displayCurrency={isSec ? 'SECONDARY' : 'PRIMARY'}
           />
         </CardContent>
       </Card>
@@ -540,7 +510,7 @@ export function ReportsClientView({ data }: { data: ReportDataPayload }) {
                 </div>
               </div>
               <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20">
-                Plugin Capa 2
+                Módulo Activo
               </span>
             </div>
           </CardHeader>

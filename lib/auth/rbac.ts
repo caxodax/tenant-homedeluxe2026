@@ -9,19 +9,22 @@ export type StaffRole =
   | 'SALES_REP'
   | 'SPECIALIST';
 
-export type TenantPermission =
-  | 'dashboard'
-  | 'orders'
-  | 'inventory'
-  | 'pos'
-  | 'customers'
-  | 'quotes'
-  | 'cxc'
-  | 'finance'
-  | 'reports'
-  | 'settings'
-  | 'staff'
-  | 'appointments';
+export const ALL_TENANT_PERMISSIONS = [
+  'dashboard',
+  'orders',
+  'inventory',
+  'pos',
+  'customers',
+  'quotes',
+  'cxc',
+  'finance',
+  'reports',
+  'settings',
+  'staff',
+  'appointments',
+] as const;
+
+export type TenantPermission = (typeof ALL_TENANT_PERMISSIONS)[number];
 
 export const STAFF_ROLES: StaffRole[] = [
   'OWNER',

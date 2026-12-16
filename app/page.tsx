@@ -5,7 +5,7 @@ import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
 import { Store, Monitor, ExternalLink } from 'lucide-react';
 import { ThemeToggle } from '@/components/theme-toggle';
 
-export const revalidate = 120;
+export const dynamic = 'force-dynamic';
 
 export default async function HomePage() {
   if (TENANT_DEFAULTS.DEFAULT_TENANT_SLUG) {
@@ -55,7 +55,7 @@ export default async function HomePage() {
               Aún no hay comercios activos aprovisionados
             </h2>
             <p className="text-sm text-amber-900 dark:text-amber-200">
-              Aprovisiona el primer comercio desde tu Control Plane / PostgreSQL o configura{' '}
+              Aprovisiona el primer comercio desde tu Control Plane o configura{' '}
               <code className="font-mono font-bold">NEXT_PUBLIC_DEFAULT_TENANT_SLUG</code> en{' '}
               <code className="font-mono font-bold">.env.local</code>.
             </p>

@@ -8,6 +8,8 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { ResponsiveDataView } from '@/components/ui/responsive-data-view';
+import { BATCH_STATUS_LABELS, formatAdminEnum } from '@/lib/admin/enum-labels';
 import type { BatchStoreOption } from '../batches/batch-create-modal';
 
 const BatchCreateModal = dynamic(() => import('../batches/batch-create-modal').then((m) => m.BatchCreateModal));
@@ -77,7 +79,10 @@ export function ProductBatchesTab({
   }, [slug, productId, onSettingsUpdated]);
 
   useEffect(() => {
-    loadBatches();
+    const id = window.setTimeout(() => {
+      void loadBatches();
+    }, 0);
+    return () => window.clearTimeout(id);
   }, [loadBatches]);
 
   const handleSaveSettings = async () => {
@@ -121,7 +126,7 @@ export function ProductBatchesTab({
               <select
                 value={cfg.dispatch_strategy}
                 onChange={(e) => setCfg((c) => ({ ...c, dispatch_strategy: e.target.value as 'FIFO' | 'FEFO' }))}
-                className="w-full h-9 mt-1 rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-xs font-semibold"
+                className="w-full h-9 mt-1 rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-base sm:text-xs font-semibold"
               >
                 <option value="FIFO">FIFO (Primero en entrar)</option>
                 <option value="FEFO">FEFO (Próximo a vencer)</option>
@@ -129,7 +134,7 @@ export function ProductBatchesTab({
             </div>
             <div>
               <Label className="text-[11px] font-bold">Días alerta vencimiento</Label>
-              <Input type="number" min={0} value={cfg.alert_days_before_expiry} onChange={(e) => setCfg((c) => ({ ...c, alert_days_before_expiry: Number(e.target.value || 0) }))} className="h-9 mt-1 text-xs font-mono" />
+              <Input type="number" min={0} value={cfg.alert_days_before_expiry} onChange={(e) => setCfg((c) => ({ ...c, alert_days_before_expiry: Number(e.target.value || 0) }))} className="h-9 mt-1 sm:text-xs font-mono" />
             </div>
             <div className="space-y-1.5 pt-2">
               <label className="flex items-center gap-2 text-xs cursor-pointer">
@@ -158,34 +163,73 @@ export function ProductBatchesTab({
           ) : batches.length === 0 ? (
             <p className="text-xs text-stone-500 py-4">No hay lotes creados para este SKU.</p>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="text-[11px] uppercase text-stone-500 border-b border-stone-200 dark:border-zinc-800">
-                  <tr>
-                    <th className="py-2 pr-3">Lote</th>
-                    <th className="py-2 pr-3">Sucursal / Var</th>
-                    <th className="py-2 pr-3 text-right">Vendible</th>
-                    <th className="py-2 pr-3 text-right">Cuarentena</th>
-                    <th className="py-2 pr-3 text-right">Costo ({currency})</th>
-                    <th className="py-2 pr-3">Vence</th>
-                    <th className="py-2">Estado</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/70">
-                  {batches.map((b) => (
-                    <tr key={String(b.id)}>
-                      <td className="py-2 pr-3 font-mono font-bold">{String(b.batch_number)}</td>
-                      <td className="py-2 pr-3">{String(b.store_name)}{b.variant_name ? ` · ${String(b.variant_name)}` : ''}</td>
-                      <td className="py-2 pr-3 text-right font-mono font-bold text-emerald-700 dark:text-emerald-400">{Number(b.current_quantity || 0).toFixed(3)}</td>
-                      <td className="py-2 pr-3 text-right font-mono text-amber-600">{Number(b.quarantine_quantity || 0).toFixed(3)}</td>
-                      <td className="py-2 pr-3 text-right font-mono">{Number(b.cost_primary || 0).toFixed(4)}</td>
-                      <td className="py-2 pr-3 font-mono">{String(b.expiration_date || '—')}</td>
-                      <td className="py-2 font-mono text-[11px]">{String(b.status)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <ResponsiveDataView
+              items={batches}
+              getKey={(b) => String(b.id)}
+              renderDesktop={() => (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="text-[11px] uppercase text-stone-500 border-b border-stone-200 dark:border-zinc-800">
+                      <tr>
+                        <th className="py-2 pr-3">Lote</th>
+                        <th className="py-2 pr-3">Sucursal / Var</th>
+                        <th className="py-2 pr-3 text-right">Vendible</th>
+                        <th className="py-2 pr-3 text-right">Cuarentena</th>
+                        <th className="py-2 pr-3 text-right">Costo ({currency})</th>
+                        <th className="py-2 pr-3">Vence</th>
+                        <th className="py-2">Estado</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/70">
+                      {batches.map((b) => (
+                        <tr key={String(b.id)}>
+                          <td className="py-2 pr-3 font-mono font-bold">{String(b.batch_number)}</td>
+                          <td className="py-2 pr-3">{String(b.store_name)}{b.variant_name ? ` · ${String(b.variant_name)}` : ''}</td>
+                          <td className="py-2 pr-3 text-right font-mono font-bold text-emerald-700 dark:text-emerald-400">{Number(b.current_quantity || 0).toFixed(3)}</td>
+                          <td className="py-2 pr-3 text-right font-mono text-amber-600">{Number(b.quarantine_quantity || 0).toFixed(3)}</td>
+                          <td className="py-2 pr-3 text-right font-mono">{Number(b.cost_primary || 0).toFixed(4)}</td>
+                          <td className="py-2 pr-3 font-mono">{String(b.expiration_date || '—')}</td>
+                          <td className="py-2 text-[11px] font-semibold">{formatAdminEnum(BATCH_STATUS_LABELS, b.status)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              renderMobileCard={(b) => (
+                <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50/60 dark:bg-zinc-900/50 p-3 space-y-2 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-mono font-bold text-stone-950 dark:text-white">{String(b.batch_number)}</p>
+                      <p className="text-[11px] text-stone-500">
+                        {String(b.store_name)}{b.variant_name ? ` · ${String(b.variant_name)}` : ''}
+                      </p>
+                    </div>
+                    <span className="shrink-0 px-2 py-0.5 rounded-full bg-stone-200/70 dark:bg-zinc-800 text-[10px] font-bold">
+                      {formatAdminEnum(BATCH_STATUS_LABELS, b.status)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-stone-200/70 dark:border-zinc-800 font-mono">
+                    <div>
+                      <p className="font-sans text-[10px] uppercase text-stone-500 font-bold">Vendible</p>
+                      <p className="font-bold text-emerald-700 dark:text-emerald-400">{Number(b.current_quantity || 0).toFixed(3)}</p>
+                    </div>
+                    <div className="text-right">
+                      <p className="font-sans text-[10px] uppercase text-stone-500 font-bold">Cuarentena</p>
+                      <p className="text-amber-600">{Number(b.quarantine_quantity || 0).toFixed(3)}</p>
+                    </div>
+                    <div>
+                      <p className="font-sans text-[10px] uppercase text-stone-500 font-bold">Costo ({currency})</p>
+                      <p>{Number(b.cost_primary || 0).toFixed(4)}</p>
+                    </div>
+                    <div className="text-right">
+                      <p className="font-sans text-[10px] uppercase text-stone-500 font-bold">Vence</p>
+                      <p>{String(b.expiration_date || '—')}</p>
+                    </div>
+                  </div>
+                </div>
+              )}
+            />
           )}
         </CardContent>
       </Card>

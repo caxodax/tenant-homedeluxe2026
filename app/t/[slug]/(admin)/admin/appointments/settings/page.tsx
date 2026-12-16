@@ -1,3 +1,4 @@
+import { Suspense } from 'react';
 import { redirect } from 'next/navigation';
 import { requireTenantStaff } from '@/lib/auth/tenant-guard';
 import { canManageAppointmentsCatalog } from '@/lib/plugins/appointments-server';
@@ -14,5 +15,9 @@ export default async function AppointmentsSettingsPage({
     redirect(`/t/${slug}/admin/appointments`);
   }
 
-  return <AppointmentsSettingsClient slug={ctx.tenant.slug} />;
+  return (
+    <Suspense fallback={null}>
+      <AppointmentsSettingsClient slug={ctx.tenant.slug} />
+    </Suspense>
+  );
 }

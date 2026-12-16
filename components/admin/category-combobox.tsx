@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Check, ChevronsUpDown, Plus, Loader2, Tag, ExternalLink, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
@@ -36,35 +36,47 @@ export function CategoryCombobox({
 }: CategoryComboboxProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
-  const [categories, setCategories] = useState<CategoryOption[]>(initialCategories || []);
+  const [fetchedCategories, setFetchedCategories] = useState<CategoryOption[]>([]);
+  const [createdCategories, setCreatedCategories] = useState<CategoryOption[]>([]);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Cargar categorías si no se pasaron por props
-  useEffect(() => {
-    if (initialCategories && initialCategories.length > 0) {
-      setCategories(initialCategories);
-    } else {
-      fetchCategories();
-    }
-  }, [initialCategories, slug]);
+  const hasInitial = Boolean(initialCategories && initialCategories.length > 0);
 
-  async function fetchCategories() {
-    try {
-      setLoading(true);
-      const res = await fetch(`/api/admin/${slug}/categories?active_only=true`);
-      const data = await res.json();
-      if (data.categories) {
-        setCategories(data.categories);
+  // Cargar categorías sólo si no se pasaron por props
+  useEffect(() => {
+    if (hasInitial) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        setLoading(true);
+        const res = await fetch(`/api/admin/${slug}/categories?active_only=true`);
+        const data = await res.json();
+        if (active && data.categories) {
+          setFetchedCategories(data.categories);
+        }
+      } catch {
+        // Silenciar error en background
+      } finally {
+        if (active) setLoading(false);
       }
-    } catch {
-      // Silenciar error en background
-    } finally {
-      setLoading(false);
-    }
-  }
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [hasInitial, slug]);
+
+  const categories = useMemo(() => {
+    const base = hasInitial ? initialCategories || [] : fetchedCategories;
+    if (createdCategories.length === 0) return base;
+    const byId = new Map<string, CategoryOption>();
+    for (const c of base) byId.set(c.id, c);
+    for (const c of createdCategories) byId.set(c.id, c);
+    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [hasInitial, initialCategories, fetchedCategories, createdCategories]);
 
   // Cerrar al hacer clic fuera o presionar Escape
   useEffect(() => {
@@ -128,8 +140,7 @@ export function CategoryCombobox({
       toast.success(`Categoría "${newCat.name}" creada`);
 
       // Actualizar estado local
-      const updatedList = [...categories, newCat].sort((a, b) => a.name.localeCompare(b.name));
-      setCategories(updatedList);
+      setCreatedCategories((prev) => [...prev, newCat]);
       onCategoryCreated?.(newCat);
       onChange(newCat.id);
       setSearch('');
@@ -150,7 +161,7 @@ export function CategoryCombobox({
         disabled={disabled}
         onClick={() => setOpen((prev) => !prev)}
         className={cn(
-          'flex h-10 w-full items-center justify-between rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-stone-900 dark:text-zinc-100 placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-50 transition-all text-left',
+          'flex h-11 sm:h-10 w-full items-center justify-between rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 py-2 text-base sm:text-sm text-stone-900 dark:text-zinc-100 placeholder:text-stone-500 dark:placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-50 transition-all text-left',
           className
         )}
       >
@@ -185,7 +196,7 @@ export function CategoryCombobox({
 
       {/* Popover Desplegable */}
       {open && (
-        <div className="absolute z-50 left-0 right-0 mt-1.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-[#18181b] shadow-xl overflow-hidden animate-in fade-in-0 zoom-in-95 duration-100">
+        <div className="absolute z-[120] left-0 right-0 mt-1.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-[#18181b] shadow-xl overflow-hidden animate-in fade-in-0 zoom-in-95 duration-100">
           {/* Input de Búsqueda / Creación */}
           <div className="p-2 border-b border-stone-100 dark:border-zinc-800/80 bg-stone-50/50 dark:bg-zinc-900/50">
             <div className="relative flex items-center">
@@ -206,12 +217,13 @@ export function CategoryCombobox({
                   }
                 }}
                 placeholder="Buscar o escribir nombre..."
-                className="w-full text-xs bg-white dark:bg-zinc-900 border border-stone-200 dark:border-zinc-700/80 rounded-lg px-2.5 py-1.5 outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 text-stone-900 dark:text-white placeholder:text-stone-400 dark:placeholder:text-zinc-500 font-medium"
+                className="w-full text-base sm:text-xs bg-white dark:bg-zinc-900 border border-stone-200 dark:border-zinc-700/80 rounded-lg px-2.5 py-1.5 outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 text-stone-900 dark:text-white placeholder:text-stone-400 dark:placeholder:text-zinc-500 font-medium"
               />
               {search && (
                 <button
                   type="button"
                   onClick={() => setSearch('')}
+                  aria-label="Limpiar búsqueda"
                   className="absolute right-2 text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
                 >
                   <X className="w-3 h-3" />

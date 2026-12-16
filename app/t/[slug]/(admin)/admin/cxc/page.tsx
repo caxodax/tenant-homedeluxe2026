@@ -1,5 +1,7 @@
+import { Suspense } from 'react';
 import { requireTenantStaff } from '@/lib/auth/tenant-guard';
-import { withTenantDb } from '@/lib/db';
+import { queryOptionalWithSavepoint, withTenantDb } from '@/lib/db';
+import { getCachedTenantShell } from '@/lib/tenant';
 import { CxcManager } from './cxc-manager';
 
 export const dynamic = 'force-dynamic';
@@ -10,26 +12,27 @@ export default async function CxcPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'cxc', 'credit_cxc');
+  const { tenant, staff, activePlugins } = await requireTenantStaff(slug, 'cxc', 'credit_cxc');
+  const shell = await getCachedTenantShell(slug);
+  const isPluginActive = activePlugins.includes('credit_cxc');
+  const isLocalVenezuela = activePlugins.includes('local_venezuela');
+  const pluginConfig =
+    (shell?.tenant.cxc_config as {
+      layaway_validity_days?: number;
+      default_penalty_percent?: number;
+      standard_term_days?: number;
+    } | null | undefined) || {
+      layaway_validity_days: 30,
+      default_penalty_percent: 15,
+      standard_term_days: 15,
+    };
+  const businessName = shell?.settings.business_name || tenant.name || 'Nuestro comercio';
+  const primaryCurrency = shell?.settings.primary_currency || 'USD';
+  const secondaryCurrency = shell?.settings.secondary_currency || (isLocalVenezuela ? 'VES' : '');
 
-  const { isPluginActive, sellers, primaryCurrency, secondaryCurrency, exchangeRate, pluginConfig } =
+  const { sellers, exchangeRate } =
     await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      // 1. Verificar si credit_cxc está activo y obtener config
-      const pRes = await client.query(`
-        SELECT is_active, config FROM platform.tenant_plugins 
-        WHERE tenant_id = $1 AND plugin_id = 'credit_cxc' AND is_active = true
-      `, [tenant.id]);
-
-      // 2. Lazy check de cuentas vencidas (Estándar Multimoneda: balance_primary)
-      await client.query(`
-        UPDATE ${tenant.db_schema_name}.cxc_accounts
-        SET status = 'OVERDUE', updated_at = now()
-        WHERE status = 'CURRENT'
-          AND due_date < CURRENT_DATE
-          AND balance_primary > 0.00
-      `);
-
-      // 3. Vendedores / Personal comercial
+      // 1. Vendedores / Personal comercial (sin UPDATE en GET SSR; el vencimiento es calculado en lectura)
       const sellersRes = await client.query(`
         SELECT id, full_name, email, role 
         FROM ${tenant.db_schema_name}.staff_profiles
@@ -37,53 +40,45 @@ export default async function CxcPage({
         ORDER BY full_name ASC
       `);
 
-      // 4. Configuración de monedas
-      const sRes = await client.query(`
-        SELECT primary_currency, secondary_currency, exchange_rate 
-        FROM ${tenant.db_schema_name}.settings 
-        WHERE key = 'general' LIMIT 1
-      `);
-      const s = sRes.rows[0];
-
-      // 5. Tasa BCV si está activa la tabla de tasas
-      let bcvRate = Number(s?.exchange_rate || 1.0);
-      try {
-        const rateRes = await client.query(`
-          SELECT rate FROM ${tenant.db_schema_name}.exchange_rates 
-          WHERE target_currency = 'VES' AND is_active = true 
-          ORDER BY updated_at DESC LIMIT 1
-        `);
-        if (rateRes.rows.length > 0 && Number(rateRes.rows[0].rate) > 0) {
+      // 2. Tasa BCV si está activa la tabla de tasas
+      let bcvRate = Number(shell?.settings.exchange_rate || 1.0);
+      if (isLocalVenezuela) {
+        const rateRes = await queryOptionalWithSavepoint<{ rate: unknown }>(
+          client,
+          'sp_cxc_page_rate',
+          `SELECT rate FROM ${tenant.db_schema_name}.exchange_rates 
+           WHERE target_currency = 'VES' AND is_active = true 
+           ORDER BY updated_at DESC LIMIT 1`
+        );
+        if (rateRes && rateRes.rows.length > 0 && Number(rateRes.rows[0].rate) > 0) {
           bcvRate = Number(rateRes.rows[0].rate);
         }
-      } catch {
-        // Tabla de tasas no presente o fallback
       }
 
       return {
-        isPluginActive: pRes.rows.length > 0,
-        pluginConfig: pRes.rows[0]?.config || {
-          layaway_validity_days: 30,
-          default_penalty_percent: 15,
-          standard_term_days: 15,
-        },
         sellers: sellersRes.rows,
-        primaryCurrency: s?.primary_currency || 'USD',
-        secondaryCurrency: s?.secondary_currency || 'VES',
         exchangeRate: bcvRate,
       };
     });
 
   return (
-    <CxcManager
-      slug={slug}
-      isPluginActive={isPluginActive}
-      staffRole={staff.role}
-      sellers={sellers}
-      primaryCurrency={primaryCurrency}
-      secondaryCurrency={secondaryCurrency}
-      exchangeRate={exchangeRate}
-      pluginConfig={pluginConfig}
-    />
+    <Suspense fallback={null}>
+      <CxcManager
+        slug={slug}
+        isPluginActive={isPluginActive}
+        isLocalVenezuela={isLocalVenezuela}
+        staffRole={staff.role}
+        sellers={sellers}
+        businessName={businessName}
+        primaryCurrency={primaryCurrency}
+        secondaryCurrency={secondaryCurrency}
+        exchangeRate={exchangeRate}
+        pluginConfig={{
+          layaway_validity_days: Number(pluginConfig.layaway_validity_days ?? 30),
+          default_penalty_percent: Number(pluginConfig.default_penalty_percent ?? 15),
+          standard_term_days: Number(pluginConfig.standard_term_days ?? 15),
+        }}
+      />
+    </Suspense>
   );
 }

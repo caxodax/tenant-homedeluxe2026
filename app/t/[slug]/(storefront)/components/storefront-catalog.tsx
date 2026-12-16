@@ -1,30 +1,27 @@
 'use client';
 
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import dynamic from 'next/dynamic';
+import Image from 'next/image';
 import { ProductCard, StorefrontProduct } from './product-card';
-import { CategorySelectionModal } from './category-selection-modal';
 import { FloatingCartBar } from './floating-cart-bar';
+import { StorefrontCatalogFilters } from './storefront-catalog-filters';
+import { StorefrontCatalogPagination } from './storefront-catalog-pagination';
 import { useFavorites } from '@/lib/favorites/favorites-store';
 import { useCart } from '@/lib/cart/cart-store';
 import {
-  Search,
   PackageX,
-  Sparkles,
-  ChevronDown,
-  LayoutGrid,
-  List,
-  SlidersHorizontal,
-  ArrowUpDown,
-  ChevronLeft,
-  ChevronRight,
   Heart,
-  X,
   Flame,
   Zap,
   Truck,
   ShieldCheck,
-  MapPin,
 } from 'lucide-react';
+
+const CategorySelectionModal = dynamic(
+  () => import('./category-selection-modal').then((m) => m.CategorySelectionModal),
+  { ssr: false }
+);
 
 interface StoreOption {
   id: string;
@@ -49,6 +46,8 @@ interface Category {
 
 interface StorefrontCatalogProps {
   products: StorefrontProduct[];
+  initialTotalProducts?: number;
+  initialHasMore?: boolean;
   categories: Category[];
   stores?: StoreOption[];
   isFoodServiceActive?: boolean;
@@ -58,11 +57,15 @@ interface StorefrontCatalogProps {
   bannerStyle?: 'clean' | 'card';
   exchangeRate?: number | null;
   primaryCurrency?: string;
+  secondaryCurrency?: string | null;
+  isLocalVenezuela?: boolean;
   slug: string;
 }
 
 export function StorefrontCatalog({
   products,
+  initialTotalProducts,
+  initialHasMore = false,
   categories,
   stores = [],
   isFoodServiceActive = false,
@@ -72,8 +75,13 @@ export function StorefrontCatalog({
   bannerStyle = 'clean',
   exchangeRate,
   primaryCurrency = 'USD',
+  secondaryCurrency = null,
+  isLocalVenezuela = false,
   slug,
 }: StorefrontCatalogProps) {
+  const hasSecondaryCurrency = Boolean(
+    secondaryCurrency && secondaryCurrency !== primaryCurrency && Number(exchangeRate || 0) > 0
+  );
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<'default' | 'price_asc' | 'price_desc' | 'name_asc'>('default');
@@ -81,67 +89,150 @@ export function StorefrontCatalog({
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
 
+  const [extraCatalog, setExtraCatalog] = useState<{
+    slug: string;
+    items: StorefrontProduct[];
+    nextOffset: number;
+    hasMore: boolean;
+    totalCount: number;
+  }>({
+    slug,
+    items: [],
+    nextOffset: products.length,
+    hasMore: initialHasMore,
+    totalCount: initialTotalProducts ?? products.length,
+  });
+  const [loadingMoreCatalog, setLoadingMoreCatalog] = useState(false);
+  const remoteSearchAbortRef = useRef<AbortController | null>(null);
+
+  const activeExtra = extraCatalog.slug === slug ? extraCatalog : null;
+  const catalogProducts = useMemo(() => {
+    if (!activeExtra || activeExtra.items.length === 0) return products;
+    const byId = new Map<string, StorefrontProduct>();
+    for (const p of products) byId.set(p.id, p);
+    for (const p of activeExtra.items) {
+      if (!byId.has(p.id)) byId.set(p.id, p);
+    }
+    return Array.from(byId.values());
+  }, [products, activeExtra]);
+
+  const hasMoreCatalog = activeExtra ? activeExtra.hasMore : initialHasMore;
+  const nextCatalogOffset = activeExtra ? activeExtra.nextOffset : products.length;
+  const catalogTotalCount = activeExtra
+    ? Math.max(activeExtra.totalCount, catalogProducts.length)
+    : (initialTotalProducts ?? products.length);
+
+  const loadMoreCatalogProducts = useCallback(async () => {
+    if (!slug || !hasMoreCatalog || loadingMoreCatalog) return;
+    setLoadingMoreCatalog(true);
+    try {
+      const res = await fetch(
+        `/api/tenant/${slug}/storefront/products?offset=${nextCatalogOffset}&limit=96`
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      const incoming: StorefrontProduct[] = Array.isArray(data.products) ? data.products : [];
+      setExtraCatalog((prev) => {
+        const baseItems = prev.slug === slug ? prev.items : [];
+        return {
+          slug,
+          items: [...baseItems, ...incoming],
+          nextOffset: nextCatalogOffset + incoming.length,
+          hasMore: Boolean(data.hasMore) && incoming.length > 0,
+          totalCount: Number(data.totalCount ?? (baseItems.length + incoming.length)),
+        };
+      });
+    } catch {
+      // keep existing catalog rendered
+    } finally {
+      setLoadingMoreCatalog(false);
+    }
+  }, [slug, hasMoreCatalog, loadingMoreCatalog, nextCatalogOffset]);
+
   // Selector de sucursal y Overlay ligero (activo en multisede Y en monosede con food_service para fs_daily_86)
   const [selectedStoreId, setSelectedStoreId] = useState<string>(() => stores[0]?.id || '');
   const [storeOverlay, setStoreOverlay] = useState<StoreOverlayData | null>(null);
   const syncStoreOverlay = useCart((s) => s.syncStoreOverlay);
+  const hydratedSlugRef = useRef<string | null>(null);
+  const isMultiStore = stores.length > 1;
+  const storesRef = useRef(stores);
+  useEffect(() => {
+    storesRef.current = stores;
+  }, [stores]);
+  const initialProductsRef = useRef(products);
+  useEffect(() => {
+    initialProductsRef.current = products;
+  }, [products]);
 
   const basePriceByProduct = useMemo(() => {
     const map: Record<string, number> = {};
-    for (const p of products) {
+    for (const p of catalogProducts) {
       map[p.id] = Number(p.price_usd || 0);
     }
     return map;
-  }, [products]);
+  }, [catalogProducts]);
+
+  const basePriceByProductRef = useRef(basePriceByProduct);
+  useEffect(() => {
+    basePriceByProductRef.current = basePriceByProduct;
+  }, [basePriceByProduct]);
+
+  const shouldFetchOverlay = Boolean(selectedStoreId) && (isMultiStore || isFoodServiceActive);
 
   useEffect(() => {
-    if (stores.length <= 1 || typeof window === 'undefined') return;
-    const saved = window.localStorage.getItem(`marketos_store_${slug}`);
-    if (saved && stores.some((s) => s.id === saved)) {
-      setSelectedStoreId(saved);
+    if (!slug) return;
+    const currentStores = storesRef.current;
+    if (isMultiStore && hydratedSlugRef.current !== slug && typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem(`marketos_store_${slug}`);
+      if (saved && saved !== selectedStoreId && currentStores.some((s) => s.id === saved)) {
+        const id = window.setTimeout(() => {
+          hydratedSlugRef.current = slug;
+          setSelectedStoreId(saved);
+        }, 0);
+        return () => window.clearTimeout(id);
+      }
+      hydratedSlugRef.current = slug;
     }
-  }, [slug, stores]);
 
-  useEffect(() => {
-    const shouldFetchOverlay = Boolean(selectedStoreId) && (stores.length > 1 || isFoodServiceActive);
-    if (!shouldFetchOverlay) {
-      setStoreOverlay(null);
-      return;
-    }
-    if (typeof window !== 'undefined' && stores.length > 1) {
+    if (!shouldFetchOverlay) return;
+    if (typeof window !== 'undefined' && isMultiStore) {
       window.localStorage.setItem(`marketos_store_${slug}`, selectedStoreId);
     }
-    let cancelled = false;
-    fetch(`/api/tenant/${slug}/storefront/overlay?store_id=${selectedStoreId}`)
+    const controller = new AbortController();
+    fetch(`/api/tenant/${slug}/storefront/overlay?store_id=${selectedStoreId}`, {
+      signal: controller.signal,
+    })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!cancelled && data && !data.error) {
+        if (!controller.signal.aborted && data && !data.error) {
           setStoreOverlay(data);
-          syncStoreOverlay(slug, selectedStoreId, data, basePriceByProduct, stores.length > 1);
+          syncStoreOverlay(slug, selectedStoreId, data, basePriceByProductRef.current, isMultiStore);
         }
       })
       .catch(() => {});
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [slug, stores.length, isFoodServiceActive, selectedStoreId, syncStoreOverlay, basePriceByProduct]);
+  }, [slug, isMultiStore, shouldFetchOverlay, selectedStoreId, syncStoreOverlay]);
+
+  const activeStoreOverlay = shouldFetchOverlay ? storeOverlay : null;
 
   const scopedProducts = useMemo(() => {
-    if (!storeOverlay) return products;
-    const excluded = new Set(storeOverlay.excluded_product_ids || []);
-    const unavailable = new Set(storeOverlay.unavailable_product_ids || []);
-    const daily86 = new Set(storeOverlay.daily_86_product_ids || []);
+    if (!activeStoreOverlay) return catalogProducts;
+    const excluded = new Set(activeStoreOverlay.excluded_product_ids || []);
+    const unavailable = new Set(activeStoreOverlay.unavailable_product_ids || []);
+    const daily86 = new Set(activeStoreOverlay.daily_86_product_ids || []);
     const isMultiStore = stores.length > 1;
 
-    return products
+    return catalogProducts
       .filter((p) => !excluded.has(p.id) && !unavailable.has(p.id))
       .map((p) => {
-        const overridePrice = storeOverlay.price_overrides?.[p.id];
-        const hasStockEntry = isMultiStore && storeOverlay.stock_by_product && p.id in storeOverlay.stock_by_product;
+        const overridePrice = activeStoreOverlay.price_overrides?.[p.id];
+        const hasStockEntry = isMultiStore && activeStoreOverlay.stock_by_product && p.id in activeStoreOverlay.stock_by_product;
         const localStock = daily86.has(p.id)
           ? '0'
           : hasStockEntry
-            ? String(storeOverlay.stock_by_product[p.id])
+            ? String(activeStoreOverlay.stock_by_product[p.id])
             : p.current_stock;
 
         return {
@@ -150,12 +241,57 @@ export function StorefrontCatalog({
           current_stock: localStock,
         };
       });
-  }, [products, stores.length, storeOverlay]);
+  }, [catalogProducts, stores.length, activeStoreOverlay]);
 
-  // Paginación reactiva adaptada a cuadrícula de 2 columnas
+  // Cuando el catálogo supera el límite SSR inicial (120 SKUs), buscar/filtrar contra /storefront/products
+  useEffect(() => {
+    if (!slug || !hasMoreCatalog) return;
+    const trimmed = searchQuery.trim();
+    if (!trimmed && selectedCategory === 'all') return;
+    const timer = window.setTimeout(() => {
+      remoteSearchAbortRef.current?.abort();
+      const controller = new AbortController();
+      remoteSearchAbortRef.current = controller;
+      const qs = new URLSearchParams({ page: '1', limit: '96' });
+      if (trimmed) qs.set('q', trimmed);
+      if (selectedCategory !== 'all') qs.set('category', selectedCategory);
+      fetch(`/api/tenant/${slug}/storefront/products?${qs.toString()}`, {
+        signal: controller.signal,
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (
+            controller.signal.aborted ||
+            !data ||
+            !Array.isArray(data.products) ||
+            data.products.length === 0
+          ) {
+            return;
+          }
+          setExtraCatalog((prev) => {
+            const baseItems = prev.slug === slug ? prev.items : [];
+            const seen = new Set<string>();
+            for (const p of initialProductsRef.current) seen.add(p.id);
+            for (const p of baseItems) seen.add(p.id);
+            const novel = (data.products as StorefrontProduct[]).filter((p) => !seen.has(p.id));
+            if (novel.length === 0) return prev;
+            return {
+              ...prev,
+              slug,
+              items: [...baseItems, ...novel],
+            };
+          });
+        })
+        .catch(() => {});
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      remoteSearchAbortRef.current?.abort();
+    };
+  }, [slug, hasMoreCatalog, searchQuery, selectedCategory]);
+
+  // Paginación reactiva adaptada a cuadrícula de 2 columnas (reset automático por clave de filtro)
   const [pageSize, setPageSize] = useState<number>(24);
-  const [currentPage, setCurrentPage] = useState<number>(1);
-
   const {
     favorites,
     favoritesCount,
@@ -165,12 +301,28 @@ export function StorefrontCatalog({
     clearFavorites,
   } = useFavorites();
 
-  // Depurar y reconciliar favoritos huérfanos con los productos reales y activos del catálogo
+  const filterKey = `${selectedCategory}|${isFavoritesOnly}|${searchQuery}|${sortBy}|${inStockOnly}|${pageSize}`;
+  const [pagination, setPagination] = useState<{ key: string; page: number }>({
+    key: filterKey,
+    page: 1,
+  });
+  const currentPage = pagination.key === filterKey ? pagination.page : 1;
+  const setCurrentPage = (updater: number | ((p: number) => number)) => {
+    setPagination((prev) => {
+      const base = prev.key === filterKey ? prev.page : 1;
+      return {
+        key: filterKey,
+        page: typeof updater === 'function' ? updater(base) : updater,
+      };
+    });
+  };
+
+  // Depurar y reconciliar favoritos huérfanos solo cuando ya está cargado el catálogo completo
   useEffect(() => {
-    if (products && products.length > 0) {
-      syncWithAvailableProducts(products.map((p) => p.id));
+    if (!hasMoreCatalog && catalogProducts.length > 0) {
+      syncWithAvailableProducts(catalogProducts.map((p) => p.id));
     }
-  }, [products, syncWithAvailableProducts]);
+  }, [hasMoreCatalog, catalogProducts, syncWithAvailableProducts]);
 
   // Si la URL contiene ?filter=favorites, activar reactivamente
   useEffect(() => {
@@ -181,11 +333,6 @@ export function StorefrontCatalog({
       }
     }
   }, [setIsFavoritesOnly]);
-
-  // Reset de página al cambiar filtros
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [selectedCategory, isFavoritesOnly, searchQuery, sortBy, inStockOnly, pageSize]);
 
   // Filtrado y ordenamiento reactivo en cliente (instantáneo, <1ms)
   const filteredProducts = useMemo(() => {
@@ -230,7 +377,7 @@ export function StorefrontCatalog({
   }, [filteredProducts, currentPage, pageSize]);
 
   function getProductCountByCategory(catName: string): number {
-    return products.filter((p) => p.category_name === catName).length;
+    return catalogProducts.filter((p) => p.category_name === catName).length;
   }
 
   return (
@@ -238,12 +385,14 @@ export function StorefrontCatalog({
       {/* Hero Banner de la Vitrina (Proporción Natural Fluida 100% de Ancho, Cero Zoom Forzado) */}
       {bannerUrl && bannerStyle !== 'card' ? (
         <section className="relative w-full rounded-2xl sm:rounded-3xl overflow-hidden border border-stone-200/90 dark:border-zinc-800/80 shadow-xs transition-all bg-stone-100 dark:bg-zinc-900">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
+          <Image
             src={bannerUrl}
+            width={1280}
+            height={480}
+            sizes="100vw"
             alt={`Banner oficial de ${businessName}`}
             className="w-full h-auto block object-contain object-center"
-            loading="eager"
+            priority
             fetchPriority="high"
           />
         </section>
@@ -261,11 +410,14 @@ export function StorefrontCatalog({
 
           {bannerUrl && (
             <div className="absolute inset-0 pointer-events-none">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
+              <Image
                 src={bannerUrl}
+                fill
+                sizes="100vw"
                 alt={`Banner de ${businessName}`}
-                className="w-full h-full object-cover opacity-15 dark:opacity-10"
+                className="object-cover opacity-15 dark:opacity-10"
+                priority
+                fetchPriority="high"
               />
               <div className="absolute inset-0 bg-gradient-to-r from-white via-white/85 to-transparent dark:from-[#141416] dark:via-[#141416]/90" />
             </div>
@@ -276,7 +428,7 @@ export function StorefrontCatalog({
               {/* Micro-badge de bienvenida / tipo de servicio */}
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-stone-100 dark:bg-zinc-800/90 border border-stone-200/70 dark:border-zinc-700/70 text-[11px] font-extrabold text-stone-700 dark:text-zinc-200 shadow-2xs">
                 <Flame className="w-3.5 h-3.5 tenant-primary-text" />
-                <span>Menú Digital & Pedidos Directos</span>
+                <span>{isFoodServiceActive ? 'Menú Digital & Pedidos Directos' : 'Catálogo Digital & Pedidos Directos'}</span>
               </div>
 
               <div className="space-y-1.5">
@@ -284,7 +436,9 @@ export function StorefrontCatalog({
                   {businessName}
                 </h1>
                 <p className="text-xs sm:text-sm text-stone-600 dark:text-zinc-400 font-medium leading-relaxed max-w-xl">
-                  Arma tu pedido al momento con ingredientes de calidad. Selecciona tus opciones favoritas y retira en tienda o recíbelo por delivery.
+                  {isFoodServiceActive
+                    ? 'Arma tu pedido al momento con ingredientes de calidad. Selecciona tus opciones favoritas y retira en tienda o recíbelo por delivery.'
+                    : 'Explora nuestro catálogo actualizado, elige tus productos favoritos y retira en tienda o recíbelo por delivery.'}
                 </p>
               </div>
 
@@ -300,15 +454,23 @@ export function StorefrontCatalog({
                 </span>
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-stone-100/80 dark:bg-zinc-900 border border-stone-200/60 dark:border-zinc-800">
                   <ShieldCheck className="w-3 h-3 text-blue-500" />
-                  Precios Claros en USD y BCV
+                  {hasSecondaryCurrency
+                    ? `Precios en ${primaryCurrency} y ${isLocalVenezuela ? 'BCV' : secondaryCurrency}`
+                    : `Precios Claros en ${primaryCurrency}`}
                 </span>
               </div>
             </div>
 
             {logoUrl && (
               <div className="hidden md:flex w-24 h-24 sm:w-28 sm:h-28 rounded-2xl sm:rounded-3xl bg-white dark:bg-zinc-900 p-3 items-center justify-center shrink-0 shadow-md border border-stone-200/90 dark:border-zinc-700/80">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={logoUrl} alt={businessName} className="w-full h-full object-contain" />
+                <Image
+                  src={logoUrl}
+                  width={112}
+                  height={112}
+                  sizes="112px"
+                  alt={businessName}
+                  className="w-full h-full object-contain"
+                />
               </div>
             )}
           </div>
@@ -316,235 +478,46 @@ export function StorefrontCatalog({
       )}
 
       {/* BARRA STICKY FIJA AL HACER SCROLL (Buscador + Filtros con Paleta de Marca del Comercio) */}
-      <div 
+      <div
         id="catalog-filters-sticky"
-        className="sticky top-[70px] z-30 rounded-2xl sm:rounded-3xl backdrop-blur-md p-3 sm:p-4 border shadow-[0_8px_28px_-10px_rgba(0,0,0,0.08)] space-y-2.5 transition-colors"
+        className="sticky top-[60px] sm:top-[70px] z-30 rounded-2xl sm:rounded-3xl backdrop-blur-md p-3 sm:p-4 border shadow-[0_8px_28px_-10px_rgba(0,0,0,0.08)] space-y-2.5 transition-colors"
         style={{
           backgroundColor: 'color-mix(in srgb, var(--tenant-card-bg, #ffffff) 94%, var(--tenant-accent, #fce8c8) 6%)',
           borderColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 18%, var(--tenant-card-border, rgba(0,0,0,0.08)))',
         }}
       >
-        {/* Selector de Sucursal en Vitrina (Solo Multisede) */}
-        {stores.length > 1 && (
-          <div
-            className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border text-xs"
-            style={{
-              backgroundColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 6%, var(--tenant-card-bg, #ffffff))',
-              borderColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 18%, transparent)',
-            }}
-          >
-            <span className="flex items-center gap-1.5 font-semibold text-stone-600 dark:text-zinc-300 shrink-0">
-              <MapPin className="w-3.5 h-3.5 tenant-primary-text" />
-              Sucursal:
-            </span>
-            <select
-              value={selectedStoreId}
-              onChange={(e) => setSelectedStoreId(e.target.value)}
-              className="bg-transparent font-bold text-stone-900 dark:text-zinc-100 focus:outline-none cursor-pointer truncate max-w-[220px] sm:max-w-xs"
-            >
-              {stores.map((st) => (
-                <option key={st.id} value={st.id} className="bg-white dark:bg-zinc-900">
-                  {st.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {/* Buscador reactivo pill con identidad visual de marca (Img 3 After + Paleta del Comercio) */}
-        <div className="relative w-full group">
-          <span
-            aria-hidden="true"
-            className="absolute left-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full flex items-center justify-center shadow-xs pointer-events-none transition-transform duration-200 group-focus-within:scale-105"
-            style={{
-              backgroundColor: 'var(--tenant-primary, #dc2626)',
-              color: 'var(--tenant-contrast, #ffffff)',
-            }}
-          >
-            <Search className="w-3.5 h-3.5" />
-          </span>
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={`Buscar en ${businessName}...`}
-            className="w-full h-12 pl-12 pr-11 rounded-full border text-stone-900 dark:text-white placeholder:text-stone-500/80 dark:placeholder:text-zinc-400 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[var(--tenant-primary)]/25 focus:border-[var(--tenant-primary)] transition-all bg-[color-mix(in_srgb,var(--tenant-primary)_7%,var(--tenant-card-bg))] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] hover:border-[color-mix(in_srgb,var(--tenant-primary)_40%,transparent)] focus:bg-[var(--tenant-card-bg)]"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
-              aria-label="Limpiar búsqueda"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition hover:brightness-95"
-              style={{
-                backgroundColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 16%, transparent)',
-                color: 'var(--tenant-primary, #dc2626)',
-              }}
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-
-        {/* Barra de Chips Horizontales de Filtros y Orden (Img 4 After + Paleta del Comercio) */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {/* Botón Modal Categorías (híbrido para comercios con muchas categorías) */}
-          <button
-            type="button"
-            onClick={() => setIsCategoryModalOpen(true)}
-            className={`h-9 px-3.5 rounded-full border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer active:scale-[0.98] ${
-              selectedCategory !== 'all'
-                ? 'tenant-primary-bg border-transparent shadow-xs'
-                : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] text-stone-800 dark:text-zinc-200 hover:border-[var(--tenant-primary)] hover:text-[var(--tenant-primary)]'
-            }`}
-          >
-            <SlidersHorizontal className={`w-3.5 h-3.5 ${selectedCategory === 'all' ? 'tenant-primary-text' : ''}`} />
-            <span>{selectedCategory === 'all' ? 'Categorías' : selectedCategory}</span>
-            <ChevronDown className="w-3.5 h-3.5 opacity-75" />
-          </button>
-
-          {/* Chip Ordenar */}
-          <div className="relative shrink-0">
-            <ArrowUpDown
-              className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none ${
-                sortBy !== 'default' ? 'text-[var(--tenant-contrast)]' : 'tenant-primary-text'
-              }`}
-            />
-            <select
-              aria-label="Ordenar productos"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as 'default' | 'price_asc' | 'price_desc' | 'name_asc')}
-              className={`h-9 pl-8 pr-7 rounded-full border text-xs font-bold appearance-none cursor-pointer focus:outline-none transition ${
-                sortBy !== 'default'
-                  ? 'tenant-primary-bg border-transparent shadow-xs'
-                  : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] text-stone-800 dark:text-zinc-200 hover:border-[var(--tenant-primary)]'
-              }`}
-            >
-              <option value="default" className="bg-white dark:bg-zinc-900 text-stone-900 dark:text-white">Ordenar</option>
-              <option value="price_asc" className="bg-white dark:bg-zinc-900 text-stone-900 dark:text-white">Menor precio</option>
-              <option value="price_desc" className="bg-white dark:bg-zinc-900 text-stone-900 dark:text-white">Mayor precio</option>
-              <option value="name_asc" className="bg-white dark:bg-zinc-900 text-stone-900 dark:text-white">Nombre A–Z</option>
-            </select>
-            <ChevronDown
-              className={`w-3.5 h-3.5 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none ${
-                sortBy !== 'default' ? 'text-[var(--tenant-contrast)] opacity-85' : 'opacity-60'
-              }`}
-            />
-          </div>
-
-          {/* Chip En Stock */}
-          <button
-            type="button"
-            onClick={() => setInStockOnly((v) => !v)}
-            className={`h-9 px-3.5 rounded-full border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer active:scale-[0.98] ${
-              inStockOnly
-                ? 'tenant-secondary-surface border-transparent shadow-xs'
-                : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] text-stone-700 dark:text-zinc-300 hover:border-[var(--tenant-primary)] hover:text-[var(--tenant-primary)]'
-            }`}
-          >
-            <span>En stock</span>
-          </button>
-
-          {/* Chip Favoritos */}
-          <button
-            type="button"
-            onClick={() => setIsFavoritesOnly(!isFavoritesOnly)}
-            className={`h-9 px-3.5 rounded-full border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer active:scale-[0.98] ${
-              isFavoritesOnly
-                ? 'bg-rose-500 text-white border-rose-500 shadow-xs'
-                : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_22%,transparent)] text-stone-700 dark:text-zinc-300 hover:text-rose-500 hover:border-rose-300'
-            }`}
-            title="Filtrar por favoritos"
-          >
-            <Heart className={`w-3.5 h-3.5 ${isFavoritesOnly ? 'fill-white' : 'text-rose-500/80'}`} />
-            <span>Favoritos</span>
-            {favoritesCount > 0 && <span className="font-mono text-[11px]">{favoritesCount}</span>}
-          </button>
-
-          {/* Chips rápidos de categorías (cambio en 1 toque) */}
-          {categories.slice(0, 8).map((cat) => {
-            const active = selectedCategory === cat.name && !isFavoritesOnly;
-            return (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => {
-                  setIsFavoritesOnly(false);
-                  setSelectedCategory(active ? 'all' : cat.name);
-                }}
-                className={`h-9 px-3.5 rounded-full border text-xs font-bold shrink-0 transition cursor-pointer active:scale-[0.98] ${
-                  active
-                    ? 'tenant-primary-bg border-transparent shadow-xs'
-                    : 'bg-[var(--tenant-card-bg)] border-[color-mix(in_srgb,var(--tenant-primary)_18%,transparent)] text-stone-700 dark:text-zinc-300 hover:border-[var(--tenant-primary)] hover:text-[var(--tenant-primary)]'
-                }`}
-              >
-                {cat.name}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Sub-barra minimalista: conteo limpio + Toggle Cuadrícula / Lista (Img 4 After) */}
-        <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
-          <div className="flex items-center gap-2 text-stone-500 dark:text-zinc-400 font-semibold">
-            <span>
-              <strong className="font-extrabold tenant-brand-heading">{totalProducts}</strong>{' '}
-              {totalProducts === 1 ? 'resultado' : 'resultados'}
-            </span>
-            {(selectedCategory !== 'all' || isFavoritesOnly || inStockOnly || sortBy !== 'default' || searchQuery) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedCategory('all');
-                  setIsFavoritesOnly(false);
-                  setInStockOnly(false);
-                  setSortBy('default');
-                  setSearchQuery('');
-                }}
-                className="text-[11px] font-bold tenant-primary-text hover:underline cursor-pointer"
-              >
-                · Limpiar
-              </button>
-            )}
-          </div>
-
-          <div
-            className="inline-flex items-center rounded-xl p-0.5 border"
-            style={{
-              backgroundColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 8%, var(--tenant-card-bg, #ffffff))',
-              borderColor: 'color-mix(in srgb, var(--tenant-primary, #dc2626) 20%, transparent)',
-            }}
-            role="group"
-            aria-label="Cambiar vista del catálogo"
-          >
-            <button
-              type="button"
-              onClick={() => setViewMode('grid')}
-              aria-label="Vista en cuadrícula"
-              aria-pressed={viewMode === 'grid'}
-              className={`p-1.5 rounded-lg transition cursor-pointer ${
-                viewMode === 'grid'
-                  ? 'tenant-primary-bg shadow-2xs'
-                  : 'text-stone-500 dark:text-zinc-400 hover:text-[var(--tenant-primary)]'
-              }`}
-            >
-              <LayoutGrid className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('list')}
-              aria-label="Vista en lista"
-              aria-pressed={viewMode === 'list'}
-              className={`p-1.5 rounded-lg transition cursor-pointer ${
-                viewMode === 'list'
-                  ? 'tenant-primary-bg shadow-2xs'
-                  : 'text-stone-500 dark:text-zinc-400 hover:text-[var(--tenant-primary)]'
-              }`}
-            >
-              <List className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
+        <StorefrontCatalogFilters
+          stores={stores}
+          selectedStoreId={selectedStoreId}
+          onSelectStore={setSelectedStoreId}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          businessName={businessName}
+          selectedCategory={selectedCategory}
+          onSelectCategory={(catName) => {
+            setIsFavoritesOnly(false);
+            setSelectedCategory(catName);
+          }}
+          onOpenCategoryModal={() => setIsCategoryModalOpen(true)}
+          sortBy={sortBy}
+          onSortChange={setSortBy}
+          inStockOnly={inStockOnly}
+          onToggleInStock={() => setInStockOnly((v) => !v)}
+          isFavoritesOnly={isFavoritesOnly}
+          onToggleFavorites={() => setIsFavoritesOnly(!isFavoritesOnly)}
+          favoritesCount={favoritesCount}
+          categories={categories}
+          totalProducts={totalProducts}
+          onResetFilters={() => {
+            setSelectedCategory('all');
+            setIsFavoritesOnly(false);
+            setInStockOnly(false);
+            setSortBy('default');
+            setSearchQuery('');
+          }}
+          viewMode={viewMode}
+          onViewModeChange={setViewMode}
+        />
       </div>
 
       {/* Grid de Productos (2 Columnas en móvil, 3 en tablet, 4 en desktop) */}
@@ -632,119 +605,53 @@ export function StorefrontCatalog({
                 priority={idx < 4}
                 exchangeRate={exchangeRate}
                 primaryCurrency={primaryCurrency}
+                secondaryCurrency={secondaryCurrency}
                 viewMode={viewMode}
               />
             ))}
           </div>
         )}
 
-        {/* BARRA DE PAGINACIÓN RESPONSIVA (Alto Contraste Impeccable) */}
-        {totalProducts > 0 && (
-          <div className="mt-8 p-3.5 sm:p-4 rounded-2xl bg-white dark:bg-[#141416] border border-stone-300/90 dark:border-zinc-800 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-xs">
-            {/* Selector de cantidad por página */}
-            <div className="flex items-center gap-2 text-xs w-full sm:w-auto justify-between sm:justify-start">
-              <span className="font-bold text-stone-700 dark:text-zinc-300">
-                Mostrar:
-              </span>
-              <div className="flex items-center gap-1 bg-stone-100 dark:bg-zinc-900 p-1 rounded-xl border border-stone-200 dark:border-zinc-800">
-                {[12, 24, 48].map((size) => (
-                  <button
-                    key={size}
-                    type="button"
-                    onClick={() => {
-                      setPageSize(size);
-                      const el = document.getElementById('catalog-filters-sticky');
-                      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                    }}
-                    className={`px-3 py-1 rounded-lg font-black text-xs transition cursor-pointer ${
-                      pageSize === size
-                        ? 'tenant-primary-bg text-white shadow-2xs'
-                        : 'text-stone-700 dark:text-zinc-300 hover:text-stone-950 dark:hover:text-white hover:bg-stone-200/60 dark:hover:bg-zinc-800'
-                    }`}
-                  >
-                    {size}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Contador de rango */}
-            <div className="text-xs text-stone-700 dark:text-zinc-300 font-semibold text-center">
-              Mostrando{' '}
-              <span className="font-extrabold text-stone-950 dark:text-white">
-                {(currentPage - 1) * pageSize + 1}
-              </span>{' '}
-              -{' '}
-              <span className="font-extrabold text-stone-950 dark:text-white">
-                {Math.min(currentPage * pageSize, totalProducts)}
-              </span>{' '}
-              de{' '}
-              <span className="font-extrabold text-stone-950 dark:text-white">{totalProducts}</span> productos
-            </div>
-
-            {/* Botones de Navegación de Alto Contraste */}
-            <div className="flex items-center gap-2 w-full sm:w-auto justify-center sm:justify-end">
-              <button
-                type="button"
-                onClick={() => {
-                  setCurrentPage((p) => Math.max(1, p - 1));
-                  const el = document.getElementById('catalog-filters-sticky');
-                  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                }}
-                disabled={currentPage === 1}
-                className="h-9 px-3.5 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-stone-100 dark:hover:bg-zinc-700 text-xs font-extrabold text-stone-950 dark:text-white shadow-2xs disabled:opacity-35 disabled:cursor-not-allowed disabled:bg-stone-100/60 dark:disabled:bg-zinc-900/60 disabled:border-stone-200 dark:disabled:border-zinc-800 transition flex items-center gap-1 cursor-pointer select-none"
-              >
-                <ChevronLeft className="w-4 h-4 stroke-[2.5]" />
-                <span>Anterior</span>
-              </button>
-
-              <div className="px-3.5 py-1.5 rounded-xl bg-stone-100 dark:bg-zinc-800 border border-stone-300 dark:border-zinc-700 text-xs font-mono font-black text-stone-950 dark:text-white min-w-[70px] text-center shadow-2xs">
-                {currentPage} / {totalPages}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setCurrentPage((p) => Math.min(totalPages, p + 1));
-                  const el = document.getElementById('catalog-filters-sticky');
-                  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                }}
-                disabled={currentPage === totalPages}
-                className="h-9 px-3.5 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-stone-100 dark:hover:bg-zinc-700 text-xs font-extrabold text-stone-950 dark:text-white shadow-2xs disabled:opacity-35 disabled:cursor-not-allowed disabled:bg-stone-100/60 dark:disabled:bg-zinc-900/60 disabled:border-stone-200 dark:disabled:border-zinc-800 transition flex items-center gap-1 cursor-pointer select-none"
-              >
-                <span>Siguiente</span>
-                <ChevronRight className="w-4 h-4 stroke-[2.5]" />
-              </button>
-            </div>
-          </div>
-        )}
+        <StorefrontCatalogPagination
+          currentPage={currentPage}
+          pageSize={pageSize}
+          totalProducts={totalProducts}
+          totalPages={totalPages}
+          onPageSizeChange={setPageSize}
+          onPageChange={setCurrentPage}
+          hasMoreCatalog={hasMoreCatalog}
+          loadingMoreCatalog={loadingMoreCatalog}
+          onLoadMoreCatalog={() => void loadMoreCatalogProducts()}
+        />
       </section>
 
-      {/* Modal / Bottom-Sheet de Selección de Categoría */}
-      <CategorySelectionModal
-        isOpen={isCategoryModalOpen}
-        onClose={() => setIsCategoryModalOpen(false)}
-        categories={categories}
-        selectedCategory={selectedCategory}
-        isFavoritesOnly={isFavoritesOnly}
-        onSelectCategory={(catName) => {
-          setSelectedCategory(catName);
-          setIsCategoryModalOpen(false);
-        }}
-        onToggleFavorites={() => {
-          setIsFavoritesOnly(!isFavoritesOnly);
-          if (!isFavoritesOnly) setSelectedCategory('all');
-        }}
-        totalProductsCount={products.length}
-        favoritesCount={favoritesCount}
-        getProductCountByCategory={getProductCountByCategory}
-      />
+      {isCategoryModalOpen && (
+        <CategorySelectionModal
+          isOpen={isCategoryModalOpen}
+          onClose={() => setIsCategoryModalOpen(false)}
+          categories={categories}
+          selectedCategory={selectedCategory}
+          isFavoritesOnly={isFavoritesOnly}
+          onSelectCategory={(catName) => {
+            setSelectedCategory(catName);
+            setIsCategoryModalOpen(false);
+          }}
+          onToggleFavorites={() => {
+            setIsFavoritesOnly(!isFavoritesOnly);
+            if (!isFavoritesOnly) setSelectedCategory('all');
+          }}
+          totalProductsCount={catalogTotalCount}
+          favoritesCount={favoritesCount}
+          getProductCountByCategory={getProductCountByCategory}
+        />
+      )}
 
       {/* Barra Inferior Flotante Móvil de Carrito */}
       <FloatingCartBar
         slug={slug}
         exchangeRate={exchangeRate}
         primaryCurrency={primaryCurrency}
+        secondaryCurrency={secondaryCurrency}
       />
     </div>
   );

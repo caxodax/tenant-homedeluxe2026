@@ -1,6 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertQuoteStoreScope,
+  isGlobalStoreAccess,
+  readPersistedAdminStoreId,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  resolveOperationalStoreId,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
+import { extractIdempotencyKey } from '@/lib/idempotency';
+import { addDaysToIsoDate, formatIsoDateInTimeZone } from '@/lib/reports/date-range';
+import { insertBnplTranches } from '@/lib/plugins/cxc-bnpl';
+import {
+  convertCurrencyAmount,
+  fetchLatestCrossRates,
+  resolveTenantSecondaryCurrency,
+} from '@/lib/currency';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -23,6 +41,7 @@ const createAccountSchema = z.object({
   down_payment_usd: z.number().min(0, 'La inicial no puede ser negativa').optional(),
   term_days: z.number().int().min(1, 'El plazo debe ser de al menos 1 día').default(15),
   notes: z.string().trim().optional().nullable(),
+  idempotency_key: z.string().trim().max(120).optional().nullable(),
   down_payment_method: z.string().trim().optional().nullable(),
   down_payment_currency: z.string().trim().optional(),
   down_payment_exchange_rate: z.number().positive().default(1.0),
@@ -38,34 +57,54 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'cxc', 'credit_cxc');
+    const ctx = await requireTenantStaffApi(slug, 'cxc', 'credit_cxc');
+    const { tenant } = ctx;
     const { searchParams } = new URL(request.url);
+    const effectiveStore = await readPersistedAdminStoreId(ctx, searchParams.get('store_id'));
+    const scope = await resolveAccessibleStoreScope(ctx, effectiveStore);
 
     const status = searchParams.get('status') || 'ALL';
     const accountType = searchParams.get('account_type') || 'ALL';
     const custodyStatus = searchParams.get('custody_status') || 'ALL';
     const search = searchParams.get('search') || '';
+    const sortBy = (searchParams.get('sort_by') || '').trim().toLowerCase();
+    const sortDir = searchParams.get('sort_dir') === 'desc' ? 'DESC' : 'ASC';
     const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10));
     const pageSize = Math.min(100, Math.max(1, parseInt(searchParams.get('pageSize') || '25', 10)));
     const offset = (page - 1) * pageSize;
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      // 1. Lazy update status a OVERDUE para cuentas vencidas
-      await client.query(`
-        UPDATE ${tenant.db_schema_name}.cxc_accounts
-        SET status = 'OVERDUE', updated_at = now()
-        WHERE status = 'CURRENT'
-          AND due_date < CURRENT_DATE
-          AND balance_usd > 0.00
-      `);
+      const tzRes = await client.query<{ local_today: string; month_start_utc: string }>(
+        scope.storeIds !== null
+          ? `SELECT to_char(platform.fn_store_local_date(s.tz), 'YYYY-MM-DD') AS local_today,
+                    (date_trunc('month', platform.fn_store_local_date(s.tz))::timestamp AT TIME ZONE s.tz) AS month_start_utc
+             FROM (SELECT platform.fn_resolve_timezone((SELECT timezone FROM ${tenant.db_schema_name}.stores WHERE is_active = true AND id = ANY($1::uuid[]) ORDER BY is_default DESC, created_at ASC LIMIT 1)) AS tz) s`
+          : `SELECT to_char(platform.fn_store_local_date(s.tz), 'YYYY-MM-DD') AS local_today,
+                    (date_trunc('month', platform.fn_store_local_date(s.tz))::timestamp AT TIME ZONE s.tz) AS month_start_utc
+             FROM (SELECT platform.fn_resolve_timezone((SELECT timezone FROM ${tenant.db_schema_name}.stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1)) AS tz) s`,
+        scope.storeIds !== null ? [scope.storeIds] : []
+      );
+      const localToday = tzRes.rows[0].local_today;
+      const monthStartUtc = tzRes.rows[0].month_start_utc;
 
-      // 2. Query con filtros
+      // PERF-04 / R3-09: Lectura pura sin mutar en GET (estado OVERDUE calculado con fecha local de sede)
+      const effectiveStatusExpr = `(CASE WHEN a.status = 'CURRENT' AND a.due_date < '${localToday}'::date AND COALESCE(a.balance_primary, a.balance_usd, 0) > 0.00 THEN 'OVERDUE' ELSE a.status END)`;
+
+      // Query con filtros
       const conditions: string[] = ['1=1'];
       const values: unknown[] = [];
       let paramIdx = 1;
+      const scopedJoin =
+        scope.storeIds !== null
+          ? `LEFT JOIN ${tenant.db_schema_name}.orders ord_sc ON ord_sc.id = a.order_id LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp_sc ON sp_sc.id = COALESCE(a.seller_id, a.opened_by)`
+          : '';
+      if (scope.storeIds !== null) {
+        conditions.push(`COALESCE(ord_sc.store_id, sp_sc.assigned_store_id) = ANY($${paramIdx++}::uuid[])`);
+        values.push(scope.storeIds);
+      }
 
       if (status !== 'ALL') {
-        conditions.push(`a.status = $${paramIdx++}`);
+        conditions.push(`${effectiveStatusExpr} = $${paramIdx++}`);
         values.push(status);
       }
 
@@ -81,11 +120,15 @@ export async function GET(
 
       if (search.trim()) {
         conditions.push(`(
-          c.name ILIKE $${paramIdx} OR 
-          c.phone ILIKE $${paramIdx} OR 
-          COALESCE(c.id_number, '') ILIKE $${paramIdx} OR 
           a.account_number ILIKE $${paramIdx} OR
-          COALESCE(a.external_reference, '') ILIKE $${paramIdx}
+          a.external_reference ILIKE $${paramIdx} OR
+          a.customer_id IN (
+            SELECT c_src.id
+            FROM ${tenant.db_schema_name}.customers c_src
+            WHERE c_src.name ILIKE $${paramIdx}
+               OR c_src.phone ILIKE $${paramIdx}
+               OR c_src.id_number ILIKE $${paramIdx}
+          )
         )`);
         values.push(`%${search.trim()}%`);
         paramIdx++;
@@ -98,45 +141,106 @@ export async function GET(
         SELECT count(*)::int as total
         FROM ${tenant.db_schema_name}.cxc_accounts a
         JOIN ${tenant.db_schema_name}.customers c ON c.id = a.customer_id
+        ${scopedJoin}
         WHERE ${whereClause}
       `, values);
       const totalCount = countRes.rows[0]?.total || 0;
 
-      // Accounts list
+      const localTodayIdx = paramIdx++;
+      const cxcOrderMap: Record<string, string> = {
+        account: `a.account_number ${sortDir}, a.id ${sortDir}`,
+        customer: `c.name ${sortDir}, a.account_number ASC, a.id ASC`,
+        type: `a.account_type ${sortDir}, a.due_date ASC, a.id ASC`,
+        original: `COALESCE(a.original_amount_primary, a.original_amount_usd, 0) ${sortDir}, a.id ASC`,
+        paid: `COALESCE(a.total_paid_primary, a.total_paid_usd, 0) ${sortDir}, a.id ASC`,
+        balance: `COALESCE(a.balance_primary, a.balance_usd, 0) ${sortDir}, a.id ASC`,
+        progress: `(CASE WHEN COALESCE(a.original_amount_primary, a.original_amount_usd, 0) > 0 THEN COALESCE(a.total_paid_primary, a.total_paid_usd, 0) / COALESCE(a.original_amount_primary, a.original_amount_usd, 0) ELSE 1 END) ${sortDir}, a.id ASC`,
+        due: `(CASE WHEN ${effectiveStatusExpr} = 'SETTLED' THEN 2147483647 ELSE (a.due_date - $${localTodayIdx}::date) END) ${sortDir}, a.due_date ${sortDir}, a.id ASC`,
+      };
+      const cxcOrderBy =
+        cxcOrderMap[sortBy] ||
+        `CASE WHEN ${effectiveStatusExpr} = 'OVERDUE' THEN 1 WHEN ${effectiveStatusExpr} = 'CURRENT' THEN 2 ELSE 3 END,
+          a.due_date ASC,
+          a.created_at DESC`;
+
+      // Accounts list (paginación estricta antes de agregar tramos y conteo de pagos)
       const listQuery = `
-        SELECT 
-          a.id,
-          a.account_number,
-          a.order_id,
-          a.customer_id,
-          c.name as customer_name,
-          c.phone as customer_phone,
-          c.id_number as customer_id_number,
-          a.seller_id,
-          sp.full_name as seller_name,
-          a.account_type,
-          a.document_type,
-          a.financing_provider,
-          a.external_reference,
-          a.custody_status,
-          a.original_amount_primary,
-          a.original_amount_usd,
-          a.down_payment_primary,
-          a.down_payment_usd,
-          a.down_payment_percent,
-          a.financed_amount_primary,
-          a.financed_amount_usd,
-          a.balance_primary,
-          a.balance_usd,
-          a.total_paid_primary,
-          a.total_paid_usd,
-          a.term_days,
-          a.issue_date,
-          a.due_date,
-          a.status,
-          a.notes,
-          a.created_at,
-          (a.due_date - CURRENT_DATE) as days_remaining,
+        WITH paged_accounts AS (
+          SELECT
+            a.id,
+            a.account_number,
+            a.order_id,
+            a.customer_id,
+            c.name as customer_name,
+            c.phone as customer_phone,
+            c.id_number as customer_id_number,
+            a.seller_id,
+            sp.full_name as seller_name,
+            a.account_type,
+            a.document_type,
+            a.financing_provider,
+            a.external_reference,
+            a.custody_status,
+            a.original_amount_primary,
+            a.original_amount_usd,
+            a.down_payment_primary,
+            a.down_payment_usd,
+            a.down_payment_percent,
+            a.financed_amount_primary,
+            a.financed_amount_usd,
+            a.balance_primary,
+            a.balance_usd,
+            a.total_paid_primary,
+            a.total_paid_usd,
+            a.term_days,
+            a.issue_date,
+            a.due_date,
+            ${effectiveStatusExpr} as status,
+            a.notes,
+            a.created_at,
+            (a.due_date - $${localTodayIdx}::date) as days_remaining,
+            ROW_NUMBER() OVER (ORDER BY ${cxcOrderBy})::int AS _sort_pos
+          FROM ${tenant.db_schema_name}.cxc_accounts a
+          JOIN ${tenant.db_schema_name}.customers c ON c.id = a.customer_id
+          LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp ON sp.id = a.seller_id
+          ${scopedJoin}
+          WHERE ${whereClause}
+          ORDER BY ${cxcOrderBy}
+          LIMIT $${paramIdx++} OFFSET $${paramIdx++}
+        )
+        SELECT
+          pa.id,
+          pa.account_number,
+          pa.order_id,
+          pa.customer_id,
+          pa.customer_name,
+          pa.customer_phone,
+          pa.customer_id_number,
+          pa.seller_id,
+          pa.seller_name,
+          pa.account_type,
+          pa.document_type,
+          pa.financing_provider,
+          pa.external_reference,
+          pa.custody_status,
+          pa.original_amount_primary,
+          pa.original_amount_usd,
+          pa.down_payment_primary,
+          pa.down_payment_usd,
+          pa.down_payment_percent,
+          pa.financed_amount_primary,
+          pa.financed_amount_usd,
+          pa.balance_primary,
+          pa.balance_usd,
+          pa.total_paid_primary,
+          pa.total_paid_usd,
+          pa.term_days,
+          pa.issue_date,
+          pa.due_date,
+          pa.status,
+          pa.notes,
+          pa.created_at,
+          pa.days_remaining,
           (
             SELECT jsonb_agg(
               jsonb_build_object(
@@ -155,51 +259,58 @@ export async function GET(
               ) ORDER BY t.tranche_number ASC
             )
             FROM ${tenant.db_schema_name}.cxc_financing_tranches t
-            WHERE t.account_id = a.id
+            WHERE t.account_id = pa.id
           ) as tranches,
           (
             SELECT count(*)::int
             FROM ${tenant.db_schema_name}.cxc_payments p
-            WHERE p.account_id = a.id
+            WHERE p.account_id = pa.id
           ) as payments_count
-        FROM ${tenant.db_schema_name}.cxc_accounts a
-        JOIN ${tenant.db_schema_name}.customers c ON c.id = a.customer_id
-        LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp ON sp.id = a.seller_id
-        WHERE ${whereClause}
-        ORDER BY 
-          CASE WHEN a.status = 'OVERDUE' THEN 1 WHEN a.status = 'CURRENT' THEN 2 ELSE 3 END,
-          a.due_date ASC,
-          a.created_at DESC
-        LIMIT $${paramIdx++} OFFSET $${paramIdx++}
+        FROM paged_accounts pa
+        ORDER BY pa._sort_pos ASC
       `;
 
-      const listValues = [...values, pageSize, offset];
+      const listValues = [...values, localToday, pageSize, offset];
       const listRes = await client.query(listQuery, listValues);
 
       // KPI Aggregates (Estándar multimoneda _primary con alias de compatibilidad)
+      const kpiParams: unknown[] = [monthStartUtc];
+      if (scope.storeIds !== null) kpiParams.push(scope.storeIds);
+      const kpiPaymentScopeSql =
+        scope.storeIds !== null
+          ? `JOIN ${tenant.db_schema_name}.cxc_accounts a2 ON a2.id = cp.account_id
+             LEFT JOIN ${tenant.db_schema_name}.orders o2 ON o2.id = a2.order_id
+             LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp2 ON sp2.id = COALESCE(a2.seller_id, a2.opened_by)`
+          : '';
+      const kpiPaymentFilter =
+        scope.storeIds !== null ? `AND COALESCE(o2.store_id, sp2.assigned_store_id) = ANY($2::uuid[])` : '';
       const kpisRes = await client.query(`
         SELECT 
-          COALESCE(sum(CASE WHEN status IN ('CURRENT', 'OVERDUE') THEN balance_primary ELSE 0 END), 0.00)::numeric(12,2) as total_receivable_primary,
-          COALESCE(sum(CASE WHEN status IN ('CURRENT', 'OVERDUE') THEN balance_primary ELSE 0 END), 0.00)::numeric(12,2) as total_receivable_usd,
-          COALESCE(sum(CASE WHEN status = 'OVERDUE' THEN balance_primary ELSE 0 END), 0.00)::numeric(12,2) as overdue_amount_primary,
-          COALESCE(sum(CASE WHEN status = 'OVERDUE' THEN balance_primary ELSE 0 END), 0.00)::numeric(12,2) as overdue_amount_usd,
-          count(CASE WHEN account_type = 'LAYAWAY' AND custody_status = 'IN_CUSTODY' THEN 1 END)::int as layaways_in_custody_count,
-          COALESCE(sum(CASE WHEN account_type = 'LAYAWAY' AND custody_status = 'IN_CUSTODY' THEN balance_primary ELSE 0 END), 0.00)::numeric(12,2) as layaways_in_custody_balance_primary,
-          COALESCE(sum(CASE WHEN account_type = 'LAYAWAY' AND custody_status = 'IN_CUSTODY' THEN balance_primary ELSE 0 END), 0.00)::numeric(12,2) as layaways_in_custody_balance_usd,
-          COALESCE(sum(CASE WHEN account_type = 'BNPL_FINANCING' AND status IN ('CURRENT', 'OVERDUE') THEN balance_primary ELSE 0 END), 0.00)::numeric(12,2) as cashea_pending_primary,
-          COALESCE(sum(CASE WHEN account_type = 'BNPL_FINANCING' AND status IN ('CURRENT', 'OVERDUE') THEN balance_primary ELSE 0 END), 0.00)::numeric(12,2) as cashea_pending_usd,
+          COALESCE(sum(CASE WHEN ${effectiveStatusExpr} IN ('CURRENT', 'OVERDUE') THEN a.balance_primary ELSE 0 END), 0.00)::numeric(12,2) as total_receivable_primary,
+          COALESCE(sum(CASE WHEN ${effectiveStatusExpr} IN ('CURRENT', 'OVERDUE') THEN a.balance_primary ELSE 0 END), 0.00)::numeric(12,2) as total_receivable_usd,
+          COALESCE(sum(CASE WHEN ${effectiveStatusExpr} = 'OVERDUE' THEN a.balance_primary ELSE 0 END), 0.00)::numeric(12,2) as overdue_amount_primary,
+          COALESCE(sum(CASE WHEN ${effectiveStatusExpr} = 'OVERDUE' THEN a.balance_primary ELSE 0 END), 0.00)::numeric(12,2) as overdue_amount_usd,
+          count(CASE WHEN a.account_type = 'LAYAWAY' AND a.custody_status = 'IN_CUSTODY' THEN 1 END)::int as layaways_in_custody_count,
+          COALESCE(sum(CASE WHEN a.account_type = 'LAYAWAY' AND a.custody_status = 'IN_CUSTODY' THEN a.balance_primary ELSE 0 END), 0.00)::numeric(12,2) as layaways_in_custody_balance_primary,
+          COALESCE(sum(CASE WHEN a.account_type = 'LAYAWAY' AND a.custody_status = 'IN_CUSTODY' THEN a.balance_primary ELSE 0 END), 0.00)::numeric(12,2) as layaways_in_custody_balance_usd,
+          COALESCE(sum(CASE WHEN a.account_type = 'BNPL_FINANCING' AND ${effectiveStatusExpr} IN ('CURRENT', 'OVERDUE') THEN a.balance_primary ELSE 0 END), 0.00)::numeric(12,2) as cashea_pending_primary,
+          COALESCE(sum(CASE WHEN a.account_type = 'BNPL_FINANCING' AND ${effectiveStatusExpr} IN ('CURRENT', 'OVERDUE') THEN a.balance_primary ELSE 0 END), 0.00)::numeric(12,2) as cashea_pending_usd,
           (
-            SELECT COALESCE(sum(amount_primary), 0.00)::numeric(12,2)
-            FROM ${tenant.db_schema_name}.cxc_payments
-            WHERE created_at >= date_trunc('month', CURRENT_DATE)
+            SELECT COALESCE(sum(cp.amount_primary), 0.00)::numeric(12,2)
+            FROM ${tenant.db_schema_name}.cxc_payments cp
+            ${kpiPaymentScopeSql}
+            WHERE cp.created_at >= $1::timestamptz ${kpiPaymentFilter}
           ) as month_collected_primary,
           (
-            SELECT COALESCE(sum(amount_primary), 0.00)::numeric(12,2)
-            FROM ${tenant.db_schema_name}.cxc_payments
-            WHERE created_at >= date_trunc('month', CURRENT_DATE)
+            SELECT COALESCE(sum(cp.amount_primary), 0.00)::numeric(12,2)
+            FROM ${tenant.db_schema_name}.cxc_payments cp
+            ${kpiPaymentScopeSql}
+            WHERE cp.created_at >= $1::timestamptz ${kpiPaymentFilter}
           ) as month_collected_usd
-        FROM ${tenant.db_schema_name}.cxc_accounts
-      `);
+        FROM ${tenant.db_schema_name}.cxc_accounts a
+        ${scopedJoin}
+        ${scope.storeIds !== null ? 'WHERE COALESCE(ord_sc.store_id, sp_sc.assigned_store_id) = ANY($2::uuid[])' : ''}
+      `, kpiParams);
 
       return NextResponse.json({
         success: true,
@@ -224,14 +335,10 @@ export async function GET(
       });
     });
   } catch (error) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error fetching CXC accounts:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error al obtener cartera CxC' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(error, 'Error al obtener cartera CxC', {
+      defaultStatus: 500,
+      logLabel: '[cxc/accounts GET]',
+    });
   }
 }
 
@@ -245,7 +352,11 @@ export async function POST(
     const { tenant, staff } = ctx;
     const staffProfileId = ctx.isSuperAdmin ? null : staff.id;
     const body = await request.json();
-    const parsed = createAccountSchema.safeParse(body);
+    const headerIdempKey = extractIdempotencyKey(body?.idempotency_key, request.headers);
+    const parsed = createAccountSchema.safeParse({
+      ...body,
+      idempotency_key: headerIdempKey ?? body?.idempotency_key ?? null,
+    });
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -255,8 +366,25 @@ export async function POST(
     }
 
     const data = parsed.data;
+    const idempKey = data.idempotency_key || headerIdempKey || null;
 
     return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      if (idempKey) {
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext('cxc_acc:' || $1))`, [idempKey]);
+        const exRes = await client.query(
+          `SELECT * FROM cxc_accounts WHERE idempotency_key = $1 LIMIT 1`,
+          [idempKey]
+        );
+        if ((exRes.rowCount || 0) > 0) {
+          return NextResponse.json({
+            success: true,
+            idempotent_replay: true,
+            account: exRes.rows[0],
+          });
+        }
+      }
+
+      let resolvedStoreId: string | null = null;
       if (data.shift_id) {
         const shiftRes = await client.query(
           `SELECT cs.status, cr.store_id
@@ -268,13 +396,80 @@ export async function POST(
         if (shiftRes.rowCount === 0 || shiftRes.rows[0].status !== 'OPEN') {
           throw new TenantAuthError('El turno de caja seleccionado no existe o ya cerró.', 400);
         }
-        await resolveOperationalStoreId(ctx, shiftRes.rows[0].store_id);
+        resolvedStoreId = await resolveOperationalStoreId(ctx, shiftRes.rows[0].store_id, { client });
       }
 
+      const scope = await resolveAccessibleStoreScope(ctx, undefined, { client });
       const setRes = await client.query(
-        `SELECT COALESCE(primary_currency, 'USD') AS primary_currency FROM settings WHERE key = 'general' LIMIT 1`
+        `SELECT COALESCE(primary_currency, 'USD') AS primary_currency,
+                NULLIF(upper(trim(secondary_currency)), '') AS secondary_currency,
+                COALESCE(NULLIF(exchange_rate, 0), 1.0)::numeric AS exchange_rate
+         FROM settings WHERE key = 'general' LIMIT 1`
       );
       const primaryCurrency = String(setRes.rows[0]?.primary_currency || 'USD').toUpperCase();
+      const secondaryCurrency = resolveTenantSecondaryCurrency(
+        setRes.rows[0]?.secondary_currency,
+        primaryCurrency,
+        ctx.activePlugins.includes('local_venezuela')
+      );
+      const settingsRate = Number(setRes.rows[0]?.exchange_rate || 1.0);
+
+      let authoritativeOriginal: number | null = null;
+      let authoritativeRate = Number(data.down_payment_exchange_rate || settingsRate || 1.0);
+      if (data.order_id) {
+        const ordRes = await client.query(
+          `SELECT id, store_id, status, total_primary, exchange_rate_applied
+           FROM orders WHERE id = $1 FOR UPDATE`,
+          [data.order_id]
+        );
+        if (ordRes.rowCount === 0) {
+          throw new TenantAuthError('La orden asociada no existe.', 404);
+        }
+        const ord = ordRes.rows[0];
+        if (String(ord.status || '').toUpperCase() === 'CANCELLED') {
+          throw new TenantAuthError('No se puede abrir CxC para una orden anulada.', 400);
+        }
+        assertStoreInScope(scope, ord.store_id, 'orden de venta', { allowNullForGlobalOnly: true });
+        resolvedStoreId = ord.store_id || resolvedStoreId;
+
+        const dupOrdAcc = await client.query(
+          `SELECT * FROM cxc_accounts WHERE order_id = $1 AND status <> 'CANCELLED' LIMIT 1`,
+          [data.order_id]
+        );
+        if ((dupOrdAcc.rowCount || 0) > 0) {
+          if (idempKey && dupOrdAcc.rows[0].idempotency_key === idempKey) {
+            return NextResponse.json({
+              success: true,
+              idempotent_replay: true,
+              account: dupOrdAcc.rows[0],
+            });
+          }
+          throw new TenantAuthError('La orden ya posee una cuenta CxC activa.', 409);
+        }
+
+        authoritativeOriginal = Number(ord.total_primary ?? 0);
+        authoritativeRate = Number(ord.exchange_rate_applied || settingsRate || 1.0);
+      } else {
+        if (!data.shift_id) {
+          resolvedStoreId = await resolveOperationalStoreId(ctx, null, { client });
+        }
+        if (data.seller_id) {
+          await assertQuoteStoreScope(client, scope, { sales_rep_id: data.seller_id });
+        }
+        if (!isGlobalStoreAccess(ctx)) {
+          authoritativeRate = settingsRate;
+        }
+      }
+      const effectiveSellerId = data.seller_id || (!isGlobalStoreAccess(ctx) ? staffProfileId : null);
+
+      const tzRes = await client.query<{ timezone: string | null }>(
+        resolvedStoreId
+          ? `SELECT timezone FROM stores WHERE id = $1 LIMIT 1`
+          : `SELECT timezone FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+        resolvedStoreId ? [resolvedStoreId] : []
+      );
+      const localTodayIso = formatIsoDateInTimeZone(new Date(), tzRes.rows[0]?.timezone);
+      const dueDateIso = addDaysToIsoDate(localTodayIso, data.term_days);
 
       // 1. Obtener o crear cliente
       let customerId = data.customer_id;
@@ -303,15 +498,20 @@ export async function POST(
         [`"${tenant.db_schema_name}".cxc_account_seq`]
       );
       const seqNumber = String(seqRes.rows[0].seq).padStart(5, '0');
-      const now = new Date();
-      const yyyymm = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const yyyymm = localTodayIso.slice(0, 7).replace('-', '');
       const accountNumber = `CXC-${yyyymm}-${seqNumber}`;
 
       // 3. Montos y plazos en estándar _primary
-      const rawOriginal = data.original_amount_primary ?? data.original_amount_usd ?? 0;
+      const rawOriginal =
+        authoritativeOriginal !== null
+          ? authoritativeOriginal
+          : (data.original_amount_primary ?? data.original_amount_usd ?? 0);
       const rawDown = data.down_payment_primary ?? data.down_payment_usd ?? 0;
       const originalAmountPrimary = Number(rawOriginal.toFixed(2));
       const downPaymentPrimary = Number(rawDown.toFixed(2));
+      if (downPaymentPrimary > originalAmountPrimary + 0.005) {
+        throw new TenantAuthError('El abono inicial no puede superar el monto total de la cuenta.', 400);
+      }
       const financedAmountPrimary = Number(Math.max(0, originalAmountPrimary - downPaymentPrimary).toFixed(2));
       const downPercent =
         originalAmountPrimary > 0
@@ -321,7 +521,7 @@ export async function POST(
       const initialStatus = balancePrimary <= 0.0 ? 'SETTLED' : 'CURRENT';
       const custodyStatus = data.account_type === 'LAYAWAY' ? 'IN_CUSTODY' : 'NOT_APPLICABLE';
 
-      // 4. Insertar cuenta CxC (Estándar multimoneda _primary + columnas legadas sincronizadas por trigger/SQL)
+      // 4. Insertar cuenta CxC (Estándar multimoneda _primary + idempotencia R3-10)
       const insertAccRes = await client.query(
         `INSERT INTO cxc_accounts (
           account_number,
@@ -349,18 +549,19 @@ export async function POST(
           due_date,
           status,
           notes,
-          opened_by
+          opened_by,
+          idempotency_key
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
           $10, $11, $11, $12, $13, $13, $14, $14, 0.00, 0.00,
-          $15, CURRENT_DATE, CURRENT_DATE + $15 * INTERVAL '1 day',
-          $16, $17, $18
+          $15::int, $16::date, $17::date,
+          $18, $19, $20, $21
         ) RETURNING *`,
         [
           accountNumber,
           data.order_id || null,
           customerId,
-          data.seller_id || null,
+          effectiveSellerId,
           data.account_type,
           data.document_type,
           data.financing_provider || (data.account_type === 'BNPL_FINANCING' ? 'Cashea' : null),
@@ -372,27 +573,20 @@ export async function POST(
           financedAmountPrimary,
           balancePrimary,
           data.term_days,
+          localTodayIso,
+          dueDateIso,
           initialStatus,
           data.notes || null,
           staffProfileId,
+          idempKey,
         ]
       );
 
       const newAccount = insertAccRes.rows[0];
 
-      // 5. Si es BNPL (Cashea / Krece), crear tranches automáticos (Bloque 1 y Bloque 2)
+      // 5. Si es BNPL (Cashea / Krece), crear 3 cuotas quincenales canónicas
       if (data.account_type === 'BNPL_FINANCING' && financedAmountPrimary > 0) {
-        const tranche1Amount = Number((financedAmountPrimary / 2).toFixed(2));
-        const tranche2Amount = Number((financedAmountPrimary - tranche1Amount).toFixed(2));
-
-        await client.query(
-          `INSERT INTO cxc_financing_tranches (
-            account_id, tranche_number, tranche_name, expected_amount_primary, expected_amount_usd, expected_date, status
-          ) VALUES
-          ($1, 1, 'Bloque 1 (14 días)', $2, $2, CURRENT_DATE + INTERVAL '14 days', 'PENDING'),
-          ($1, 2, 'Bloque 2 (30 días)', $3, $3, CURRENT_DATE + INTERVAL '30 days', 'PENDING')`,
-          [newAccount.id, tranche1Amount, tranche2Amount]
-        );
+        await insertBnplTranches(client, newAccount.id, financedAmountPrimary, localTodayIso);
       }
 
       // 6. Si hubo inicial inmediata, registrar el abono
@@ -402,12 +596,25 @@ export async function POST(
           [`"${tenant.db_schema_name}".cxc_receipt_seq`]
         );
         const recNumber = `REC-${yyyymm}-${String(recSeqRes.rows[0].seq).padStart(5, '0')}`;
-        const exRate = Number(data.down_payment_exchange_rate || 1.0);
+        const exRate = Math.max(authoritativeRate || 1, 0.0001);
         const downCurrency = String(data.down_payment_currency || primaryCurrency).toUpperCase();
-        const origAmt =
-          downCurrency === primaryCurrency
-            ? downPaymentPrimary
-            : Number((downPaymentPrimary * exRate).toFixed(2));
+        const crossRates =
+          ctx.activePlugins.includes('local_venezuela') &&
+          downCurrency !== primaryCurrency &&
+          downCurrency !== secondaryCurrency
+            ? await fetchLatestCrossRates(client)
+            : null;
+        const origAmt = convertCurrencyAmount({
+          amount: downPaymentPrimary,
+          fromCurrency: primaryCurrency,
+          toCurrency: downCurrency,
+          primaryCurrency,
+          secondaryCurrency,
+          exchangeRate: exRate,
+          rateVesUsd: crossRates?.rateVesUsd,
+          rateEurUsd: crossRates?.rateEurUsd,
+          strict: true,
+        });
 
         await client.query(
           `INSERT INTO cxc_payments (
@@ -463,13 +670,9 @@ export async function POST(
       });
     });
   } catch (error) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error creating CXC account:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error al crear cuenta CxC' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(error, 'Error al crear cuenta CxC', {
+      defaultStatus: 500,
+      logLabel: '[cxc/accounts POST]',
+    });
   }
 }

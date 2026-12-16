@@ -2,17 +2,23 @@ import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
 import {
   assertCanManageTenantPlugin,
+  assertGlobalStoreAccess,
+  readPersistedAdminStoreId,
   requireTenantStaffApi,
+  resolveAccessibleStoreScope,
   TenantAuthError,
 } from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
+import { formatIsoDateInTimeZone } from '@/lib/reports/date-range';
+import { FISCAL_PERIOD_REGEX } from '@/lib/security/http-sanitize';
 import {
   fetchOfficialBcvRate,
   generateLedgerCsvFromCommercialDocs,
   generateSeniatIvaWithholdingTxt,
   generateSeniatIslrWithholdingXml,
   calculateEffectiveRate,
-  BcvRegimeMode,
+  getCaracasIsoDate,
+  type BcvRegimeMode,
   type CommercialDocForLedger,
   type WithholdingExportLine,
 } from '@/lib/plugins/local-venezuela';
@@ -32,15 +38,39 @@ export async function GET(
     const format = request.nextUrl.searchParams.get('format');
 
     // 1. Exportaciones regulatorias en streaming desde núcleo universal commercial_documents & tax_withholding_vouchers
-    const exportPeriod = request.nextUrl.searchParams.get('period') || new Date().toISOString().slice(0, 7);
+    const requestedPeriod = request.nextUrl.searchParams.get('period')?.trim() || '';
     if (format === 'csv' || format === 'sales_csv' || format === 'purchases_csv' || format === 'iva_txt' || format === 'islr_xml') {
-      const data = await withTenantDb(schema, null, async (client) => {
+      if (requestedPeriod && !FISCAL_PERIOD_REGEX.test(requestedPeriod)) {
+        return NextResponse.json(
+          { error: 'Período fiscal inválido. Usa el formato YYYY-MM.' },
+          { status: 400 }
+        );
+      }
+      const requestedStoreId = await readPersistedAdminStoreId(
+        ctx,
+        request.nextUrl.searchParams.get('store_id')
+      );
+      const scope = await resolveAccessibleStoreScope(ctx, requestedStoreId);
+      const resolvedData = await withTenantDb(schema, null, async (client) => {
+        let resolvedPeriod = requestedPeriod;
+        if (!resolvedPeriod) {
+          const tzRes = await client.query<{ timezone: string | null }>(
+            scope.storeIds !== null
+              ? `SELECT timezone FROM stores WHERE is_active = true AND id = ANY($1::uuid[]) ORDER BY is_default DESC, created_at ASC LIMIT 1`
+              : `SELECT timezone FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+            scope.storeIds !== null ? [scope.storeIds] : []
+          );
+          resolvedPeriod = formatIsoDateInTimeZone(new Date(), tzRes.rows[0]?.timezone).slice(0, 7);
+        }
+
         const sRes = await client.query(`SELECT business_name, value FROM settings WHERE key = 'general' LIMIT 1`);
         const emitterRif = sRes.rows[0]?.value?.fiscal_rif || 'J-50123456-7';
         const emitterName = sRes.rows[0]?.business_name || tenant.name;
 
         if (format === 'iva_txt' || format === 'islr_xml') {
           const taxCat = format === 'iva_txt' ? 'INDIRECT_TAX' : 'INCOME_TAX';
+          const wParams: unknown[] = [taxCat, resolvedPeriod];
+          const wStoreFilter = scope.storeIds !== null ? (wParams.push(scope.storeIds), 'AND v.store_id = ANY($3::uuid[])') : '';
           const wRes = await client.query(
             `SELECT v.certificate_number, v.tax_period, v.issued_at, v.party_tax_id_type, v.party_tax_id_number,
                     v.exchange_rate_applied, l.referenced_doc_type, l.referenced_doc_sequence,
@@ -54,13 +84,16 @@ export async function GET(
                AND v.status = 'POSTED'
                AND v.tax_category = $1
                AND v.tax_period = $2
+               ${wStoreFilter}
              ORDER BY v.issued_at ASC, v.certificate_number ASC`,
-            [taxCat, exportPeriod]
+            wParams
           );
-          return { emitterRif, emitterName, rows: wRes.rows };
+          return { emitterRif, emitterName, rows: wRes.rows, period: resolvedPeriod };
         }
 
         const dir = format === 'purchases_csv' ? 'PURCHASE' : 'SALE';
+        const dParams: unknown[] = [dir, resolvedPeriod];
+        const dStoreFilter = scope.storeIds !== null ? (dParams.push(scope.storeIds), 'AND d.store_id = ANY($3::uuid[])') : '';
         const dRes = await client.query(
           `SELECT d.id, d.direction, d.document_type, d.document_number, d.control_code,
                   orig.document_number AS origin_document_number, d.issue_date, d.status,
@@ -72,16 +105,19 @@ export async function GET(
            LEFT JOIN commercial_documents orig ON orig.id = d.origin_document_id
            WHERE d.direction = $1
              AND d.document_type IN ('INVOICE', 'CREDIT_NOTE', 'DEBIT_NOTE')
-             AND to_char(d.issue_date, 'YYYY-MM') = $2
+             AND d.issue_date >= ($2 || '-01')::date
+             AND d.issue_date < (($2 || '-01')::date + interval '1 month')::date
+             ${dStoreFilter}
            ORDER BY d.issue_date ASC, d.sequence_number ASC`,
-          [dir, exportPeriod]
+          dParams
         );
-        return { emitterRif, emitterName, rows: dRes.rows };
+        return { emitterRif, emitterName, rows: dRes.rows, period: resolvedPeriod };
       });
-
+      const exportPeriod = resolvedData.period;
+      const data = resolvedData;
       let content = '';
       let contentType = 'text/csv; charset=utf-8';
-      let filename = `Libro_Ventas_${exportPeriod}.csv`;
+      let filename = '';
 
       if (format === 'iva_txt') {
         content = generateSeniatIvaWithholdingTxt({
@@ -124,27 +160,27 @@ export async function GET(
           'Content-Type': contentType,
           'Content-Disposition': `attachment; filename="${filename}"`,
           'Cache-Control': 'private, no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "sandbox; default-src 'none'",
         },
       });
     }
 
     // 2. Información bimonetaria completa en una única conexión transaccional (DB-06)
     const { settingsRow, historyRows, pluginConfigRow } = await withTenantDb(schema, null, async (client) => {
-      const [s, h, p] = await Promise.all([
-        client.query(
-          `SELECT exchange_rate, secondary_currency, primary_currency, value FROM settings WHERE key = 'general' LIMIT 1`
-        ),
-        client.query(`
-          SELECT id, date_rate, rate_ves_usd, rate_eur_usd, rate_usdt, source, created_at
-          FROM exchange_rate_history
-          ORDER BY date_rate DESC
-          LIMIT 50
-        `),
-        client.query(
-          `SELECT is_active, config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela'`,
-          [tenant.id]
-        ),
-      ]);
+      const s = await client.query(
+        `SELECT exchange_rate, secondary_currency, primary_currency, value FROM settings WHERE key = 'general' LIMIT 1`
+      );
+      const h = await client.query(`
+        SELECT id, date_rate, rate_ves_usd, rate_eur_usd, rate_usdt, source, created_at
+        FROM exchange_rate_history
+        ORDER BY date_rate DESC
+        LIMIT 50
+      `);
+      const p = await client.query(
+        `SELECT is_active, config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela'`,
+        [tenant.id]
+      );
       return {
         settingsRow: s.rows[0],
         historyRows: h.rows,
@@ -159,7 +195,8 @@ export async function GET(
     const fallbackRate = primaryCurrency === 'EUR' ? (liveBcv.eurRate || liveBcv.usdRate) : liveBcv.usdRate;
 
     // Calcular variación día contra día para el historial inmutable
-    const historyWithVariation = historyRows.map((row: any, idx: number, arr: any[]) => {
+    const historyWithVariation = historyRows.map(
+      (row: { rate_ves_usd: string } & Record<string, unknown>, idx: number, arr: Array<{ rate_ves_usd: string }>) => {
       const prev = arr[idx + 1];
       let variation = 0;
       if (prev && parseFloat(prev.rate_ves_usd) > 0) {
@@ -236,6 +273,7 @@ export async function POST(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'settings');
+    assertGlobalStoreAccess(ctx, 'configuración monetaria y fiscal');
     const { tenant } = ctx;
     const schema = tenant.db_schema_name;
 
@@ -256,7 +294,7 @@ export async function POST(
         'PLUGIN_INACTIVE'
       );
     }
-    const today = new Date().toISOString().split('T')[0];
+    const today = getCaracasIsoDate();
 
     if (payload.action === 'set_base_currency') {
       const selectedCurr = payload.currency;
@@ -271,8 +309,8 @@ export async function POST(
         if (selectedCurr === 'EUR') {
           await client.query(`
             INSERT INTO payment_methods (code, name, currency, is_active, plugin_id)
-            VALUES ('CASH_EUR', 'Efectivo Euros (€)', 'LOCAL', true, 'local_venezuela')
-            ON CONFLICT (code) DO UPDATE SET is_active = true, name = 'Efectivo Euros (€)';
+            VALUES ('CASH_EUR', 'Efectivo Euros (€)', 'EUR', true, 'local_venezuela')
+            ON CONFLICT (code) DO UPDATE SET is_active = true, name = 'Efectivo Euros (€)', currency = 'EUR';
           `);
         } else {
           await client.query(`
@@ -350,7 +388,7 @@ export async function POST(
 
       await withTenantDb(schema, null, async (client) => {
         await client.query(
-          `UPDATE payment_methods SET is_active = $1, updated_at = now() WHERE plugin_id = 'local_venezuela'`,
+          `UPDATE payment_methods SET is_active = $1 WHERE plugin_id = 'local_venezuela'`,
           [payload.active]
         );
 
@@ -367,7 +405,13 @@ export async function POST(
           const restoredRate = Number(lastRateRes.rows[0]?.rate_ves_usd || 904.4485);
           await client.query(`
             UPDATE settings
-            SET exchange_rate = $1, secondary_currency = 'VES', updated_at = now()
+            SET exchange_rate = $1,
+                secondary_currency = CASE
+                  WHEN COALESCE(NULLIF(UPPER(TRIM(primary_currency)), ''), 'USD') = 'VES'
+                    THEN secondary_currency
+                  ELSE 'VES'
+                END,
+                updated_at = now()
             WHERE key = 'general'
           `, [restoredRate]);
         }
@@ -411,7 +455,13 @@ export async function POST(
 
         await client.query(`
           UPDATE settings
-          SET exchange_rate = $1, secondary_currency = 'VES', updated_at = now()
+          SET exchange_rate = $1,
+              secondary_currency = CASE
+                WHEN COALESCE(NULLIF(UPPER(TRIM(primary_currency)), ''), 'USD') = 'VES'
+                  THEN secondary_currency
+                ELSE 'VES'
+              END,
+              updated_at = now()
           WHERE key = 'general'
         `, [effectiveRate]);
       });
@@ -446,7 +496,12 @@ export async function POST(
 
         await client.query(`
           UPDATE settings
-          SET exchange_rate = $1, secondary_currency = 'VES',
+          SET exchange_rate = $1,
+              secondary_currency = CASE
+                WHEN COALESCE(NULLIF(UPPER(TRIM(primary_currency)), ''), 'USD') = 'VES'
+                  THEN secondary_currency
+                ELSE 'VES'
+              END,
               value = jsonb_set(COALESCE(value, '{}'::jsonb), '{bcv_regime}', $2::jsonb),
               updated_at = now()
           WHERE key = 'general'

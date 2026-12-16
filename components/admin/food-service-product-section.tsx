@@ -78,7 +78,11 @@ export function FoodServiceProductSection({
     setVariants((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const handleUpdateVariant = (index: number, field: keyof AdminVariantItem, val: any) => {
+  const handleUpdateVariant = <K extends keyof AdminVariantItem>(
+    index: number,
+    field: K,
+    val: AdminVariantItem[K]
+  ) => {
     setVariants((prev) => {
       const next = [...prev];
       if (field === 'is_default' && val === true) {
@@ -266,7 +270,7 @@ export function FoodServiceProductSection({
                       value={v.name}
                       onChange={(e) => handleUpdateVariant(idx, 'name', e.target.value)}
                       placeholder="Ej. Grande - Carne"
-                      className="h-8 text-xs font-semibold rounded-lg"
+                      className="h-8 sm:text-xs font-semibold rounded-lg"
                     />
                   </div>
 
@@ -286,7 +290,7 @@ export function FoodServiceProductSection({
                         value={v.price}
                         onChange={(e) => handleUpdateVariant(idx, 'price', e.target.value)}
                         placeholder="7.99"
-                        className="pl-6 h-8 text-xs font-mono font-bold rounded-lg"
+                        className="pl-6 h-8 sm:text-xs font-mono font-bold rounded-lg"
                       />
                     </div>
                   </div>
@@ -303,7 +307,7 @@ export function FoodServiceProductSection({
                         value={v.stock}
                         onChange={(e) => handleUpdateVariant(idx, 'stock', e.target.value)}
                         placeholder="50"
-                        className="h-8 text-xs font-mono rounded-lg"
+                        className="h-8 sm:text-xs font-mono rounded-lg"
                       />
                     </div>
                   )}
@@ -327,8 +331,9 @@ export function FoodServiceProductSection({
                     <button
                       type="button"
                       onClick={() => handleRemoveVariant(idx)}
-                      className="w-7 h-7 rounded-lg text-stone-400 hover:text-rose-600 flex items-center justify-center cursor-pointer transition mt-3 sm:mt-4"
+                      className="min-w-11 min-h-11 sm:min-w-7 sm:min-h-7 sm:w-7 sm:h-7 rounded-lg text-stone-400 hover:text-rose-600 flex items-center justify-center cursor-pointer transition mt-3 sm:mt-4"
                       title="Eliminar variante"
+                      aria-label="Eliminar variante"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>

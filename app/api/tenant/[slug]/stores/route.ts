@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertGlobalStoreAccess,
+  assertTenantPlanQuota,
+  getStaffAllowedStoreIds,
+  isGlobalStoreAccess,
+  requireTenantStaffApi,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { invalidateTenantCache } from '@/lib/tenant';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -66,7 +74,10 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug);
+    const ctx = await requireTenantStaffApi(slug);
+    const { tenant } = ctx;
+    const allowedIds = getStaffAllowedStoreIds(ctx);
+    const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
 
     const [planRes, stores] = await Promise.all([
       pool.query(
@@ -78,13 +89,16 @@ export async function GET(
         [tenant.id]
       ),
       withTenantDb(tenant.db_schema_name, null, async (client) => {
+        const storeFilter = !isGlobal && allowedIds.length > 0 ? 'WHERE id = ANY($1::uuid[])' : '';
+        const qParams = !isGlobal && allowedIds.length > 0 ? [allowedIds] : [];
         const res = await client.query(`
           SELECT id, name, code, address, phone, is_default, schedule, whatsapp_number, tax_id,
                  store_type, is_public_pickup, parent_store_id, resupply_from_store_id, timezone,
                  is_active, created_at
           FROM stores
+          ${storeFilter}
           ORDER BY is_default DESC, created_at ASC
-        `);
+        `, qParams);
         return res.rows;
       }),
     ]);
@@ -109,7 +123,9 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings');
+    const ctx = await requireTenantStaffApi(slug, 'settings');
+    assertGlobalStoreAccess(ctx, 'gestión de sucursales');
+    const { tenant } = ctx;
     const body = await request.json();
     const parsed = createStoreSchema.safeParse(body);
 
@@ -120,25 +136,8 @@ export async function POST(
       );
     }
 
-    const planRes = await pool.query(
-      `SELECT COALESCE(sp.max_stores, 1) AS max_stores
-       FROM platform.tenants t
-       LEFT JOIN platform.subscription_plans sp ON sp.id = t.plan_id
-       WHERE t.id = $1`,
-      [tenant.id]
-    );
-    const maxStores = Number(planRes.rows[0]?.max_stores ?? 1);
-
     const created = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const countRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM stores WHERE is_active = true`);
-      const activeCount = Number(countRes.rows[0]?.cnt || 0);
-
-      if (activeCount >= maxStores) {
-        throw new TenantAuthError(
-          `Límite de sucursales alcanzado (${activeCount}/${maxStores}). Actualiza tu plan para agregar más sedes.`,
-          403
-        );
-      }
+      await assertTenantPlanQuota(client, tenant.id, 'stores', 1);
 
       const d = parsed.data;
       const storeType = d.store_type ?? 'STORE';
@@ -180,6 +179,7 @@ export async function POST(
       return store;
     });
 
+    invalidateTenantCache(tenant.slug, 'settings');
     return NextResponse.json({ success: true, store: created }, { status: 201 });
   } catch (err) {
     if (err instanceof TenantAuthError) {
@@ -196,7 +196,9 @@ export async function PATCH(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings');
+    const ctx = await requireTenantStaffApi(slug, 'settings');
+    assertGlobalStoreAccess(ctx, 'gestión de sucursales');
+    const { tenant } = ctx;
     const body = await request.json();
     const parsed = patchStoreSchema.safeParse(body);
 
@@ -240,9 +242,15 @@ export async function PATCH(
     const updated = await withTenantDb(tenant.db_schema_name, null, async (client) => {
       await assertStoreRefsExist(client, [d.parent_store_id, d.resupply_from_store_id], d.id);
 
-      const curRes = await client.query(`SELECT id, store_type FROM stores WHERE id = $1 LIMIT 1`, [d.id]);
+      const curRes = await client.query<{ id: string; store_type: string; is_active: boolean }>(
+        `SELECT id, store_type, is_active FROM stores WHERE id = $1 LIMIT 1 FOR UPDATE`,
+        [d.id]
+      );
       if ((curRes.rowCount || 0) === 0) {
         throw new TenantAuthError('Sucursal no encontrada', 404);
+      }
+      if (!curRes.rows[0].is_active && d.is_active === true) {
+        await assertTenantPlanQuota(client, tenant.id, 'stores', 1);
       }
       const nextType = d.store_type ?? curRes.rows[0].store_type ?? 'STORE';
       if (d.is_default === true) {
@@ -278,10 +286,11 @@ export async function PATCH(
       return res.rows[0];
     });
 
+    invalidateTenantCache(tenant.slug, 'settings');
     return NextResponse.json({ success: true, store: updated });
   } catch (err) {
     if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
+      return NextResponse.json({ error: err.message, code: err.code }, { status: err.statusCode });
     }
     console.error('Error updating store:', err);
     return NextResponse.json({ error: 'Error al actualizar sucursal' }, { status: 500 });

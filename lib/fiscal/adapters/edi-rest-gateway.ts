@@ -1,4 +1,5 @@
 import type { EdiProviderAdapter, EdiSubmissionResult } from '../types';
+import { safeExternalFetch } from '@/lib/security/safe-fetch';
 
 function formatIsoToDdMmYyyy(isoDate: unknown): string {
   const raw =
@@ -185,16 +186,21 @@ export const ediRestGatewayAdapter: EdiProviderAdapter = {
     }
 
     try {
-      const res = await fetch(endpoint, {
+      const res = await safeExternalFetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${config.apiToken}`,
         },
         body: JSON.stringify(gatewayPayload),
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
       });
-      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      let json: Record<string, unknown> = {};
+      try {
+        json = res.json<Record<string, unknown>>();
+      } catch {
+        json = {};
+      }
       const outcome: EdiSubmissionResult['outcome'] =
         res.status === 200 || res.status === 201
           ? 'ACCEPTED'

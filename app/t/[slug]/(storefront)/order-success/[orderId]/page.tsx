@@ -1,4 +1,5 @@
-import { pool, withTenantDb } from '@/lib/db';
+import { queryOptionalWithSavepoint, withTenantDb } from '@/lib/db';
+import { getCachedTenantShell } from '@/lib/tenant';
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
 import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
@@ -6,91 +7,96 @@ import {
   CheckCircle2, Store, Phone, MapPin, 
   ArrowLeft, MessageSquare, ShieldCheck,
   Clock, CreditCard, ExternalLink, AlertTriangle,
-  Bike, Navigation
+  Bike, Navigation, Lock
 } from 'lucide-react';
 import { OrderItemsModal } from './OrderItemsModal';
 import { signPrivateMediaUrl } from '@/lib/r2';
+import { verifyOrderAccessToken } from '@/lib/auth/session';
+import { requireTenantStaffApi, UUID_REGEX } from '@/lib/auth/tenant-guard';
 import { CopyOrderButton } from './CopyOrderButton';
+import { getCurrencySymbol } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
 
 async function getOrderDetails(slug: string, orderId: string) {
-  const tRes = await pool.query(
-    `SELECT db_schema_name, name FROM platform.tenants WHERE slug = $1 AND status IN ('active', 'trial')`,
-    [slug]
-  );
-  if (tRes.rowCount === 0) return null;
+  const shell = await getCachedTenantShell(slug);
+  if (!shell) return null;
 
-  const { db_schema_name, name } = tRes.rows[0];
+  const { db_schema_name, name } = shell.tenant;
 
   return withTenantDb(db_schema_name, null, async (client) => {
-    const [orderRes, itemsRes, settingsRes, paymentRes, dispatchRes] = await Promise.all([
-      client.query(`
-        SELECT o.id, o.order_number, o.customer_name, o.customer_phone, o.status, 
-               o.delivery_type, o.delivery_address,
-               o.shipping_primary,
-               o.subtotal_primary, 
-               o.total_primary, 
-               o.total_secondary, o.exchange_rate_applied, o.notes, o.created_at,
-               s.name AS store_name,
-               s.address AS store_address,
-               s.phone AS store_phone,
-               s.whatsapp_number AS store_whatsapp,
-               s.schedule AS store_schedule
-        FROM orders o
-        LEFT JOIN stores s ON s.id = o.store_id
-        WHERE o.id = $1
-      `, [orderId]),
-      client.query(`
-        SELECT product_name, quantity, 
-               unit_price_primary, 
-               total_price_primary,
-               metadata
-        FROM order_items
-        WHERE order_id = $1
-      `, [orderId]),
-      client.query(`
-        SELECT business_name, whatsapp_number, address, phone,
-               primary_currency, secondary_currency, exchange_rate
-        FROM settings 
-        WHERE key = 'general' 
-        LIMIT 1
-      `),
-      client.query(`
-        SELECT p.id, p.method, COALESCE(pm.name, p.method) AS method_name,
-               p.amount, p.currency, p.reference_number, p.proof_image_url,
-               p.status AS payment_status, p.rejection_reason
-        FROM payments p
-        LEFT JOIN payment_methods pm ON pm.code = p.method
-        WHERE p.order_id = $1
-        ORDER BY p.created_at DESC
-        LIMIT 1
-      `, [orderId]),
-      client.query(`
-        SELECT r.id, r.status, r.driver_id, d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.license_plate
-        FROM df_dispatch_routes r
-        LEFT JOIN df_drivers d ON d.id = r.driver_id
-        WHERE r.order_id = $1
-        ORDER BY r.created_at DESC
-        LIMIT 1
-      `, [orderId]).catch(() => ({ rowCount: 0, rows: [] }))
-    ]);
+    const orderRes = await client.query(`
+      SELECT o.id, o.order_number, o.customer_name, o.customer_phone, o.status, 
+             o.delivery_type, o.delivery_address,
+             o.shipping_primary,
+             o.subtotal_primary, 
+             o.total_primary, 
+             o.total_secondary, o.exchange_rate_applied, o.notes, o.created_at,
+             s.name AS store_name,
+             s.address AS store_address,
+             s.phone AS store_phone,
+             s.whatsapp_number AS store_whatsapp,
+             s.schedule AS store_schedule
+      FROM orders o
+      LEFT JOIN stores s ON s.id = o.store_id
+      WHERE o.id = $1
+    `, [orderId]);
 
     if (orderRes.rowCount === 0) return null;
+
+    const itemsRes = await client.query(`
+      SELECT product_name, quantity, 
+             unit_price_primary, 
+             total_price_primary,
+             metadata
+      FROM order_items
+      WHERE order_id = $1
+    `, [orderId]);
+
+    const paymentRes = await client.query(`
+      SELECT p.id, p.method, COALESCE(pm.name, p.method) AS method_name,
+             p.amount, p.currency, p.reference_number, p.proof_image_url,
+             p.status AS payment_status, p.rejection_reason
+      FROM payments p
+      LEFT JOIN payment_methods pm ON pm.code = p.method
+      WHERE p.order_id = $1
+      ORDER BY p.created_at DESC
+      LIMIT 1
+    `, [orderId]);
+
+    const dispatchRes = await queryOptionalWithSavepoint<{
+      id: string;
+      status: string;
+      driver_id: string | null;
+      driver_name: string | null;
+      driver_phone: string | null;
+      vehicle_type: string | null;
+      license_plate: string | null;
+    }>(
+      client,
+      'sp_order_success_dispatch',
+      `SELECT r.id, r.status, r.driver_id, d.full_name as driver_name, d.phone as driver_phone, d.vehicle_type, d.license_plate
+       FROM df_dispatch_routes r
+       LEFT JOIN df_drivers d ON d.id = r.driver_id
+       WHERE r.order_id = $1
+       ORDER BY r.created_at DESC
+       LIMIT 1`,
+      [orderId]
+    );
 
     return {
       order: orderRes.rows[0],
       items: itemsRes.rows,
       payment: paymentRes.rows[0] || null,
       dispatch: dispatchRes?.rows?.[0] || null,
-      settings: settingsRes.rows[0] || {
-        business_name: name,
-        whatsapp_number: TENANT_DEFAULTS.SUPPORT_WHATSAPP || null,
-        address: 'Dirección del comercio',
-        phone: null,
-        primary_currency: 'USD',
-        secondary_currency: 'VES',
-        exchange_rate: '0',
+      settings: {
+        business_name: shell.settings.business_name || name,
+        whatsapp_number: shell.settings.whatsapp_number || TENANT_DEFAULTS.SUPPORT_WHATSAPP || null,
+        address: shell.settings.address || 'Dirección del comercio',
+        phone: shell.settings.phone || null,
+        primary_currency: shell.settings.primary_currency || 'USD',
+        secondary_currency: shell.settings.secondary_currency || null,
+        exchange_rate: String(shell.settings.exchange_rate ?? '0'),
       },
     };
   });
@@ -98,28 +104,83 @@ async function getOrderDetails(slug: string, orderId: string) {
 
 export default async function OrderSuccessPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ slug: string; orderId: string }>;
+  searchParams?: Promise<{ t?: string }>;
 }) {
   const { slug, orderId } = await params;
+  if (!UUID_REGEX.test(orderId)) notFound();
+
+  const sp = searchParams ? await searchParams : {};
+  const hasValidToken = verifyOrderAccessToken(sp.t, slug, orderId);
+  let isStaff = false;
+  if (!hasValidToken) {
+    try {
+      await requireTenantStaffApi(slug);
+      isStaff = true;
+    } catch {
+      isStaff = false;
+    }
+  }
+
+  if (!hasValidToken && !isStaff) {
+    return (
+      <div className="max-w-lg mx-auto px-4 sm:px-6 py-12">
+        <div className="p-8 rounded-3xl bg-white dark:bg-[#121214] border border-slate-200/80 dark:border-zinc-800 text-center space-y-4 shadow-sm">
+          <div className="w-14 h-14 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
+            <Lock className="w-7 h-7" />
+          </div>
+          <h1 className="text-xl font-black text-slate-950 dark:text-white">
+            Enlace de pedido protegido
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-zinc-400">
+            Por tu privacidad, este enlace temporal expiró o requiere verificación. Consulta el estado y comprobante de tu pedido desde la vitrina usando tu número de orden y los últimos 4 dígitos de tu teléfono.
+          </p>
+          <div className="pt-2">
+            <Link
+              href={`/t/${slug}`}
+              className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Ir a la Vitrina y Rastrear Pedido</span>
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const data = await getOrderDetails(slug, orderId);
 
   if (!data) notFound();
 
   const { order, items, payment, dispatch, settings } = data;
+  const signedProofUrl = payment?.proof_image_url
+    ? signPrivateMediaUrl(payment.proof_image_url, {
+        expectedSlug: slug,
+        allowedFolders: ['proofs', 'payment-proofs'],
+      })
+    : null;
   const primaryCurrency: string = settings.primary_currency || 'USD';
-  const secondaryCurrency: string = settings.secondary_currency || 'VES';
-  const primarySymbol = primaryCurrency === 'EUR' ? '€' : '$';
-  const secondaryLabel = secondaryCurrency === 'VES' ? 'Bs.' : secondaryCurrency;
+  const secondaryCurrency: string | null =
+    settings.secondary_currency && settings.secondary_currency !== primaryCurrency
+      ? settings.secondary_currency
+      : null;
+  const primarySymbol = getCurrencySymbol(primaryCurrency);
+  const secondaryLabel = secondaryCurrency ? getCurrencySymbol(secondaryCurrency) : '';
 
   const totalPrimary = parseFloat(order.total_primary || '0');
   const subtotalPrimary = parseFloat(order.subtotal_primary || '0');
   const rawRate = parseFloat(order.exchange_rate_applied || '0');
   const storeRate = parseFloat(settings.exchange_rate || '0');
   const rate = rawRate > 1.01 ? rawRate : (storeRate > 1.01 ? storeRate : 0);
-  const secondaryTotal = order.total_secondary && parseFloat(order.total_secondary) > 0
-    ? parseFloat(order.total_secondary)
-    : rate > 0 ? totalPrimary * rate : null;
+  const secondaryTotal =
+    secondaryCurrency && order.total_secondary && parseFloat(order.total_secondary) > 0
+      ? parseFloat(order.total_secondary)
+      : secondaryCurrency && rate > 0
+        ? totalPrimary * rate
+        : null;
 
   const isDelivery = order.delivery_type === 'DELIVERY';
   const shippingPrimary = parseFloat(order.shipping_primary || '0');
@@ -256,9 +317,9 @@ export default async function OrderSuccessPage({
               <p className="text-xl sm:text-2xl font-black font-mono text-slate-950 dark:text-white">
                 {primarySymbol}{totalPrimary.toFixed(2)} {primaryCurrency}
               </p>
-              {secondaryTotal && (
+              {secondaryTotal && secondaryLabel && (
                 <p className="text-xs font-mono font-bold text-slate-600 dark:text-zinc-400">
-                  {secondaryLabel} {secondaryTotal.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {secondaryLabel} {secondaryTotal.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   {rate > 0 && <span className="text-[10px] text-slate-500 font-normal"> (Tasa: {rate.toFixed(2)})</span>}
                 </p>
               )}
@@ -324,10 +385,10 @@ export default async function OrderSuccessPage({
               </p>
             )}
 
-            {payment.proof_image_url && (
+            {signedProofUrl && (
               <div className="pt-2 border-t border-slate-200/60 dark:border-zinc-800/80">
                 <a
-                  href={signPrivateMediaUrl(payment.proof_image_url)}
+                  href={signedProofUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 text-xs text-[var(--tenant-primary)] hover:underline font-semibold"

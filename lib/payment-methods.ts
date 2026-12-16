@@ -300,48 +300,35 @@ export function normalizeMethodConfig(
   };
 }
 
+export interface RawPaymentMethodRow {
+  code: string;
+  name: string;
+  currency: string;
+  is_active: boolean;
+  plugin_id: string | null;
+}
+
 /**
- * Obtiene métodos de pago del tenant combinando `payment_methods` + `settings.value.payment_configs`.
- * Filtra métodos exclusivos de plugins si dichos plugins no están activos.
+ * Construye los métodos de pago normalizados en memoria a partir de las filas crudas
+ * de `payment_methods` y `settings.value.payment_configs`.
  */
-export async function fetchTenantPaymentMethods(
-  client: PoolClient,
+export function buildTenantPaymentMethods(
+  rows: RawPaymentMethodRow[],
+  savedConfigs: Record<string, Partial<PaymentMethodConfig>> = {},
   options?: {
     activePlugins?: string[];
     onlyActive?: boolean;
     channel?: 'storefront' | 'pos';
   }
-): Promise<TenantPaymentMethod[]> {
+): TenantPaymentMethod[] {
   const activePluginSet = new Set(options?.activePlugins || []);
-
-  const pmRes = await client.query(`
-    SELECT code, name, currency, is_active, plugin_id, created_at
-    FROM payment_methods
-    ORDER BY
-      CASE code
-        WHEN 'CASH_USD' THEN 1
-        WHEN 'BANK_TRANSFER' THEN 2
-        WHEN 'CARD' THEN 3
-        WHEN 'CASH_LOCAL' THEN 4
-        WHEN 'OTHER' THEN 5
-        ELSE 10
-      END,
-      name ASC
-  `);
-  const settingsRes = await client.query(`SELECT value FROM settings WHERE key = 'general' LIMIT 1`);
-
-  const savedConfigs: Record<string, Partial<PaymentMethodConfig>> =
-    settingsRes.rows[0]?.value?.payment_configs || {};
-
   const methods: TenantPaymentMethod[] = [];
 
-  for (const row of pmRes.rows) {
-    // Ocultar métodos exclusivos de plugins no activos
+  for (const row of rows) {
     if (row.plugin_id && !activePluginSet.has(row.plugin_id)) {
       continue;
     }
 
-    // Core Agnóstico: CASH_LOCAL es moneda LOCAL; ocultarlo hasta que haya un plugin de localización activo
     if (row.code === 'CASH_LOCAL' && activePluginSet.size === 0) {
       continue;
     }
@@ -371,6 +358,39 @@ export async function fetchTenantPaymentMethods(
   }
 
   return methods;
+}
+
+/**
+ * Obtiene métodos de pago del tenant combinando `payment_methods` + `settings.value.payment_configs`.
+ * Filtra métodos exclusivos de plugins si dichos plugins no están activos.
+ */
+export async function fetchTenantPaymentMethods(
+  client: PoolClient,
+  options?: {
+    activePlugins?: string[];
+    onlyActive?: boolean;
+    channel?: 'storefront' | 'pos';
+  }
+): Promise<TenantPaymentMethod[]> {
+  const pmRes = await client.query<RawPaymentMethodRow>(`
+    SELECT code, name, currency, is_active, plugin_id
+    FROM payment_methods
+    ORDER BY
+      CASE code
+        WHEN 'CASH_USD' THEN 1
+        WHEN 'BANK_TRANSFER' THEN 2
+        WHEN 'CARD' THEN 3
+        WHEN 'CASH_LOCAL' THEN 4
+        WHEN 'OTHER' THEN 5
+        ELSE 10
+      END,
+      name ASC
+  `);
+  const settingsRes = await client.query(`SELECT value FROM settings WHERE key = 'general' LIMIT 1`);
+  const savedConfigs: Record<string, Partial<PaymentMethodConfig>> =
+    settingsRes.rows[0]?.value?.payment_configs || {};
+
+  return buildTenantPaymentMethods(pmRes.rows, savedConfigs, options);
 }
 
 /**
