@@ -1,8 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useParams, useRouter } from 'next/navigation';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
+import {
+  parseEnumParam,
+  parsePositiveIntParam,
+  useUrlQuerySync,
+} from '@/lib/ui/use-url-query-state';
 import {
   Search,
   RefreshCw,
@@ -11,164 +16,204 @@ import {
   CheckCircle2,
   PackageCheck,
   FileImage,
-  Eye,
-  CreditCard,
-  MonitorSmartphone,
   Filter,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
+  TableMobileSortBar,
+  TablePaginationBar,
+  TableSelectionBar,
+} from '@/components/ui/table';
+import {
+  downloadRowsCsv,
+  parseSortParam,
+  pruneSelectedIds,
+  toggleAllRowIds,
+  toggleRowId,
+  toggleSort,
+  type SortState,
+} from '@/lib/ui/table-helpers';
+import { getCurrencySymbol } from '@/lib/utils';
+import {
   TENANT_ORDERS_DOM_EVENT,
-  TENANT_REALTIME_STATUS_EVENT,
   type TenantOrderRealtimeEvent,
 } from '@/lib/realtime/tenant-orders-channel';
+import { ADMIN_STORE_EVENT } from '@/lib/admin/admin-shell-logic';
+import { createDebouncedInvoker } from '@/lib/plugins/food-service-shared';
+import {
+  ORDER_STATUS_META,
+  OrdersDesktopTable,
+  PAYMENT_STATUS_META,
+  formatOrderDate,
+  type OrderListItem,
+  type OrderSortKey,
+} from './orders-table';
 
-interface OrderListItem {
-  id: string;
-  order_number: string;
-  customer_name: string;
-  customer_phone: string;
-  status: string;
-  delivery_type: string;
-  total_usd: string;
-  total_primary?: string;
-  discount_primary?: string | number | null;
-  discount_usd?: string | number | null;
-  total_secondary?: string | null;
-  exchange_rate_applied?: string | null;
-  is_offline_sale: boolean;
-  offline_ticket_ref: string | null;
-  created_at: string;
-  updated_at: string;
-  payment_method: string | null;
-  payment_status: 'PENDING' | 'VERIFIED' | 'REJECTED' | null;
-  payment_reference: string | null;
-  payment_proof_url: string | null;
-  items_count: number;
-}
+const ORDER_STATUS_VALUES = ['ALL', ...Object.keys(ORDER_STATUS_META)] as const;
+const PAYMENT_STATUS_VALUES = ['ALL', 'PENDING', 'VERIFIED', 'REJECTED'] as const;
 
-const ORDER_STATUS_META: Record<string, { label: string; className: string }> = {
-  CREATED: {
-    label: 'Recibido',
-    className: 'bg-slate-200/80 dark:bg-zinc-800 text-slate-900 dark:text-zinc-200 border-slate-300 dark:border-zinc-700',
-  },
-  PREORDER_PENDING_REVIEW: {
-    label: 'Pre-orden',
-    className: 'bg-violet-500/15 text-violet-800 dark:text-violet-300 border-violet-500/30',
-  },
-  PENDING_PAYMENT_VERIFICATION: {
-    label: 'Pago por verificar',
-    className: 'bg-amber-500/15 text-amber-900 dark:text-amber-300 border-amber-500/30',
-  },
-  CONFIRMED: {
-    label: 'Confirmado',
-    className: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/30',
-  },
-  PREPARING: {
-    label: 'Preparando',
-    className: 'bg-sky-500/15 text-sky-800 dark:text-sky-300 border-sky-500/30',
-  },
-  READY_FOR_PICKUP: {
-    label: 'Listo para retirar',
-    className: 'bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border-cyan-500/30',
-  },
-  EN_ROUTE: {
-    label: 'En camino',
-    className: 'bg-blue-500/15 text-blue-800 dark:text-blue-300 border-blue-500/30',
-  },
-  DELIVERED: {
-    label: 'Entregado',
-    className: 'bg-emerald-600/20 text-emerald-900 dark:text-emerald-200 border-emerald-600/40',
-  },
-  CANCELLED: {
-    label: 'Cancelado',
-    className: 'bg-red-500/15 text-red-800 dark:text-red-300 border-red-500/30',
-  },
-};
-
-const PAYMENT_STATUS_META: Record<string, { label: string; className: string }> = {
-  PENDING: {
-    label: 'Pendiente',
-    className: 'bg-amber-500/15 text-amber-900 dark:text-amber-300 border-amber-500/30',
-  },
-  VERIFIED: {
-    label: 'Verificado',
-    className: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/30',
-  },
-  REJECTED: {
-    label: 'Rechazado',
-    className: 'bg-red-500/15 text-red-800 dark:text-red-300 border-red-500/30',
-  },
-};
-
-function formatDate(iso: string) {
-  return new Date(iso).toLocaleString('es-VE', {
-    day: '2-digit',
-    month: 'short',
-    year: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-export default function AdminOrdersPage() {
+function AdminOrdersPageInner() {
   const { slug } = useParams<{ slug: string }>();
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const initialQ = searchParams.get('q') ?? '';
 
   const [orders, setOrders] = useState<OrderListItem[]>([]);
+  const [primaryCurrency, setPrimaryCurrency] = useState('USD');
+  const [secondaryCurrency, setSecondaryCurrency] = useState('');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [realtimeStatus, setRealtimeStatus] = useState<'CONNECTING' | 'SUBSCRIBED' | 'DISCONNECTED'>(
-    () => {
-      if (
-        typeof window !== 'undefined' &&
-        slug &&
-        window.__marketosRealtimeStatus?.[slug]
-      ) {
-        return window.__marketosRealtimeStatus[slug];
-      }
-      return 'CONNECTING';
-    }
-  );
 
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('ALL');
-  const [paymentFilter, setPaymentFilter] = useState('ALL');
-  const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 15;
+  const [search, setSearch] = useState(initialQ);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialQ.trim());
+  const [statusFilter, setStatusFilter] = useState<string>(() =>
+    parseEnumParam(searchParams.get('status'), ORDER_STATUS_VALUES, 'ALL')
+  );
+  const [paymentFilter, setPaymentFilter] = useState<string>(() =>
+    parseEnumParam(searchParams.get('payment'), PAYMENT_STATUS_VALUES, 'ALL')
+  );
+  const [storeFilter, setStoreFilter] = useState(() => searchParams.get('store_id') ?? '');
+  const [currentPage, setCurrentPage] = useState(() =>
+    parsePositiveIntParam(searchParams.get('page'), 1)
+  );
+  const [pageSize, setPageSize] = useState(15);
+  const [sort, setSort] = useState<SortState<OrderSortKey>>(() =>
+    parseSortParam(
+      searchParams.get('sort_by'),
+      searchParams.get('sort_dir'),
+      ['order', 'customer', 'total', 'status', 'date'] as const
+    )
+  );
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [showMobileFilters, setShowMobileFilters] = useState(false);
+  const [pagination, setPagination] = useState({ total: 0, totalPages: 1 });
+  const [metrics, setMetrics] = useState({
+    total: 0,
+    pendingPayments: 0,
+    inProgress: 0,
+    delivered: 0,
+  });
+
+  const abortRef = useRef<AbortController | null>(null);
+  const metricsStoreKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    setCurrentPage(1);
-  }, [search, statusFilter, paymentFilter]);
+    const trimmed = search.trim();
+    if (trimmed === debouncedSearch) return;
+    const timer = setTimeout(() => {
+      setDebouncedSearch(trimmed);
+      setCurrentPage((prev) => (prev === 1 ? prev : 1));
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search, debouncedSearch]);
+
+  useUrlQuerySync(
+    {
+      status: statusFilter,
+      payment: paymentFilter,
+      q: debouncedSearch,
+      page: currentPage,
+      sort_by: sort?.key ?? '',
+      sort_dir: sort?.dir ?? '',
+    },
+    { status: 'ALL', payment: 'ALL', q: '', page: 1, sort_by: '', sort_dir: '' }
+  );
 
   const fetchOrders = useCallback(
     async (silent = false) => {
       if (!slug) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
       if (silent) setRefreshing(true);
-      else setLoading(true);
       try {
-        const res = await fetch(`/api/admin/${slug}/orders`, { cache: 'no-store' });
+        const currentStoreKey = storeFilter || '__DEFAULT__';
+        const shouldSkipMetrics = !silent && metricsStoreKeyRef.current === currentStoreKey;
+        const qs = new URLSearchParams({
+          page: String(currentPage),
+          limit: String(pageSize),
+        });
+        if (shouldSkipMetrics) qs.set('skip_metrics', '1');
+        if (debouncedSearch) qs.set('q', debouncedSearch);
+        if (statusFilter !== 'ALL') qs.set('status', statusFilter);
+        if (paymentFilter !== 'ALL') qs.set('payment_status', paymentFilter);
+        if (storeFilter) qs.set('store_id', storeFilter);
+        if (sort) {
+          qs.set('sort_by', sort.key);
+          qs.set('sort_dir', sort.dir);
+        }
+
+        const res = await fetch(`/api/admin/${slug}/orders?${qs.toString()}`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
         const data = await res.json();
+        if (controller.signal.aborted) return;
         if (!res.ok) throw new Error(data.error || 'No se pudieron cargar los pedidos');
-        setOrders(data.orders || []);
+        const nextOrders: OrderListItem[] = data.orders || [];
+        setOrders(nextOrders);
+        if (typeof data.primaryCurrency === 'string' && data.primaryCurrency) {
+          setPrimaryCurrency(data.primaryCurrency);
+        }
+        if (typeof data.secondaryCurrency === 'string') {
+          setSecondaryCurrency(data.secondaryCurrency);
+        } else {
+          setSecondaryCurrency('');
+        }
+        setSelectedIds((prev) => pruneSelectedIds(prev, nextOrders.map((o) => o.id)));
+        if (data.pagination) {
+          setPagination({
+            total: Number(data.pagination.total || 0),
+            totalPages: Math.max(1, Number(data.pagination.totalPages || 1)),
+          });
+        }
+        if (data.metrics) {
+          metricsStoreKeyRef.current = currentStoreKey;
+          setMetrics({
+            total: Number(data.metrics.total || 0),
+            pendingPayments: Number(data.metrics.pendingPayments || 0),
+            inProgress: Number(data.metrics.inProgress || 0),
+            delivered: Number(data.metrics.delivered || 0),
+          });
+        }
       } catch (err) {
+        if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) {
+          return;
+        }
         toast.error(err instanceof Error ? err.message : 'Error cargando pedidos');
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [slug]
+    [slug, currentPage, pageSize, debouncedSearch, statusFilter, paymentFilter, storeFilter, sort]
   );
 
+  const fetchOrdersRef = useRef(fetchOrders);
   useEffect(() => {
-    fetchOrders(false);
+    fetchOrdersRef.current = fetchOrders;
+  }, [fetchOrders]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      void fetchOrders(false);
+    }, 0);
+    return () => {
+      clearTimeout(t);
+      abortRef.current?.abort();
+    };
   }, [fetchOrders]);
 
   useEffect(() => {
     if (!slug) return;
+
+    const debouncedSilentRefresh = createDebouncedInvoker(() => {
+      void fetchOrdersRef.current(true);
+    }, 300);
 
     const handleRealtimeEvent = (ev: Event) => {
       const custom = ev as CustomEvent<{
@@ -176,92 +221,80 @@ export default function AdminOrdersPage() {
         event?: TenantOrderRealtimeEvent;
       }>;
       if (custom.detail?.slug === slug && custom.detail?.event) {
-        void fetchOrders(true);
-      }
-    };
-
-    const handleStatusEvent = (ev: Event) => {
-      const custom = ev as CustomEvent<{
-        slug?: string;
-        status?: 'CONNECTING' | 'SUBSCRIBED' | 'DISCONNECTED';
-      }>;
-      if (custom.detail?.slug === slug && custom.detail.status) {
-        setRealtimeStatus(custom.detail.status);
+        debouncedSilentRefresh.trigger();
       }
     };
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void fetchOrders(true);
+        debouncedSilentRefresh.trigger();
+      }
+    };
+
+    const handleStoreChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<{ slug?: string; storeId?: string }>;
+      if (custom.detail?.slug === slug.toLowerCase().trim() && custom.detail?.storeId) {
+        setCurrentPage(1);
+        setStoreFilter(custom.detail.storeId);
       }
     };
 
     window.addEventListener(TENANT_ORDERS_DOM_EVENT, handleRealtimeEvent);
-    window.addEventListener(TENANT_REALTIME_STATUS_EVENT, handleStatusEvent);
+    window.addEventListener(ADMIN_STORE_EVENT, handleStoreChanged);
     document.addEventListener('visibilitychange', handleVisibility);
     const interval = setInterval(() => {
       if (
         document.visibilityState === 'visible' &&
         window.__marketosRealtimeStatus?.[slug] !== 'SUBSCRIBED'
       ) {
-        void fetchOrders(true);
+        void fetchOrdersRef.current(true);
       }
     }, 60000);
 
     return () => {
+      debouncedSilentRefresh.cancel();
       window.removeEventListener(TENANT_ORDERS_DOM_EVENT, handleRealtimeEvent);
-      window.removeEventListener(TENANT_REALTIME_STATUS_EVENT, handleStatusEvent);
+      window.removeEventListener(ADMIN_STORE_EVENT, handleStoreChanged);
       document.removeEventListener('visibilitychange', handleVisibility);
       clearInterval(interval);
     };
-  }, [slug, fetchOrders]);
+  }, [slug]);
 
-  const filteredOrders = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return orders.filter((order) => {
-      if (statusFilter !== 'ALL' && order.status !== statusFilter) return false;
-      if (paymentFilter === 'NONE' && order.payment_status !== null) return false;
-      if (
-        paymentFilter !== 'ALL' &&
-        paymentFilter !== 'NONE' &&
-        order.payment_status !== paymentFilter
-      ) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        order.order_number.toLowerCase().includes(q) ||
-        (order.customer_name || '').toLowerCase().includes(q) ||
-        (order.customer_phone || '').toLowerCase().includes(q) ||
-        (order.payment_reference || '').toLowerCase().includes(q) ||
-        (order.payment_method || '').toLowerCase().includes(q)
-      );
-    });
-  }, [orders, search, statusFilter, paymentFilter]);
+  const totalPages = pagination.totalPages;
+  const primarySymbol = getCurrencySymbol(primaryCurrency);
+  const hasSecondaryCurrency = Boolean(secondaryCurrency && secondaryCurrency !== primaryCurrency);
+  const secondarySymbol = hasSecondaryCurrency ? getCurrencySymbol(secondaryCurrency) : '';
+  const paginatedOrders = orders;
 
-  const totalPages = Math.max(1, Math.ceil(filteredOrders.length / pageSize));
-  const paginatedOrders = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
-    return filteredOrders.slice(start, start + pageSize);
-  }, [filteredOrders, currentPage, pageSize]);
-
-  const metrics = useMemo(() => {
-    const pendingPayments = orders.filter(
-      (o) =>
-        o.status === 'PENDING_PAYMENT_VERIFICATION' ||
-        (o.payment_status === 'PENDING' && o.status !== 'CANCELLED')
-    ).length;
-    const inProgress = orders.filter((o) =>
-      ['CREATED', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'EN_ROUTE'].includes(o.status)
-    ).length;
-    const delivered = orders.filter((o) => o.status === 'DELIVERED').length;
-    return {
-      total: orders.length,
-      pendingPayments,
-      inProgress,
-      delivered,
-    };
-  }, [orders]);
+  const handleExportCsv = () => {
+    const selected = paginatedOrders.filter((o) => selectedIds.has(o.id));
+    if (selected.length === 0) return;
+    downloadRowsCsv(
+      `pedidos-${slug}.csv`,
+      [
+        'Orden',
+        'Cliente',
+        'Teléfono',
+        'Canal / Pago',
+        `Total (${primaryCurrency})`,
+        ...(hasSecondaryCurrency ? [`Total (${secondaryCurrency})`] : []),
+        'Estado',
+        'Pago',
+        'Fecha',
+      ],
+      selected.map((o) => [
+        o.order_number,
+        o.customer_name,
+        o.customer_phone,
+        o.payment_method || o.delivery_type,
+        Number(o.total_usd || 0).toFixed(2),
+        ...(hasSecondaryCurrency ? [o.total_secondary ? Number(o.total_secondary).toFixed(2) : ''] : []),
+        ORDER_STATUS_META[o.status]?.label ?? o.status,
+        o.payment_status ? PAYMENT_STATUS_META[o.payment_status]?.label ?? o.payment_status : 'Sin pago',
+        formatOrderDate(o.created_at),
+      ])
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -286,86 +319,148 @@ export default function AdminOrdersPage() {
         </div>
       </div>
 
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <div className="p-4 rounded-2xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-zinc-400">
-            <span>Total Pedidos</span>
-            <ShoppingCart className="w-4 h-4 text-[var(--tenant-primary)]" />
+      {/* KPI Strip (en móvil strip horizontal compacto de 1 fila; en sm+ grilla completa) */}
+      <div className="flex overflow-x-auto snap-x gap-2.5 pb-1 sm:pb-0 sm:grid sm:grid-cols-2 lg:grid-cols-4 sm:gap-3.5">
+        <button
+          type="button"
+          onClick={() => {
+            setCurrentPage(1);
+            setStatusFilter('ALL');
+            setPaymentFilter('ALL');
+          }}
+          className={`shrink-0 min-w-[138px] sm:min-w-0 snap-start p-3 sm:p-4 rounded-2xl border text-left transition-all shadow-sm cursor-pointer ${
+            statusFilter === 'ALL' && paymentFilter === 'ALL'
+              ? 'bg-emerald-500/10 border-emerald-500/50'
+              : 'bg-white dark:bg-[#121214] border-slate-200 dark:border-zinc-800 hover:border-emerald-500/40'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-zinc-400">
+            <span className="truncate">Total Pedidos</span>
+            <ShoppingCart className="w-4 h-4 text-[var(--tenant-primary)] shrink-0" />
           </div>
-          <p className="text-2xl font-black text-slate-950 dark:text-white mt-2">
+          <p className="text-xl sm:text-2xl font-black text-slate-950 dark:text-white mt-1 sm:mt-2">
             {metrics.total}
           </p>
-        </div>
+        </button>
 
         <button
           type="button"
-          onClick={() =>
-            setPaymentFilter((prev) => (prev === 'PENDING' ? 'ALL' : 'PENDING'))
-          }
-          className={`p-4 rounded-2xl border text-left transition-all shadow-sm ${
+          onClick={() => {
+            setCurrentPage(1);
+            setPaymentFilter((prev) => (prev === 'PENDING' ? 'ALL' : 'PENDING'));
+          }}
+          className={`shrink-0 min-w-[148px] sm:min-w-0 snap-start p-3 sm:p-4 rounded-2xl border text-left transition-all shadow-sm cursor-pointer ${
             paymentFilter === 'PENDING'
               ? 'bg-amber-500/10 border-amber-500/50'
               : 'bg-white dark:bg-[#121214] border-slate-200 dark:border-zinc-800 hover:border-amber-500/40'
           }`}
         >
-          <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
-            <span>Pagos Pendientes</span>
-            <Clock className="w-4 h-4" />
+          <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+            <span className="truncate">Por Verificar</span>
+            <Clock className="w-4 h-4 shrink-0" />
           </div>
-          <p className="text-2xl font-black text-slate-950 dark:text-white mt-2">
+          <p className="text-xl sm:text-2xl font-black text-slate-950 dark:text-white mt-1 sm:mt-2">
             {metrics.pendingPayments}
           </p>
         </button>
 
-        <div className="p-4 rounded-2xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-sky-800 dark:text-sky-300">
-            <span>En Curso</span>
-            <PackageCheck className="w-4 h-4" />
+        <button
+          type="button"
+          onClick={() => {
+            setCurrentPage(1);
+            setStatusFilter((prev) => (prev === 'IN_PROGRESS' ? 'ALL' : 'IN_PROGRESS'));
+          }}
+          className={`shrink-0 min-w-[132px] sm:min-w-0 snap-start p-3 sm:p-4 rounded-2xl border text-left transition-all shadow-sm cursor-pointer ${
+            statusFilter === 'IN_PROGRESS'
+              ? 'bg-sky-500/10 border-sky-500/50'
+              : 'bg-white dark:bg-[#121214] border-slate-200 dark:border-zinc-800 hover:border-sky-500/40'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs font-bold uppercase tracking-wider text-sky-800 dark:text-sky-300">
+            <span className="truncate">En Curso</span>
+            <PackageCheck className="w-4 h-4 shrink-0" />
           </div>
-          <p className="text-2xl font-black text-slate-950 dark:text-white mt-2">
+          <p className="text-xl sm:text-2xl font-black text-slate-950 dark:text-white mt-1 sm:mt-2">
             {metrics.inProgress}
           </p>
-        </div>
+        </button>
 
-        <div className="p-4 rounded-2xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 shadow-sm">
-          <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
-            <span>Entregados</span>
-            <CheckCircle2 className="w-4 h-4" />
+        <button
+          type="button"
+          onClick={() => {
+            setCurrentPage(1);
+            setStatusFilter((prev) => (prev === 'DELIVERED' ? 'ALL' : 'DELIVERED'));
+          }}
+          className={`shrink-0 min-w-[132px] sm:min-w-0 snap-start p-3 sm:p-4 rounded-2xl border text-left transition-all shadow-sm cursor-pointer ${
+            statusFilter === 'DELIVERED'
+              ? 'bg-emerald-500/10 border-emerald-500/50'
+              : 'bg-white dark:bg-[#121214] border-slate-200 dark:border-zinc-800 hover:border-emerald-500/40'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
+            <span className="truncate">Entregados</span>
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
           </div>
-          <p className="text-2xl font-black text-slate-950 dark:text-white mt-2">
+          <p className="text-xl sm:text-2xl font-black text-slate-950 dark:text-white mt-1 sm:mt-2">
             {metrics.delivered}
           </p>
-        </div>
+        </button>
       </div>
 
       {/* Main Card */}
       <div className="bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-4 shadow-sm">
         {/* Search & Filters */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 min-w-0">
-          <div className="relative flex-1 w-full lg:max-w-md min-w-0">
-            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-400" />
-            <Input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar por orden, cliente, teléfono o referencia..."
-              className="pl-9 w-full bg-slate-50 dark:bg-zinc-900 border-slate-300 dark:border-zinc-700 text-slate-950 dark:text-white text-sm placeholder:text-slate-500"
-            />
+          <div className="flex items-center gap-2 flex-1 w-full lg:max-w-md min-w-0">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-400" />
+              <Input
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                }}
+                placeholder="Buscar por orden, cliente, teléfono o referencia..."
+                className="pl-9 w-full min-h-11 sm:min-h-0 bg-slate-50 dark:bg-zinc-900 border-slate-300 dark:border-zinc-700 text-slate-950 dark:text-white text-base sm:text-sm placeholder:text-slate-500"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowMobileFilters((v) => !v)}
+              aria-expanded={showMobileFilters}
+              aria-label="Mostrar u ocultar filtros"
+              className="sm:hidden min-h-11 px-3 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-xs font-bold text-slate-800 dark:text-zinc-100 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Filter className="w-3.5 h-3.5" />
+              <span>
+                Filtros
+                {(statusFilter !== 'ALL' ? 1 : 0) + (paymentFilter !== 'ALL' ? 1 : 0) > 0
+                  ? ` (${(statusFilter !== 'ALL' ? 1 : 0) + (paymentFilter !== 'ALL' ? 1 : 0)})`
+                  : ''}
+              </span>
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:flex sm:flex-wrap sm:items-center gap-2.5 min-w-0">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-zinc-300">
+          <div
+            className={`${
+              showMobileFilters ? 'grid' : 'hidden'
+            } grid-cols-1 sm:flex sm:flex-wrap sm:items-center gap-2.5 min-w-0`}
+          >
+            <div className="hidden sm:flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-zinc-300">
               <Filter className="w-3.5 h-3.5" />
               <span>Filtros:</span>
             </div>
 
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                setCurrentPage(1);
+                setStatusFilter(e.target.value);
+              }}
               aria-label="Filtrar por estado del pedido"
-              className="h-9 w-full sm:w-auto max-w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 px-3 text-sm font-medium text-slate-900 dark:text-zinc-100"
+              className="min-h-11 sm:min-h-0 sm:h-9 w-full sm:w-auto max-w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 px-3 text-base sm:text-sm font-medium text-slate-900 dark:text-zinc-100"
             >
               <option value="ALL">Estado: Todos</option>
+              <option value="IN_PROGRESS">En curso (activos)</option>
               <option value="PENDING_PAYMENT_VERIFICATION">Pago por verificar</option>
               <option value="CREATED">Recibido</option>
               <option value="CONFIRMED">Confirmado</option>
@@ -378,9 +473,12 @@ export default function AdminOrdersPage() {
 
             <select
               value={paymentFilter}
-              onChange={(e) => setPaymentFilter(e.target.value)}
+              onChange={(e) => {
+                setCurrentPage(1);
+                setPaymentFilter(e.target.value);
+              }}
               aria-label="Filtrar por estado del pago"
-              className="h-9 w-full sm:w-auto max-w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 px-3 text-sm font-medium text-slate-900 dark:text-zinc-100"
+              className="min-h-11 sm:min-h-0 sm:h-9 w-full sm:w-auto max-w-full rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 px-3 text-base sm:text-sm font-medium text-slate-900 dark:text-zinc-100"
             >
               <option value="ALL">Pago: Todos</option>
               <option value="PENDING">Pago Pendiente</option>
@@ -390,12 +488,27 @@ export default function AdminOrdersPage() {
           </div>
         </div>
 
-        {/* Loading / Empty */}
+        {/* Loading Skeleton / Empty */}
         {loading ? (
-          <div className="py-12 text-center text-sm font-medium text-slate-600 dark:text-zinc-400">
-            Cargando pedidos del comercio...
+          <div className="space-y-3" aria-busy="true" aria-label="Cargando pedidos">
+            <div className="hidden lg:block space-y-2.5">
+              {[1, 2, 3, 4, 5].map((i) => (
+                <div
+                  key={i}
+                  className="h-14 rounded-xl bg-slate-100/80 dark:bg-zinc-900/70 animate-pulse border border-slate-200/60 dark:border-zinc-800/60"
+                />
+              ))}
+            </div>
+            <div className="lg:hidden space-y-3">
+              {[1, 2, 3, 4].map((i) => (
+                <div
+                  key={i}
+                  className="h-28 rounded-xl bg-slate-100/80 dark:bg-zinc-900/70 animate-pulse border border-slate-200/60 dark:border-zinc-800/60"
+                />
+              ))}
+            </div>
           </div>
-        ) : filteredOrders.length === 0 ? (
+        ) : orders.length === 0 ? (
           <div className="py-12 text-center rounded-xl border border-dashed border-slate-300 dark:border-zinc-800 space-y-2">
             <ShoppingCart className="w-8 h-8 mx-auto text-slate-400 dark:text-zinc-600" />
             <p className="text-sm font-semibold text-slate-800 dark:text-zinc-200">
@@ -406,7 +519,9 @@ export default function AdminOrdersPage() {
                 variant="ghost"
                 size="sm"
                 onClick={() => {
+                  setCurrentPage(1);
                   setSearch('');
+                  setDebouncedSearch('');
                   setStatusFilter('ALL');
                   setPaymentFilter('ALL');
                 }}
@@ -417,136 +532,50 @@ export default function AdminOrdersPage() {
           </div>
         ) : (
           <>
+            <TableSelectionBar
+              selectedCount={selectedIds.size}
+              onClear={() => setSelectedIds(new Set())}
+              onExportCsv={handleExportCsv}
+            />
+
+            <TableMobileSortBar
+              options={[
+                { value: 'date' as OrderSortKey, label: 'Fecha' },
+                { value: 'total' as OrderSortKey, label: 'Total' },
+                { value: 'customer' as OrderSortKey, label: 'Cliente' },
+                { value: 'order' as OrderSortKey, label: 'N° pedido' },
+                { value: 'status' as OrderSortKey, label: 'Estado' },
+              ]}
+              sort={sort}
+              onSort={(key) => {
+                setSort((prev) => toggleSort(prev, key));
+                setCurrentPage(1);
+              }}
+            />
+
             {/* Desktop Table */}
-            <div className="hidden lg:block overflow-x-auto rounded-xl border border-slate-200 dark:border-zinc-800">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-stone-100 dark:bg-zinc-900/90 text-xs font-extrabold uppercase tracking-wider text-stone-900 dark:text-zinc-100 border-b border-stone-200 dark:border-zinc-800">
-                    <th className="py-3 px-4">Orden</th>
-                    <th className="py-3 px-4">Cliente</th>
-                    <th className="py-3 px-4">Canal / Pago</th>
-                    <th className="py-3 px-4 text-right">Total</th>
-                    <th className="py-3 px-4">Estado Pedido</th>
-                    <th className="py-3 px-4">Fecha</th>
-                    <th className="py-3 px-4 text-right">Acciones</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-zinc-800/80 text-sm">
-                  {paginatedOrders.map((order) => {
-                    const st = ORDER_STATUS_META[order.status] || {
-                      label: order.status,
-                      className: 'bg-slate-100 text-slate-800 border-slate-300',
-                    };
-                    const paySt = order.payment_status
-                      ? PAYMENT_STATUS_META[order.payment_status]
-                      : null;
-
-                    return (
-                      <tr
-                        key={order.id}
-                        onClick={() => router.push(`/t/${slug}/admin/orders/${order.id}`)}
-                        className="cursor-pointer hover:bg-slate-50 dark:hover:bg-zinc-900/50 transition-colors"
-                      >
-                        <td className="py-3.5 px-4">
-                          <div className="font-mono font-extrabold text-[var(--tenant-primary)]">
-                            {order.order_number}
-                          </div>
-                          <div className="text-xs font-semibold text-stone-700 dark:text-zinc-300">
-                            {order.items_count} {order.items_count === 1 ? 'producto' : 'productos'}
-                          </div>
-                        </td>
-
-                        <td className="py-3.5 px-4">
-                          <div className="font-extrabold text-stone-950 dark:text-white">
-                            {order.customer_name}
-                          </div>
-                          <div className="text-xs font-mono font-semibold text-stone-700 dark:text-zinc-300">
-                            {order.customer_phone}
-                          </div>
-                        </td>
-
-                        <td className="py-3.5 px-4">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-800 dark:text-zinc-200">
-                              {order.delivery_type === 'POS' ? (
-                                <MonitorSmartphone className="w-3.5 h-3.5 text-slate-500" />
-                              ) : (
-                                <CreditCard className="w-3.5 h-3.5 text-slate-500" />
-                              )}
-                              {order.payment_method || order.delivery_type}
-                            </span>
-
-                            {paySt && (
-                              <span
-                                className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${paySt.className}`}
-                              >
-                                {paySt.label}
-                              </span>
-                            )}
-
-                            {order.payment_proof_url && (
-                              <span
-                                title="Incluye comprobante adjunto"
-                                className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20"
-                              >
-                                <FileImage className="w-3 h-3" />
-                                Comprobante
-                              </span>
-                            )}
-                          </div>
-                          {order.payment_reference && (
-                            <div className="text-xs font-mono text-slate-600 dark:text-zinc-400 mt-0.5">
-                              Ref: {order.payment_reference}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="py-3.5 px-4 text-right">
-                          <div className="font-mono font-black text-slate-950 dark:text-white">
-                            ${parseFloat(order.total_usd).toFixed(2)}
-                          </div>
-                          {order.discount_primary && parseFloat(String(order.discount_primary)) > 0 && (
-                            <div className="text-[10px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                              Desc: -${parseFloat(String(order.discount_primary)).toFixed(2)}
-                            </div>
-                          )}
-                          {order.total_secondary && parseFloat(order.total_secondary) > 0 && (
-                            <div className="text-[11px] font-mono font-bold text-slate-500 dark:text-zinc-400">
-                              Bs. {parseFloat(order.total_secondary).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="py-3.5 px-4">
-                          <span
-                            className={`inline-flex text-xs font-bold px-2.5 py-1 rounded-full border ${st.className}`}
-                          >
-                            {st.label}
-                          </span>
-                        </td>
-
-                        <td className="py-3.5 px-4 text-xs font-medium text-slate-700 dark:text-zinc-300 whitespace-nowrap">
-                          {formatDate(order.created_at)}
-                        </td>
-
-                        <td
-                          className="py-3.5 px-4 text-right"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <Link
-                            href={`/t/${slug}/admin/orders/${order.id}`}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-900 dark:text-white hover:border-[var(--tenant-primary)] hover:text-[var(--tenant-primary)] transition-colors"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            Detalle y Auditoría
-                          </Link>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <OrdersDesktopTable
+              slug={slug}
+              orders={paginatedOrders}
+              primarySymbol={primarySymbol}
+              secondarySymbol={secondarySymbol}
+              sort={sort}
+              onSort={(key) => {
+                setSort((prev) => toggleSort(prev, key as OrderSortKey));
+                setCurrentPage(1);
+              }}
+              selectedIds={selectedIds}
+              onToggleRow={(id) => setSelectedIds((prev) => toggleRowId(prev, id))}
+              onToggleAll={() =>
+                setSelectedIds((prev) =>
+                  toggleAllRowIds(
+                    prev,
+                    paginatedOrders.map((o) => o.id)
+                  )
+                )
+              }
+              onRowClick={(orderId) => router.push(`/t/${slug}/admin/orders/${orderId}`)}
+            />
 
             {/* Mobile Cards */}
             <div className="lg:hidden space-y-3">
@@ -579,20 +608,20 @@ export default function AdminOrdersPage() {
                       </div>
                       <div className="text-right">
                         <p className="text-base font-mono font-black text-slate-950 dark:text-white">
-                          ${parseFloat(order.total_usd).toFixed(2)} USD
+                          {primarySymbol}{parseFloat(order.total_usd).toFixed(2)} {primaryCurrency}
                         </p>
                         {order.discount_primary && parseFloat(String(order.discount_primary)) > 0 && (
                           <p className="text-[11px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                            Desc: -${parseFloat(String(order.discount_primary)).toFixed(2)}
+                            Desc: -{primarySymbol}{parseFloat(String(order.discount_primary)).toFixed(2)}
                           </p>
                         )}
-                        {order.total_secondary && parseFloat(order.total_secondary) > 0 && (
+                        {hasSecondaryCurrency && order.total_secondary && parseFloat(order.total_secondary) > 0 && (
                           <p className="text-xs font-mono font-bold text-slate-500 dark:text-zinc-400">
-                            Bs. {parseFloat(order.total_secondary).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            {secondarySymbol} {parseFloat(order.total_secondary).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </p>
                         )}
                         <p className="text-[11px] text-slate-600 dark:text-zinc-400">
-                          {formatDate(order.created_at)}
+                          {formatOrderDate(order.created_at)}
                         </p>
                       </div>
                     </div>
@@ -623,43 +652,30 @@ export default function AdminOrdersPage() {
             </div>
 
             {/* Controles de Paginación */}
-            {totalPages > 1 && (
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-slate-200 dark:border-zinc-800 text-xs text-slate-600 dark:text-zinc-400">
-                <div>
-                  Mostrando <strong className="text-slate-900 dark:text-white">{(currentPage - 1) * pageSize + 1}</strong> a{' '}
-                  <strong className="text-slate-900 dark:text-white">
-                    {Math.min(currentPage * pageSize, filteredOrders.length)}
-                  </strong>{' '}
-                  de <strong className="text-slate-900 dark:text-white">{filteredOrders.length}</strong> pedidos
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    disabled={currentPage === 1}
-                    className="h-8 px-3 text-xs"
-                  >
-                    Anterior
-                  </Button>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white px-2">
-                    {currentPage} / {totalPages}
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                    disabled={currentPage === totalPages}
-                    className="h-8 px-3 text-xs"
-                  >
-                    Siguiente
-                  </Button>
-                </div>
-              </div>
-            )}
+            <TablePaginationBar
+              page={currentPage}
+              totalPages={totalPages}
+              totalItems={pagination.total}
+              pageSize={pageSize}
+              onPageChange={(nextPage) => setCurrentPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setPageSize(nextSize);
+                setCurrentPage(1);
+              }}
+              itemLabel="pedidos"
+              isLoading={loading}
+            />
           </>
         )}
       </div>
     </div>
+  );
+}
+
+export default function AdminOrdersPage() {
+  return (
+    <Suspense fallback={null}>
+      <AdminOrdersPageInner />
+    </Suspense>
   );
 }

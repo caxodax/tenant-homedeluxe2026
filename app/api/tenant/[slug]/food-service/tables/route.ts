@@ -1,12 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  resolveOperationalStoreId,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
 import { hasPermission } from '@/lib/auth/rbac';
 import {
   getZonesAndTables,
   FsZoneInputSchema,
   FsTableInputSchema,
 } from '@/lib/plugins/food-service';
-import { withTenantDb } from '@/lib/db';
+import { queryOptionalWithSavepoint, withTenantDb } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,7 +24,8 @@ export async function GET(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'pos', 'food_service');
-    const { tenant, staff } = ctx;
+    const { tenant, staff, activePlugins } = ctx;
+    const isLocalVenezuela = activePlugins.includes('local_venezuela');
     const storeId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'));
 
     const [zones, meta] = await Promise.all([
@@ -28,34 +36,35 @@ export async function GET(
         );
         let rate = Number(sRes.rows[0]?.exchange_rate || 0);
         if (!rate || rate <= 0) {
-          try {
-            const hRes = await client.query(
-              `SELECT rate_ves_usd FROM exchange_rate_history ORDER BY date_rate DESC LIMIT 1`
-            );
-            rate = Number(hRes.rows[0]?.rate_ves_usd || 0);
-          } catch {
-            // tabla exchange_rate_history opcional si local_venezuela no está activo
-          }
+          const hRes = await queryOptionalWithSavepoint<{ rate_ves_usd: unknown }>(
+            client,
+            'sp_fs_rate_history',
+            `SELECT rate_ves_usd FROM exchange_rate_history ORDER BY date_rate DESC LIMIT 1`
+          );
+          rate = Number(hRes?.rows[0]?.rate_ves_usd || 0);
         }
         const pmRes = await client.query(
           `SELECT code, name, currency FROM payment_methods WHERE is_active = true ORDER BY name ASC`
         );
         let pagoMovilConfig: Record<string, unknown> | null = null;
-        try {
-          const pmSettingsRes = await client.query(
-            `SELECT value FROM settings WHERE key IN ('payment_methods', 'pago_movil') LIMIT 1`
-          );
-          if (pmSettingsRes.rows[0]?.value) {
-            const val = pmSettingsRes.rows[0].value;
-            pagoMovilConfig = val?.pago_movil || val || null;
-          }
-        } catch {
-          // opcional
+        const pmSettingsRes = await queryOptionalWithSavepoint<{
+          value?: { pago_movil?: Record<string, unknown> } | Record<string, unknown>;
+        }>(
+          client,
+          'sp_fs_pago_movil_cfg',
+          `SELECT value FROM settings WHERE key IN ('payment_methods', 'pago_movil') LIMIT 1`
+        );
+        const rawVal = pmSettingsRes?.rows[0]?.value;
+        if (rawVal) {
+          pagoMovilConfig =
+            'pago_movil' in rawVal && rawVal.pago_movil
+              ? (rawVal.pago_movil as Record<string, unknown>)
+              : (rawVal as Record<string, unknown>);
         }
         return {
           exchange_rate: rate > 0 ? rate : 0,
           primary_currency: sRes.rows[0]?.primary_currency || 'USD',
-          secondary_currency: sRes.rows[0]?.secondary_currency || 'VES',
+          secondary_currency: sRes.rows[0]?.secondary_currency || (isLocalVenezuela ? 'VES' : null),
           payment_methods: pmRes.rows.map((r) => ({
             ...r,
             config: r.code === 'PAGO_MOVIL' ? pagoMovilConfig : undefined,
@@ -134,6 +143,7 @@ export async function POST(
     }
 
     const table = await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
+      const scope = await resolveAccessibleStoreScope(ctx, undefined, { client });
       let storeId = resolvedStoreId;
       if (parsedTable.data.zone_id) {
         const zRes = await client.query(`SELECT store_id FROM fs_zones WHERE id = $1 LIMIT 1`, [
@@ -141,6 +151,17 @@ export async function POST(
         ]);
         if ((zRes.rowCount || 0) === 0) {
           throw new TenantAuthError('La zona seleccionada no existe.', 404);
+        }
+        assertStoreInScope(scope, zRes.rows[0].store_id, 'zona de salón', {
+          allowNullForGlobalOnly: true,
+        });
+        if (
+          rawRequestedStoreId &&
+          rawRequestedStoreId !== 'ALL' &&
+          zRes.rows[0].store_id &&
+          zRes.rows[0].store_id !== resolvedStoreId
+        ) {
+          throw new TenantAuthError('La zona seleccionada pertenece a otra sucursal.', 403);
         }
         if (zRes.rows[0].store_id) {
           storeId = zRes.rows[0].store_id;
@@ -188,7 +209,8 @@ export async function DELETE(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'food_service');
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'food_service');
+    const { tenant } = ctx;
     const { searchParams } = new URL(request.url);
     const type = searchParams.get('type') || 'table';
     const id = searchParams.get('id');
@@ -196,9 +218,21 @@ export async function DELETE(
     if (!id) {
       return NextResponse.json({ error: 'ID requerido' }, { status: 400 });
     }
+    assertValidUuid(id, type === 'zone' ? 'ID de zona' : 'ID de mesa');
 
     if (type === 'zone') {
       await withTenantDb(tenant.db_schema_name, null, async (client) => {
+        const scope = await resolveAccessibleStoreScope(ctx, undefined, { client });
+        const zRes = await client.query<{ store_id: string | null }>(
+          `SELECT store_id FROM fs_zones WHERE id = $1 LIMIT 1 FOR UPDATE`,
+          [id]
+        );
+        if ((zRes.rowCount || 0) === 0) {
+          throw new TenantAuthError('Zona no encontrada', 404);
+        }
+        assertStoreInScope(scope, zRes.rows[0].store_id, 'zona de salón', {
+          allowNullForGlobalOnly: true,
+        });
         const busy = await client.query(
           `SELECT COUNT(*) FROM fs_tables WHERE zone_id = $1 AND is_active = true AND status != 'FREE'`,
           [id]
@@ -213,10 +247,21 @@ export async function DELETE(
     }
 
     await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const check = await client.query(`SELECT status FROM fs_tables WHERE id = $1`, [id]);
+      const scope = await resolveAccessibleStoreScope(ctx, undefined, { client });
+      const check = await client.query<{ status: string; store_id: string | null }>(
+        `SELECT t.status, COALESCE(t.store_id, z.store_id) AS store_id
+         FROM fs_tables t
+         LEFT JOIN fs_zones z ON z.id = t.zone_id
+         WHERE t.id = $1
+         LIMIT 1 FOR UPDATE`,
+        [id]
+      );
       if ((check.rowCount || 0) === 0) {
         throw new TenantAuthError('Mesa no encontrada', 404);
       }
+      assertStoreInScope(scope, check.rows[0].store_id, 'mesa', {
+        allowNullForGlobalOnly: true,
+      });
       if (check.rows[0].status !== 'FREE') {
         throw new TenantAuthError('Solo se pueden eliminar mesas en estado LIBRE.', 400);
       }

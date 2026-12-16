@@ -1,7 +1,13 @@
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
+import {
+  parseEnumParam,
+  parsePositiveIntParam,
+  useUrlQuerySync,
+} from '@/lib/ui/use-url-query-state';
 import { 
   FileText, 
   Plus, 
@@ -24,12 +30,16 @@ import {
   Check,
   Send,
   MoreVertical,
-  ShoppingBag
+  ShoppingBag,
+  RefreshCw,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { ROLE_LABELS_ES, type StaffRole } from '@/lib/auth/rbac';
+import { getCurrencySymbol } from '@/lib/utils';
 import { toast } from 'sonner';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 
 export interface QuoteItemRow {
   id: string;
@@ -75,6 +85,7 @@ export function QuotesManager({
   currentUser,
   isPluginActive,
   salesReps,
+  businessName = 'Nuestro comercio',
   primaryCurrency,
   secondaryCurrency,
   exchangeRate,
@@ -83,45 +94,95 @@ export function QuotesManager({
   currentUser: { id: string; role: string; full_name: string };
   isPluginActive: boolean;
   salesReps: Array<{ id: string; full_name: string; email: string; role: string }>;
+  businessName?: string;
   primaryCurrency: string;
   secondaryCurrency: string;
   exchangeRate: number;
 }) {
+  const searchParams = useSearchParams();
+  const initialQ = searchParams.get('q') ?? '';
   const [quotes, setQuotes] = useState<QuoteItemRow[]>([]);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('ALL');
-  const [repFilter, setRepFilter] = useState('ALL');
-  const [page, setPage] = useState(1);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [search, setSearch] = useState(initialQ);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialQ.trim());
+  const [pendingConvertQuote, setPendingConvertQuote] = useState<{ id: string; quoteNumber: string } | null>(null);
+  const [convertingQuote, setConvertingQuote] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<string>(() =>
+    parseEnumParam(
+      searchParams.get('status'),
+      ['ALL', 'DRAFT', 'SENT', 'ACCEPTED', 'CONVERTED', 'REJECTED', 'EXPIRED'] as const,
+      'ALL'
+    )
+  );
+  const [repFilter, setRepFilter] = useState(() => searchParams.get('rep') || 'ALL');
+  const [page, setPage] = useState(() => parsePositiveIntParam(searchParams.get('page'), 1));
   const [totalPages, setTotalPages] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (trimmed === debouncedSearch) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(trimmed);
+      setPage((prev) => (prev === 1 ? prev : 1));
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [search, debouncedSearch]);
+
+  useUrlQuerySync(
+    { status: statusFilter, rep: repFilter, q: debouncedSearch, page },
+    { status: 'ALL', rep: 'ALL', q: '', page: 1 }
+  );
 
   const fetchQuotes = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
+    setLoadError(null);
     try {
       const sp = new URLSearchParams();
       if (statusFilter !== 'ALL') sp.set('status', statusFilter);
       if (repFilter !== 'ALL') sp.set('rep_id', repFilter);
-      if (search.trim()) sp.set('search', search.trim());
+      if (debouncedSearch) sp.set('search', debouncedSearch);
       sp.set('page', String(page));
       sp.set('pageSize', '15');
 
-      const res = await fetch(`/api/admin/${slug}/sales/quotes?${sp.toString()}`);
+      const res = await fetch(`/api/admin/${slug}/sales/quotes?${sp.toString()}`, {
+        signal: controller.signal,
+      });
       if (!res.ok) throw new Error('Error al cargar cotizaciones');
       const data = await res.json();
+      if (controller.signal.aborted) return;
 
       setQuotes(data.quotes || []);
       setTotalPages(data.pagination?.totalPages || 1);
       setTotalCount(data.pagination?.total || 0);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Error de conexión');
+      if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Error de conexión';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  }, [slug, statusFilter, repFilter, search, page]);
+  }, [slug, statusFilter, repFilter, debouncedSearch, page]);
 
   useEffect(() => {
-    fetchQuotes();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void fetchQuotes();
+    });
+    return () => {
+      active = false;
+      abortRef.current?.abort();
+    };
   }, [fetchQuotes]);
 
   const handleStatusChange = async (quoteId: string, newStatus: string) => {
@@ -156,11 +217,15 @@ export function QuotesManager({
     }
   };
 
-  const handleConvertToOrder = async (quoteId: string, quoteNumber: string) => {
-    if (!confirm(`¿Deseas convertir la cotización ${quoteNumber} en un pedido facturado en el POS?`)) return;
+  const handleConvertToOrder = (quoteId: string, quoteNumber: string) => {
+    setPendingConvertQuote({ id: quoteId, quoteNumber });
+  };
 
+  const executeConvertToOrder = async () => {
+    if (!pendingConvertQuote) return;
+    setConvertingQuote(true);
     try {
-      const res = await fetch(`/api/admin/${slug}/sales/quotes/${quoteId}/convert`, {
+      const res = await fetch(`/api/admin/${slug}/sales/quotes/${pendingConvertQuote.id}/convert`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -169,9 +234,12 @@ export function QuotesManager({
       if (!res.ok) throw new Error(data.error || 'Error al convertir');
 
       toast.success(`¡Pedido ${data.order_number} creado con éxito desde la cotización!`);
+      setPendingConvertQuote(null);
       fetchQuotes();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Error al convertir en pedido');
+    } finally {
+      setConvertingQuote(false);
     }
   };
 
@@ -180,12 +248,14 @@ export function QuotesManager({
     const total = parseFloat(String(quote.total_primary)).toFixed(2);
     const secTotal = exchangeRate > 0 ? (parseFloat(String(quote.total_primary)) * exchangeRate).toFixed(2) : null;
     
-    let msg = `Hola *${quote.customer_name}*, te compartimos tu cotización *${quote.quote_number}* de *Home Deluxe*:\n\n`;
-    msg += `📄 *Total:* $${total} ${primaryCurrency}`;
-    if (secTotal) msg += ` (Bs. ${secTotal})`;
+    let msg = `Hola *${quote.customer_name}*, te compartimos tu cotización *${quote.quote_number}* de *${businessName}*:\n\n`;
+    msg += `📄 *Total:* ${getCurrencySymbol(primaryCurrency)}${total} ${primaryCurrency}`;
+    if (secTotal && secondaryCurrency && secondaryCurrency !== primaryCurrency) {
+      msg += ` (${getCurrencySymbol(secondaryCurrency)} ${secTotal})`;
+    }
     msg += `\n📦 *Productos:* ${quote.items_count} ítem(s)\n`;
     if (quote.expires_at) {
-      const expDate = new Date(quote.expires_at).toLocaleDateString('es-VE');
+      const expDate = new Date(quote.expires_at).toLocaleDateString('es-ES');
       msg += `⏳ *Válido hasta:* ${expDate}\n`;
     }
     msg += `\nPuedes ver el detalle completo en este enlace o escribirnos para confirmar tu pedido.\n¡Estamos a tu orden!`;
@@ -206,15 +276,15 @@ export function QuotesManager({
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <Link href={`/t/${slug}/admin/sales/reps`}>
-            <Button variant="outline" className="text-xs font-semibold">
+            <Button variant="outline" className="min-h-11 sm:min-h-0 sm:h-9 text-xs font-semibold">
               <User className="w-4 h-4 mr-1.5" />
               Ver Vendedores
             </Button>
           </Link>
           <Link href={`/t/${slug}/admin/sales/quotes/new`}>
-            <Button className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs">
+            <Button className="min-h-11 sm:min-h-0 sm:h-9 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs">
               <Plus className="w-4 h-4 mr-1.5" />
               Nueva Cotización
             </Button>
@@ -234,7 +304,7 @@ export function QuotesManager({
             </div>
           </div>
           <Link href={`/t/${slug}/admin/settings?tab=plugins`}>
-            <Button size="sm" className="bg-amber-600 hover:bg-amber-700 text-white text-xs shrink-0">
+            <Button size="sm" className="min-h-11 sm:min-h-0 sm:h-9 bg-amber-600 hover:bg-amber-700 text-white text-xs shrink-0">
               Activar Plugin
               <ArrowRight className="w-3.5 h-3.5 ml-1" />
             </Button>
@@ -254,26 +324,26 @@ export function QuotesManager({
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value);
-                setPage(1);
               }}
-              className="pl-9 text-xs"
+              className="pl-9 min-h-11 sm:min-h-0 sm:h-10 sm:text-xs"
             />
           </div>
 
           {/* Filtro Estado */}
           <div>
             <select
+              aria-label="Filtrar cotizaciones por estado"
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value);
                 setPage(1);
               }}
-              className="w-full h-10 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-stone-900 dark:text-zinc-100"
+              className="w-full min-h-11 sm:min-h-0 sm:h-10 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-base sm:text-xs font-medium text-stone-900 dark:text-zinc-100"
             >
               <option value="ALL">Todos los Estados</option>
-              <option value="DRAFT">Borradores (DRAFT)</option>
-              <option value="SENT">Enviadas (SENT)</option>
-              <option value="ACCEPTED">Aceptadas (ACCEPTED)</option>
+              <option value="DRAFT">Borradores</option>
+              <option value="SENT">Enviadas</option>
+              <option value="ACCEPTED">Aceptadas</option>
               <option value="CONVERTED">Convertidas a Pedido</option>
               <option value="EXPIRED">Expiradas</option>
               <option value="REJECTED">Rechazadas</option>
@@ -283,17 +353,18 @@ export function QuotesManager({
           {/* Filtro Vendedor */}
           <div>
             <select
+              aria-label="Filtrar cotizaciones por vendedor"
               value={repFilter}
               onChange={(e) => {
                 setRepFilter(e.target.value);
                 setPage(1);
               }}
-              className="w-full h-10 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-stone-900 dark:text-zinc-100"
+              className="w-full min-h-11 sm:min-h-0 sm:h-10 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-base sm:text-xs font-medium text-stone-900 dark:text-zinc-100"
             >
               <option value="ALL">Todos los Vendedores</option>
               {salesReps.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {r.full_name} ({r.role})
+                  {r.full_name} ({ROLE_LABELS_ES[r.role as StaffRole] || r.role})
                 </option>
               ))}
             </select>
@@ -306,6 +377,24 @@ export function QuotesManager({
         <div className="p-12 text-center text-xs text-stone-500 dark:text-zinc-400">
           Cargando cotizaciones...
         </div>
+      ) : loadError ? (
+        <div
+          role="alert"
+          className="p-8 text-center rounded-2xl border border-rose-200 dark:border-rose-900/50 bg-rose-50/40 dark:bg-rose-950/20 space-y-3"
+        >
+          <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
+          <div>
+            <h3 className="font-bold text-stone-900 dark:text-white text-sm">No se pudieron cargar las cotizaciones</h3>
+            <p className="text-xs text-stone-500 dark:text-zinc-400 mt-1">{loadError}</p>
+          </div>
+          <Button
+            type="button"
+            onClick={() => void fetchQuotes()}
+            className="min-h-11 sm:min-h-9 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Reintentar
+          </Button>
+        </div>
       ) : quotes.length === 0 ? (
         <div className="p-12 text-center rounded-2xl border border-dashed border-stone-300 dark:border-zinc-800 bg-white dark:bg-[#141416]">
           <FileText className="w-10 h-10 text-stone-400 mx-auto mb-3" />
@@ -316,7 +405,7 @@ export function QuotesManager({
               : 'Empieza creando una nueva cotización para tus clientes.'}
           </p>
           <Link href={`/t/${slug}/admin/sales/quotes/new`}>
-            <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs">
+            <Button size="sm" className="min-h-11 sm:min-h-0 sm:h-9 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs">
               <Plus className="w-4 h-4 mr-1.5" />
               Crear Primera Cotización
             </Button>
@@ -383,19 +472,19 @@ export function QuotesManager({
                         </td>
 
                         <td className="py-3 px-4 text-right font-mono font-black text-sm text-stone-950 dark:text-white">
-                          ${total}
+                          {getCurrencySymbol(primaryCurrency)}{total}
                           {parseFloat(String(q.discount_primary)) > 0 && (
                             <span className="block text-[10px] text-emerald-600 font-semibold">
-                              Desc: -${parseFloat(String(q.discount_primary)).toFixed(2)}
+                              Desc: -{getCurrencySymbol(primaryCurrency)}{parseFloat(String(q.discount_primary)).toFixed(2)}
                             </span>
                           )}
                         </td>
 
                         <td className="py-3 px-4 text-stone-500 dark:text-zinc-400 text-[11px]">
-                          <div>Creado: {new Date(q.created_at).toLocaleDateString('es-VE')}</div>
+                          <div>Creado: {new Date(q.created_at).toLocaleDateString('es-ES')}</div>
                           {q.expires_at && (
                             <div className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">
-                              Expira: {new Date(q.expires_at).toLocaleDateString('es-VE')}
+                              Expira: {new Date(q.expires_at).toLocaleDateString('es-ES')}
                             </div>
                           )}
                         </td>
@@ -408,6 +497,7 @@ export function QuotesManager({
                                 size="sm"
                                 className="w-8 h-8 p-0 text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-zinc-800"
                                 title="Ver Comprobante"
+                                aria-label="Ver Comprobante"
                               >
                                 <Eye className="w-4 h-4" />
                               </Button>
@@ -431,6 +521,7 @@ export function QuotesManager({
                                   size="sm"
                                   className="w-8 h-8 p-0 text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/40"
                                   title="Editar Cotización"
+                                  aria-label="Editar Cotización"
                                 >
                                   <Edit3 className="w-4 h-4" />
                                 </Button>
@@ -443,6 +534,7 @@ export function QuotesManager({
                               onClick={() => handleDuplicate(q.id)}
                               className="w-8 h-8 p-0 text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white"
                               title="Duplicar Cotización"
+                              aria-label="Duplicar Cotización"
                             >
                               <Copy className="w-4 h-4" />
                             </Button>
@@ -453,6 +545,7 @@ export function QuotesManager({
                                 onClick={() => handleConvertToOrder(q.id, q.quote_number)}
                                 className="w-8 h-8 p-0 bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 text-purple-700 dark:text-purple-300 hover:bg-purple-600 hover:text-white transition"
                                 title="Convertir a Pedido"
+                                aria-label="Convertir a Pedido"
                               >
                                 <ShoppingBag className="w-4 h-4" />
                               </Button>
@@ -500,7 +593,7 @@ export function QuotesManager({
                         {st.label}
                       </span>
                       <p className="font-mono font-black text-stone-950 dark:text-white text-base mt-1">
-                        ${total}
+                        {getCurrencySymbol(primaryCurrency)}{total}
                       </p>
                     </div>
                   </div>
@@ -510,9 +603,9 @@ export function QuotesManager({
                     <span>{q.items_count} producto(s)</span>
                   </div>
 
-                  <div className="flex items-center gap-1.5 pt-2.5 border-t border-stone-100 dark:border-zinc-800/60">
-                    <Link href={`/t/${slug}/admin/sales/quotes/${q.id}`} className="flex-1">
-                      <Button variant="outline" size="sm" className="w-full h-9 text-xs font-semibold gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-stone-100 dark:border-zinc-800/60">
+                    <Link href={`/t/${slug}/admin/sales/quotes/${q.id}`} className="flex-1 min-w-[96px]">
+                      <Button variant="outline" size="sm" className="w-full min-h-11 text-xs font-semibold gap-1.5">
                         <Eye className="w-3.5 h-3.5" />
                         <span>Ver</span>
                       </Button>
@@ -522,7 +615,7 @@ export function QuotesManager({
                       href={buildWhatsAppLink(q)}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center justify-center h-9 px-3 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500 hover:text-white text-xs font-bold transition gap-1.5"
+                      className="inline-flex items-center justify-center min-h-11 px-3 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500 hover:text-white text-xs font-bold transition gap-1.5"
                       title="Enviar por WhatsApp"
                     >
                       <Share2 className="w-3.5 h-3.5" />
@@ -530,12 +623,13 @@ export function QuotesManager({
                     </a>
 
                     {(q.status === 'DRAFT' || q.status === 'SENT') && (
-                      <Link href={`/t/${slug}/admin/sales/quotes/${q.id}/edit`}>
+                      <Link href={`/t/${slug}/admin/sales/quotes/${q.id}/edit`} className="inline-flex">
                         <Button
                           variant="outline"
                           size="sm"
-                          className="w-9 h-9 p-0 text-amber-600 border-amber-200 dark:border-amber-800 shrink-0"
+                          className="min-w-11 min-h-11 w-11 h-11 p-0 text-amber-600 border-amber-200 dark:border-amber-800 shrink-0"
                           title="Editar Cotización"
+                          aria-label="Editar Cotización"
                         >
                           <Edit3 className="w-4 h-4" />
                         </Button>
@@ -546,8 +640,9 @@ export function QuotesManager({
                       variant="outline"
                       size="sm"
                       onClick={() => handleDuplicate(q.id)}
-                      className="w-9 h-9 p-0 shrink-0"
+                      className="min-w-11 min-h-11 w-11 h-11 p-0 shrink-0"
                       title="Duplicar Cotización"
+                      aria-label="Duplicar Cotización"
                     >
                       <Copy className="w-4 h-4" />
                     </Button>
@@ -556,7 +651,7 @@ export function QuotesManager({
                       <Button
                         size="sm"
                         onClick={() => handleConvertToOrder(q.id, q.quote_number)}
-                        className="h-9 px-3 bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shrink-0 gap-1.5"
+                        className="min-h-11 px-3 bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shrink-0 gap-1.5"
                         title="Convertir a Pedido"
                       >
                         <ShoppingBag className="w-3.5 h-3.5" />
@@ -583,7 +678,7 @@ export function QuotesManager({
                   size="sm"
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
                   disabled={page === 1}
-                  className="h-8 px-3 text-xs"
+                  className="min-h-11 sm:min-h-8 sm:h-8 px-3 text-xs"
                 >
                   Anterior
                 </Button>
@@ -595,7 +690,7 @@ export function QuotesManager({
                   size="sm"
                   onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                   disabled={page === totalPages}
-                  className="h-8 px-3 text-xs"
+                  className="min-h-11 sm:min-h-8 sm:h-8 px-3 text-xs"
                 >
                   Siguiente
                 </Button>
@@ -604,6 +699,17 @@ export function QuotesManager({
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        isOpen={Boolean(pendingConvertQuote)}
+        variant="primary"
+        title="Convertir cotización a pedido"
+        description={`¿Deseas convertir la cotización ${pendingConvertQuote?.quoteNumber || ''} en un pedido facturado en el POS?`}
+        confirmLabel="Convertir a pedido"
+        busy={convertingQuote}
+        onConfirm={executeConvertToOrder}
+        onCancel={() => setPendingConvertQuote(null)}
+      />
     </div>
   );
 }

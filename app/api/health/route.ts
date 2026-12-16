@@ -21,13 +21,14 @@ export async function GET() {
       }
     );
   } catch (error) {
+    console.error('[health] DB check failed:', error);
     const latency_ms = Number((performance.now() - start).toFixed(2));
     return NextResponse.json(
       {
         status: 'error',
         db: 'disconnected',
         latency_ms,
-        error: error instanceof Error ? error.message : 'Database connection failed',
+        error: 'Database connection failed',
       },
       {
         status: 503,

@@ -1,57 +1,21 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import Link from 'next/link';
-import { AlertTriangle, Package, ArrowRight, ExternalLink } from 'lucide-react';
+import { AlertTriangle, Package, ArrowRight } from 'lucide-react';
+import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
+import {
+  TENANT_LOW_STOCK_DOM_EVENT,
+  useAdminNavBadges,
+} from '@/app/t/[slug]/(admin)/components/admin-nav-shared';
 
-export const TENANT_LOW_STOCK_DOM_EVENT = 'marketos:low-stock-updated';
-
-declare global {
-  interface Window {
-    __marketosLowStock?: Record<string, number>;
-  }
-}
+export { TENANT_LOW_STOCK_DOM_EVENT };
 
 export function useLowStockCountBadge(slug: string): number {
-  const [count, setCount] = useState<number>(() => {
-    if (typeof window !== 'undefined' && window.__marketosLowStock?.[slug] !== undefined) {
-      return window.__marketosLowStock[slug];
-    }
-    return 0;
-  });
-
-  useEffect(() => {
-    if (typeof window !== 'undefined' && window.__marketosLowStock?.[slug] !== undefined) {
-      setCount(window.__marketosLowStock[slug]);
-    } else {
-      // Fetch inicial ligero
-      fetch(`/api/admin/${slug}/inventory/alerts`, { cache: 'no-store' })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (data && typeof data.count === 'number') {
-            if (typeof window !== 'undefined') {
-              if (!window.__marketosLowStock) window.__marketosLowStock = {};
-              window.__marketosLowStock[slug] = data.count;
-            }
-            setCount(data.count);
-          }
-        })
-        .catch(() => {});
-    }
-
-    const handleDomEvent = (ev: Event) => {
-      const custom = ev as CustomEvent<{ slug?: string; count?: number }>;
-      if (custom.detail?.slug === slug && typeof custom.detail.count === 'number') {
-        setCount(custom.detail.count);
-      }
-    };
-
-    window.addEventListener(TENANT_LOW_STOCK_DOM_EVENT, handleDomEvent);
-    return () => window.removeEventListener(TENANT_LOW_STOCK_DOM_EVENT, handleDomEvent);
-  }, [slug]);
-
-  return count;
+  void slug;
+  const { lowStockCount } = useAdminNavBadges();
+  return lowStockCount;
 }
 
 interface LowStockItem {
@@ -64,50 +28,45 @@ interface LowStockItem {
   category_name: string | null;
 }
 
-export function LowStockNotification({ slug }: { slug: string }) {
+export function LowStockNotification({
+  slug,
+  className,
+}: {
+  slug: string;
+  className?: string;
+}) {
   const [isOpen, setIsOpen] = useState(false);
-  const [count, setCount] = useState(0);
+  const { lowStockCount: count, setLowStockCount } = useAdminNavBadges();
   const [items, setItems] = useState<LowStockItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  async function fetchAlerts() {
+  const fetchAlerts = useCallback(async () => {
     try {
       setLoading(true);
+      setFetchError(null);
       const res = await fetch(`/api/admin/${slug}/inventory/alerts`, { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        const alertCount = Number(data.count || 0);
-        setCount(alertCount);
-        setItems(data.products || []);
-        if (typeof window !== 'undefined') {
-          if (!window.__marketosLowStock) window.__marketosLowStock = {};
-          window.__marketosLowStock[slug] = alertCount;
-          window.dispatchEvent(
-            new CustomEvent(TENANT_LOW_STOCK_DOM_EVENT, { detail: { slug, count: alertCount } })
-          );
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'No se pudieron consultar las alertas');
       }
-    } catch {
-      // Silencioso ante fallas temporales de red
+      const alertCount = Number(data.count || 0);
+      setLowStockCount(alertCount);
+      setItems(data.products || []);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent(TENANT_LOW_STOCK_DOM_EVENT, { detail: { slug, count: alertCount } })
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error de conexión al consultar alertas';
+      setFetchError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
-  }
-
-  useEffect(() => {
-    fetchAlerts();
-    // Sondeo ligero cada 2m solo con pestaña visible
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') fetchAlerts();
-    }, 120000);
-    const onFocus = () => fetchAlerts();
-    window.addEventListener('focus', onFocus);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [slug]);
+  }, [slug, setLowStockCount]);
 
   // Cerrar dropdown al hacer click afuera o presionar Escape
   useEffect(() => {
@@ -132,15 +91,16 @@ export function LowStockNotification({ slug }: { slug: string }) {
   }, [isOpen]);
 
   return (
-    <div className="relative" ref={containerRef}>
+    <div className={cn('relative', className)} ref={containerRef}>
       <button
         type="button"
         onClick={() => {
-          setIsOpen((prev) => !prev);
-          if (!isOpen) fetchAlerts();
+          const nextOpen = !isOpen;
+          setIsOpen(nextOpen);
+          if (nextOpen) void fetchAlerts();
         }}
         className={cn(
-          'relative p-2 rounded-xl transition-all duration-200 cursor-pointer flex items-center justify-center',
+          'relative min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 p-2 rounded-xl transition-all duration-200 cursor-pointer flex items-center justify-center',
           count > 0
             ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30'
             : 'bg-stone-100 hover:bg-stone-200/80 dark:bg-zinc-800 dark:hover:bg-zinc-700/80 text-stone-500 dark:text-zinc-400 border border-transparent'
@@ -158,7 +118,7 @@ export function LowStockNotification({ slug }: { slug: string }) {
       </button>
 
       {isOpen && (
-        <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl bg-white dark:bg-[#121214] border border-stone-200 dark:border-zinc-800 shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-x-3 top-[calc(4rem+env(safe-area-inset-top))] w-auto sm:absolute sm:inset-auto sm:right-0 sm:mt-2 sm:w-96 rounded-2xl bg-white dark:bg-[#121214] border border-stone-200 dark:border-zinc-800 shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
           <div className="p-3.5 sm:p-4 border-b border-stone-100 dark:border-zinc-800 flex items-center justify-between bg-stone-50/50 dark:bg-zinc-900/30">
             <div className="flex items-center gap-2">
               <div className="w-7 h-7 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center">
@@ -178,15 +138,31 @@ export function LowStockNotification({ slug }: { slug: string }) {
 
             <button
               type="button"
-              onClick={fetchAlerts}
-              className="text-[10px] font-bold text-stone-400 hover:text-stone-700 dark:hover:text-zinc-200"
+              onClick={() => void fetchAlerts()}
+              className="min-h-11 sm:min-h-0 px-2 text-[10px] font-bold text-stone-400 hover:text-stone-700 dark:hover:text-zinc-200 cursor-pointer"
             >
               {loading ? 'Cargando...' : 'Actualizar'}
             </button>
           </div>
 
           <div className="max-h-72 overflow-y-auto divide-y divide-stone-100 dark:divide-zinc-800/60 overscroll-contain">
-            {items.length === 0 ? (
+            {loading && items.length === 0 ? (
+              <div className="py-8 text-center px-4 text-xs font-medium text-stone-500 dark:text-zinc-400">
+                Consultando detalle de alertas...
+              </div>
+            ) : fetchError ? (
+              <div className="py-8 text-center px-4 space-y-2.5">
+                <AlertTriangle className="w-7 h-7 text-rose-500 mx-auto" />
+                <p className="text-xs font-bold text-rose-700 dark:text-rose-300">{fetchError}</p>
+                <button
+                  type="button"
+                  onClick={() => void fetchAlerts()}
+                  className="min-h-11 sm:min-h-9 px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  Reintentar
+                </button>
+              </div>
+            ) : items.length === 0 ? (
               <div className="py-8 text-center px-4">
                 <Package className="w-8 h-8 text-stone-300 dark:text-zinc-600 mx-auto mb-2" />
                 <p className="text-xs font-bold text-stone-700 dark:text-zinc-300">
@@ -201,8 +177,8 @@ export function LowStockNotification({ slug }: { slug: string }) {
                 const isZero = prod.current_stock <= 0;
                 return (
                   <Link
-                    key={prod.id}
-                    href={`/t/${slug}/admin/inventory`}
+                    key={`${prod.id}-${prod.sku || ''}-${prod.name}`}
+                    href={`/t/${slug}/admin/inventory/${prod.id}?tab=inventory`}
                     onClick={() => setIsOpen(false)}
                     className="p-3 flex items-center justify-between gap-3 hover:bg-stone-50 dark:hover:bg-zinc-900/60 transition group"
                   >
@@ -210,7 +186,7 @@ export function LowStockNotification({ slug }: { slug: string }) {
                       <div className="w-9 h-9 rounded-lg bg-stone-100 dark:bg-zinc-800 overflow-hidden flex items-center justify-center shrink-0 border border-stone-200/60 dark:border-zinc-700/60">
                         {prod.image_url ? (
                           // eslint-disable-next-line @next/next/no-img-element
-                          <img src={prod.image_url} alt={prod.name} className="w-full h-full object-cover" />
+                          <img src={prod.image_url} alt={prod.name} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                         ) : (
                           <Package className="w-4 h-4 text-stone-400 dark:text-zinc-500" />
                         )}
@@ -245,9 +221,9 @@ export function LowStockNotification({ slug }: { slug: string }) {
 
           <div className="p-2.5 border-t border-stone-100 dark:border-zinc-800 bg-stone-50/50 dark:bg-zinc-900/30">
             <Link
-              href={`/t/${slug}/admin/inventory`}
+              href={`/t/${slug}/admin/inventory?filter=low_stock`}
               onClick={() => setIsOpen(false)}
-              className="w-full py-2 px-3 rounded-xl bg-stone-100 hover:bg-stone-200/80 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-stone-800 dark:text-zinc-200 text-xs font-bold transition flex items-center justify-center gap-1.5"
+              className="w-full min-h-11 py-2 px-3 rounded-xl bg-stone-100 hover:bg-stone-200/80 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-stone-800 dark:text-zinc-200 text-xs font-bold transition flex items-center justify-center gap-1.5"
             >
               <span>Gestionar en Inventario</span>
               <ArrowRight className="w-3.5 h-3.5" />

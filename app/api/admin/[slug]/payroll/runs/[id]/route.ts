@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi } from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -11,9 +12,11 @@ export async function GET(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       // 1. Obtener cabecera de la corrida
       const runQuery = `
         SELECT 
@@ -82,12 +85,11 @@ export async function GET(
         },
       });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error in GET /payroll/runs/[id]:', error);
-    return NextResponse.json({ error: error.message || 'Error al obtener corrida' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al obtener corrida', {
+      defaultStatus: 500,
+      logLabel: '[payroll/runs/id GET]',
+    });
   }
 }
 
@@ -107,12 +109,14 @@ export async function PATCH(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
     const body = await request.json();
     const validated = updateLineSchema.parse(body);
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       // Validar corrida en DRAFT o CALCULATED
       const check = await client.query(
         `SELECT status FROM ${tenant.db_schema_name}.pay_runs WHERE id = $1`,
@@ -172,14 +176,10 @@ export async function PATCH(
 
       return NextResponse.json({ success: true });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.issues[0]?.message || 'Datos inválidos' }, { status: 400 });
-    }
-    console.error('Error in PATCH /payroll/runs/[id]:', error);
-    return NextResponse.json({ error: error.message || 'Error al actualizar línea' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al actualizar línea', {
+      defaultStatus: 500,
+      logLabel: '[payroll/runs/id PATCH]',
+    });
   }
 }

@@ -1,11 +1,12 @@
-import { pool, withTenantDb } from '@/lib/db';
+import { cache } from 'react';
+import { withTenantDb } from '@/lib/db';
+import { getCachedTenantShell } from '@/lib/tenant';
 import { notFound, redirect } from 'next/navigation';
 import type { Metadata } from 'next';
 import { requireTenantStaff, resolveOperationalStoreId } from '@/lib/auth/tenant-guard';
 import { getDefaultLandingPath } from '@/lib/auth/rbac';
 import { TenantThemeInjector } from '@/components/tenant-theme-injector';
 import { PosBrandProvider } from './components/pos-brand-provider';
-import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
 
 export async function generateMetadata({
   params,
@@ -36,47 +37,9 @@ export async function generateMetadata({
   };
 }
 
-async function getTenantPosLayoutData(slug: string) {
-  const tRes = await pool.query(
-    `SELECT id, name, slug, db_schema_name, status
-     FROM platform.tenants 
-     WHERE slug = $1 AND status IN ('active', 'trial')`,
-    [slug]
-  );
-
-  if (tRes.rowCount === 0) return null;
-  const tenant = tRes.rows[0];
-
-  const dataRes = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-    const [sRes, storeRes] = await Promise.all([
-      client.query(`
-        SELECT business_name, logo_url, primary_color, secondary_color, accent_color
-        FROM settings 
-        WHERE key = 'general'
-        LIMIT 1
-      `),
-      client.query(`
-        SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1
-      `),
-    ]);
-    return {
-      settings: sRes.rows[0] ?? null,
-      storeId: storeRes.rows[0]?.id || null,
-    };
-  });
-
-  return {
-    tenant,
-    storeId: dataRes.storeId,
-    settings: dataRes.settings || {
-      business_name: tenant.name,
-      logo_url: null,
-      primary_color: TENANT_DEFAULTS.PRIMARY_COLOR,
-      secondary_color: null,
-      accent_color: null,
-    },
-  };
-}
+const getTenantPosLayoutData = cache(async function getTenantPosLayoutData(slug: string) {
+  return getCachedTenantShell(slug);
+});
 
 export default async function PosLayout({
   children,
@@ -98,18 +61,23 @@ export default async function PosLayout({
 
   if (!data) notFound();
 
+  const fallbackStoreId =
+    operationalStoreId ||
+    (await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      const storeRes = await client.query<{ id: string }>(
+        `SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+      );
+      return storeRes.rows[0]?.id || null;
+    }));
+
   const brandInfo = {
-    business_name: data.settings?.business_name || data.tenant.name || 'Comercio',
-    store_id: operationalStoreId || data.storeId,
-    logo_url: data.settings?.logo_url || null,
-    primary_color: data.settings?.primary_color || null,
-    secondary_color: data.settings?.secondary_color || null,
-    accent_color: data.settings?.accent_color || null,
-    staff: {
-      full_name: staff.full_name,
-      role: staff.role,
-      email: staff.email,
-    },
+    business_name: data.settings.business_name || data.tenant.name || 'Comercio',
+    store_id: fallbackStoreId,
+    logo_url: data.settings.logo_url || null,
+    primary_color: data.settings.primary_color || null,
+    secondary_color: data.settings.secondary_color || null,
+    accent_color: data.settings.accent_color || null,
+    staff: null,
   };
 
   return (

@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { assertCanAccessSalesQuote, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertCanAccessSalesQuote,
+  assertQuoteStoreScope,
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+} from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,7 +17,10 @@ export async function GET(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'quotes', 'sales_team');
+    assertValidUuid(id, 'quote_id');
+    const ctx = await requireTenantStaffApi(slug, 'quotes', 'sales_team');
+    const { tenant, staff } = ctx;
+    const scope = await resolveAccessibleStoreScope(ctx);
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const qRes = await client.query(`
@@ -29,6 +39,7 @@ export async function GET(
       }
 
       const quote = qRes.rows[0];
+      await assertQuoteStoreScope(client, scope, quote);
       await assertCanAccessSalesQuote(client, staff, quote.sales_rep_id, 'view');
 
       const itemsRes = await client.query(`
@@ -48,13 +59,9 @@ export async function GET(
       });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    console.error('Error fetching quote:', err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Error al obtener la cotización' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(err, 'Error al obtener la cotización', {
+      defaultStatus: 500,
+      logLabel: '[sales/quotes/id GET]',
+    });
   }
 }

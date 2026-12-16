@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertGlobalStoreAccess,
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+} from '@/lib/auth/tenant-guard';
+import { addDaysToIsoDate, formatIsoDateInTimeZone } from '@/lib/reports/date-range';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -28,25 +35,54 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    const { tenant } = ctx;
     const { searchParams } = new URL(request.url);
+    const scope = await resolveAccessibleStoreScope(ctx, searchParams.get('store_id'));
 
     const status = searchParams.get('status') || 'ALL';
-    const supplierId = searchParams.get('supplier_id');
+    const rawSupplierId = searchParams.get('supplier_id');
+    const supplierId = rawSupplierId ? assertValidUuid(rawSupplierId, 'supplier_id') : null;
     const search = searchParams.get('search') || '';
+    const sortBy = (searchParams.get('sort_by') || '').trim().toLowerCase();
+    const sortDir = searchParams.get('sort_dir') === 'desc' ? 'DESC' : 'ASC';
     const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10));
     const pageSize = Math.min(100, Math.max(1, parseInt(searchParams.get('pageSize') || '25', 10)));
     const offset = (page - 1) * pageSize;
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      const tzRes = await client.query<{
+        local_today: string;
+        month_start_utc: string;
+      }>(
+        scope.storeIds !== null
+          ? `SELECT to_char(platform.fn_store_local_date(s.tz), 'YYYY-MM-DD') AS local_today,
+                    (date_trunc('month', platform.fn_store_local_date(s.tz))::timestamp AT TIME ZONE s.tz) AS month_start_utc
+             FROM (SELECT platform.fn_resolve_timezone((SELECT timezone FROM stores WHERE is_active = true AND id = ANY($1::uuid[]) ORDER BY is_default DESC, created_at ASC LIMIT 1)) AS tz) s`
+          : `SELECT to_char(platform.fn_store_local_date(s.tz), 'YYYY-MM-DD') AS local_today,
+                    (date_trunc('month', platform.fn_store_local_date(s.tz))::timestamp AT TIME ZONE s.tz) AS month_start_utc
+             FROM (SELECT platform.fn_resolve_timezone((SELECT timezone FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1)) AS tz) s`,
+        scope.storeIds !== null ? [scope.storeIds] : []
+      );
+      const localToday = tzRes.rows[0].local_today;
+      const monthStartUtc = tzRes.rows[0].month_start_utc;
+
       const conditions: string[] = ['1=1'];
       const values: unknown[] = [];
       let paramIdx = 1;
+      const storeJoin = scope.storeIds !== null
+        ? `JOIN ${tenant.db_schema_name}.cxp_goods_receipts gr_sc ON gr_sc.id = b.goods_receipt_id`
+        : '';
+      if (scope.storeIds !== null) {
+        conditions.push(`gr_sc.store_id = ANY($${paramIdx++}::uuid[])`);
+        values.push(scope.storeIds);
+      }
 
       if (status === 'PENDING') {
         conditions.push(`b.status IN ('OPEN', 'PARTIAL')`);
       } else if (status === 'OVERDUE') {
-        conditions.push(`b.status IN ('OPEN', 'PARTIAL') AND b.due_date < CURRENT_DATE`);
+        conditions.push(`b.status IN ('OPEN', 'PARTIAL') AND b.due_date < $${paramIdx++}::date`);
+        values.push(localToday);
       } else if (status === 'PAID') {
         conditions.push(`b.status = 'PAID'`);
       } else if (status !== 'ALL') {
@@ -63,7 +99,11 @@ export async function GET(
         conditions.push(`(
           b.internal_number ILIKE $${paramIdx} OR
           b.supplier_bill_number ILIKE $${paramIdx} OR
-          s.name ILIKE $${paramIdx}
+          b.supplier_id IN (
+            SELECT s_src.id
+            FROM ${tenant.db_schema_name}.cxp_suppliers s_src
+            WHERE s_src.name ILIKE $${paramIdx}
+          )
         )`);
         values.push(`%${search}%`);
         paramIdx++;
@@ -74,50 +114,98 @@ export async function GET(
         SELECT COUNT(b.id) as total
         FROM ${tenant.db_schema_name}.cxp_bills b
         JOIN ${tenant.db_schema_name}.cxp_suppliers s ON s.id = b.supplier_id
+        ${storeJoin}
         WHERE ${conditions.join(' AND ')};
       `, values);
       const totalCount = parseInt(countRes.rows[0].total, 10) || 0;
 
       // KPIs globales de cuentas por pagar (Estándar multimoneda _primary)
+      const kpiParams: unknown[] = [localToday, monthStartUtc];
+      if (scope.storeIds !== null) kpiParams.push(scope.storeIds);
       const kpiRes = await client.query(`
         SELECT 
-          COALESCE(SUM(balance_primary) FILTER (WHERE status IN ('OPEN', 'PARTIAL')), 0.00) as total_payable_primary,
-          COALESCE(SUM(balance_primary) FILTER (WHERE status IN ('OPEN', 'PARTIAL') AND due_date < CURRENT_DATE), 0.00) as overdue_primary,
-          COALESCE(SUM(total_primary) FILTER (WHERE status = 'PAID' AND updated_at >= date_trunc('month', CURRENT_DATE)), 0.00) as paid_month_primary,
-          COUNT(id) FILTER (WHERE status IN ('OPEN', 'PARTIAL') AND due_date < CURRENT_DATE) as overdue_count
-        FROM ${tenant.db_schema_name}.cxp_bills;
-      `);
+          COALESCE(SUM(b.balance_primary) FILTER (WHERE b.status IN ('OPEN', 'PARTIAL')), 0.00) as total_payable_primary,
+          COALESCE(SUM(b.balance_primary) FILTER (WHERE b.status IN ('OPEN', 'PARTIAL') AND b.due_date < $1::date), 0.00) as overdue_primary,
+          COALESCE(SUM(b.total_primary) FILTER (WHERE b.status = 'PAID' AND b.updated_at >= $2::timestamptz), 0.00) as paid_month_primary,
+          COUNT(b.id) FILTER (WHERE b.status IN ('OPEN', 'PARTIAL') AND b.due_date < $1::date) as overdue_count
+        FROM ${tenant.db_schema_name}.cxp_bills b
+        ${storeJoin}
+        ${scope.storeIds !== null ? 'WHERE gr_sc.store_id = ANY($3::uuid[])' : ''};
+      `, kpiParams);
       const kpis = kpiRes.rows[0];
 
-      // Anticipos abiertos globales
+      // Anticipos abiertos
       const advRes = await client.query(`
-        SELECT COALESCE(SUM(amount_primary - applied_primary), 0.00) as total_open_advances_primary
-        FROM ${tenant.db_schema_name}.cxp_advances
-        WHERE status = 'OPEN';
-      `);
+        SELECT COALESCE(SUM(a.amount_primary - a.applied_primary), 0.00) as total_open_advances_primary
+        FROM ${tenant.db_schema_name}.cxp_advances a
+        ${scope.storeIds !== null ? `JOIN ${tenant.db_schema_name}.cxp_payment_accounts pa_sc ON pa_sc.id = a.account_id` : ''}
+        WHERE a.status = 'OPEN' ${scope.storeIds !== null ? 'AND pa_sc.store_id = ANY($1::uuid[])' : ''};
+      `, scope.storeIds !== null ? [scope.storeIds] : []);
       const openAdvances = parseFloat(advRes.rows[0]?.total_open_advances_primary) || 0;
 
       // Listado paginado
+      values.push(localToday);
+      const localTodayParamIdx = paramIdx++;
+      const cxpOrderMap: Record<string, string> = {
+        number: `b.internal_number ${sortDir}, b.id ${sortDir}`,
+        supplier: `s.name ${sortDir}, b.internal_number ASC, b.id ASC`,
+        due: `b.due_date ${sortDir}, b.id ASC`,
+        total: `COALESCE(b.total_primary, b.total_usd, 0) ${sortDir}, b.id ASC`,
+        balance: `COALESCE(b.balance_primary, b.balance_usd, 0) ${sortDir}, b.id ASC`,
+        status: `(CASE WHEN b.status = 'PAID' THEN 'Liquidada' WHEN b.due_date < $${localTodayParamIdx}::date THEN 'Vencida' ELSE 'Por Pagar' END) ${sortDir}, b.due_date ASC, b.id ASC`,
+      };
+      const cxpOrderBy =
+        cxpOrderMap[sortBy] ||
+        `CASE WHEN b.status IN ('OPEN', 'PARTIAL') THEN 0 ELSE 1 END ASC, b.due_date ASC, b.created_at DESC`;
+
       const query = `
-        SELECT 
-          b.id,
-          b.internal_number,
-          b.supplier_bill_number,
-          b.supplier_id,
-          s.name as supplier_name,
-          s.category as supplier_category,
-          b.origin,
-          b.goods_receipt_id,
-          b.issue_date,
-          b.due_date,
-          b.total_primary,
-          b.total_usd,
-          b.balance_primary,
-          b.balance_usd,
-          b.status,
-          b.notes,
-          b.created_at,
-          (b.due_date - CURRENT_DATE) as days_remaining,
+        WITH paged_bills AS (
+          SELECT
+            b.id,
+            b.internal_number,
+            b.supplier_bill_number,
+            b.supplier_id,
+            s.name as supplier_name,
+            s.category as supplier_category,
+            b.origin,
+            b.goods_receipt_id,
+            b.issue_date,
+            b.due_date,
+            b.total_primary,
+            b.total_usd,
+            b.balance_primary,
+            b.balance_usd,
+            b.status,
+            b.notes,
+            b.created_at,
+            (b.due_date - $${localTodayParamIdx}::date) as days_remaining,
+            ROW_NUMBER() OVER (ORDER BY ${cxpOrderBy})::int AS _sort_pos
+          FROM ${tenant.db_schema_name}.cxp_bills b
+          JOIN ${tenant.db_schema_name}.cxp_suppliers s ON s.id = b.supplier_id
+          ${storeJoin}
+          WHERE ${conditions.join(' AND ')}
+          ORDER BY ${cxpOrderBy}
+          LIMIT $${paramIdx++} OFFSET $${paramIdx++}
+        )
+        SELECT
+          pb.id,
+          pb.internal_number,
+          pb.supplier_bill_number,
+          pb.supplier_id,
+          pb.supplier_name,
+          pb.supplier_category,
+          pb.origin,
+          pb.goods_receipt_id,
+          pb.issue_date,
+          pb.due_date,
+          pb.total_primary,
+          pb.total_usd,
+          pb.balance_primary,
+          pb.balance_usd,
+          pb.status,
+          pb.notes,
+          pb.created_at,
+          pb.days_remaining,
           COALESCE(
             (SELECT json_agg(
               json_build_object(
@@ -133,17 +221,11 @@ export async function GET(
               ) ORDER BY p.paid_at DESC
             ) FROM ${tenant.db_schema_name}.cxp_payments p
               LEFT JOIN ${tenant.db_schema_name}.cxp_payment_accounts pa ON pa.id = p.account_id
-              WHERE p.bill_id = b.id
+              WHERE p.bill_id = pb.id
             ), '[]'::json
           ) as payments
-        FROM ${tenant.db_schema_name}.cxp_bills b
-        JOIN ${tenant.db_schema_name}.cxp_suppliers s ON s.id = b.supplier_id
-        WHERE ${conditions.join(' AND ')}
-        ORDER BY 
-          CASE WHEN b.status IN ('OPEN', 'PARTIAL') THEN 0 ELSE 1 END ASC,
-          b.due_date ASC,
-          b.created_at DESC
-        LIMIT $${paramIdx++} OFFSET $${paramIdx++};
+        FROM paged_bills pb
+        ORDER BY pb._sort_pos ASC;
       `;
       values.push(pageSize, offset);
 
@@ -183,11 +265,10 @@ export async function GET(
       });
     });
   } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    const message = err instanceof Error ? err.message : 'Error al listar facturas';
-    return NextResponse.json({ error: message }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error al listar facturas', {
+      defaultStatus: 500,
+      logLabel: '[cxp/bills GET]',
+    });
   }
 }
 
@@ -197,18 +278,26 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    assertGlobalStoreAccess(ctx, 'registro manual de pasivos corporativos CxP');
+    const { tenant, staffProfileId } = ctx;
     const body = await request.json();
     const data = manualBillSchema.parse(body);
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+      const tzRes = await client.query<{ timezone: string | null }>(
+        `SELECT timezone FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+      );
+      const localToday = formatIsoDateInTimeZone(new Date(), tzRes.rows[0]?.timezone);
+      const issueDate = data.issue_date?.trim() || localToday;
+      const dueDate = addDaysToIsoDate(issueDate, data.term_days);
+      const yyyymm = issueDate.slice(0, 7).replace('-', '');
+
       const seqRes = await client.query(
-        `SELECT format('CXP-%s-%s', to_char(CURRENT_DATE, 'YYYYMM'), lpad(nextval('${tenant.db_schema_name}.cxp_bill_seq')::text, 6, '0')) as num;`
+        `SELECT format('CXP-%s-%s', $1::text, lpad(nextval('${tenant.db_schema_name}.cxp_bill_seq')::text, 6, '0')) as num;`,
+        [yyyymm]
       );
       const billNumber = seqRes.rows[0].num;
-
-      const issueDate = data.issue_date || new Date().toISOString().split('T')[0];
-      const dueDate = new Date(Date.now() + data.term_days * 86400000).toISOString().split('T')[0];
 
       const totalAmount = data.total_primary ?? data.total_usd ?? 0;
 
@@ -293,10 +382,9 @@ export async function POST(
       }, { status: 201 });
     });
   } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    const message = err instanceof Error ? err.message : 'Error al crear factura';
-    return NextResponse.json({ error: message }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error al crear factura', {
+      defaultStatus: 500,
+      logLabel: '[cxp/bills POST]',
+    });
   }
 }

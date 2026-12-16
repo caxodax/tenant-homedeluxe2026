@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { invalidateTenantCache } from '@/lib/tenant';
+import { checkRateLimit, getTrustedClientIp, rateLimitExceededResponse } from '@/lib/rate-limit';
 import { DeliveryZoneInputSchema } from '@/lib/plugins/delivery-fleet';
 
 export const dynamic = 'force-dynamic';
@@ -19,6 +21,14 @@ export async function GET(
       const { tenant } = await requireTenantStaffApi(slug, 'orders', 'delivery_fleet');
       schema = tenant.db_schema_name;
     } else {
+      const rl = await checkRateLimit(
+        `pub-df-zones:${slug.toLowerCase()}:${getTrustedClientIp(request.headers)}`,
+        90,
+        60_000
+      );
+      if (!rl.allowed) {
+        return rateLimitExceededResponse(rl.resetAt);
+      }
       // Resolver tenant público y verificar licencia activa de delivery_fleet (solo zonas activas)
       const tenantRes = await pool.query(
         `SELECT t.id, t.db_schema_name,
@@ -53,10 +63,19 @@ export async function GET(
       return res.rows;
     });
 
-    return NextResponse.json({
-      success: true,
-      zones,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        zones,
+      },
+      {
+        headers: {
+          'Cache-Control': showAll
+            ? 'private, no-store'
+            : 'public, max-age=60, s-maxage=120, stale-while-revalidate=300',
+        },
+      }
+    );
   } catch (error) {
     if (error instanceof TenantAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.statusCode });
@@ -72,7 +91,9 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertGlobalStoreAccess(ctx, 'configuración de zonas de delivery');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const body = await request.json();
 
@@ -118,6 +139,7 @@ export async function POST(
       return res.rows[0];
     });
 
+    await invalidateTenantCache(slug, 'settings');
     return NextResponse.json({
       success: true,
       zone: newZone,

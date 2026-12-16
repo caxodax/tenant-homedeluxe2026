@@ -12,14 +12,16 @@ export function ContingencyBanner({
   slug: string;
   initialInContingency?: boolean;
 }) {
-  const [inContingency, setInContingency] = useState<boolean>(initialInContingency);
-  const lastFetchedRef = useRef<number>(Date.now());
+  const [polledOverride, setPolledOverride] = useState<{
+    prop: boolean;
+    value: boolean;
+  } | null>(null);
+  const lastFetchedRef = useRef<number>(0);
 
   useEffect(() => {
-    setInContingency(initialInContingency);
-  }, [initialInContingency]);
-
-  useEffect(() => {
+    if (lastFetchedRef.current === 0) {
+      lastFetchedRef.current = Date.now();
+    }
     const refreshIfStale = async () => {
       if (document.visibilityState !== 'visible') return;
       const now = Date.now();
@@ -31,7 +33,7 @@ export function ContingencyBanner({
         if (res.ok) {
           const data = (await res.json()) as { inContingency?: boolean };
           if (typeof data.inContingency === 'boolean') {
-            setInContingency(data.inContingency);
+            setPolledOverride({ prop: initialInContingency, value: data.inContingency });
           }
         }
       } catch {
@@ -41,7 +43,12 @@ export function ContingencyBanner({
 
     document.addEventListener('visibilitychange', refreshIfStale);
     return () => document.removeEventListener('visibilitychange', refreshIfStale);
-  }, [slug]);
+  }, [slug, initialInContingency]);
+
+  const inContingency =
+    polledOverride && polledOverride.prop === initialInContingency
+      ? polledOverride.value
+      : initialInContingency;
 
   if (!inContingency) return null;
 

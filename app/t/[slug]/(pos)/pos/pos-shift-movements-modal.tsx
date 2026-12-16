@@ -63,11 +63,17 @@ export function PosShiftMovementsModal({
   const safeRate = Math.max(exchangeRate || 1, 0.0001);
 
   useEffect(() => {
-    if (isOpen) {
+    if (!isOpen) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
       setMovType(initialType);
       setReasonCategory(CATEGORIES[initialType].defaultCat);
       setUseSecondary(false);
-    }
+    });
+    return () => {
+      active = false;
+    };
   }, [isOpen, initialType]);
 
   const numAmount = Number(parseFloat(amount || '0').toFixed(2));
@@ -87,6 +93,7 @@ export function PosShiftMovementsModal({
     setBusy(true);
 
     const offlinePayload = {
+      tenant_slug: slug,
       client_movement_id: crypto.randomUUID(),
       shift_id: shiftId,
       store_id: storeId,
@@ -105,7 +112,7 @@ export function PosShiftMovementsModal({
     try {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         await enqueueOfflineShiftMovement(offlinePayload);
-        await refreshPosPendingCount();
+        await refreshPosPendingCount(slug);
         toast.success('Sin conexión: movimiento guardado en cola offline');
         return resetForm(true);
       }
@@ -128,7 +135,7 @@ export function PosShiftMovementsModal({
     } catch (err) {
       if (err instanceof TypeError) {
         await enqueueOfflineShiftMovement(offlinePayload);
-        await refreshPosPendingCount();
+        await refreshPosPendingCount(slug);
         toast.success('Red caída: movimiento encolado offline para sincronizar');
         resetForm(true);
       } else {
@@ -144,7 +151,7 @@ export function PosShiftMovementsModal({
       <div className="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-3xl bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 p-5 shadow-2xl space-y-4">
         <div className="flex items-center justify-between">
           <h3 className="text-base font-black text-slate-950 dark:text-white">Movimientos de Gaveta POS</h3>
-          <button type="button" disabled={busy} onClick={onClose} className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800">
+          <button type="button" disabled={busy} onClick={onClose} aria-label="Cerrar movimientos de gaveta" className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -181,7 +188,7 @@ export function PosShiftMovementsModal({
             <div>
               <label className="text-[11px] font-bold uppercase text-slate-600 dark:text-zinc-400 block mb-1">Monto ({activeCurrency})</label>
               <input type="number" step="0.01" min="0.01" required value={amount} onChange={(e) => setAmount(e.target.value)}
-                className="w-full h-9 px-3 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-sm font-mono font-bold text-slate-950 dark:text-white" />
+                className="w-full h-9 px-3 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-base sm:text-sm font-mono font-bold text-slate-950 dark:text-white" />
             </div>
           </div>
 
@@ -196,7 +203,7 @@ export function PosShiftMovementsModal({
             <label className="text-[11px] font-bold uppercase text-slate-600 dark:text-zinc-400 block mb-1">Motivo / Descripción</label>
             <input type="text" required minLength={2} value={notes} onChange={(e) => setNotes(e.target.value)}
               placeholder="Ej: Pago botellones / Retiro parcial turno"
-              className="w-full h-9 px-3 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-sm text-slate-950 dark:text-white" />
+              className="w-full h-9 px-3 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-base sm:text-sm text-slate-950 dark:text-white" />
           </div>
 
           {movType === 'CASH_OUT_EXPENSE' && (

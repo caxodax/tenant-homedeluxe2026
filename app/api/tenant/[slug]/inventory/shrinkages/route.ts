@@ -9,6 +9,9 @@ import {
   TenantAuthError,
 } from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
+import { isValidTenantScopedMediaRef } from '@/lib/r2';
+import { extractIdempotencyKey } from '@/lib/idempotency';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -23,6 +26,7 @@ const createShrinkageSchema = z.object({
   from_quarantine: z.boolean().optional().default(false),
   evidence_image_url: z.string().trim().max(500).optional().nullable(),
   batch_id: z.string().uuid().optional().nullable(),
+  idempotency_key: z.string().trim().max(120).optional().nullable(),
 });
 
 const approveShrinkageSchema = z.object({
@@ -41,6 +45,14 @@ export async function GET(
       allowConsolidated: true,
     });
     const statusFilter = request.nextUrl.searchParams.get('status')?.trim().toUpperCase() || null;
+    const sp = request.nextUrl.searchParams;
+    const hasExplicitPaging = sp.get('page') !== null || sp.get('limit') !== null;
+    const page = Math.max(1, parseInt(sp.get('page') || '1', 10) || 1);
+    const limit = Math.min(
+      200,
+      Math.max(1, parseInt(sp.get('limit') || (hasExplicitPaging ? '25' : '60'), 10) || 60)
+    );
+    const offset = (page - 1) * limit;
 
     const data = await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
       const filters: string[] = [];
@@ -56,24 +68,49 @@ export async function GET(
       }
 
       const whereClause = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
+      const limitIdx = queryParams.length + 1;
+      const offsetIdx = queryParams.length + 2;
 
-      const [reasonsRes, rowsRes] = await Promise.all([
-        client.query(`SELECT code, name, category, requires_photo FROM shrinkage_reasons WHERE is_active = true ORDER BY name ASC`),
-        client.query(
-          `SELECT ss.*, s.name AS store_name, p.name AS product_name, pv.name AS variant_name, sr.name AS reason_name
-           FROM stock_shrinkages ss
-           JOIN stores s ON s.id = ss.store_id
-           JOIN products p ON p.id = ss.product_id
-           JOIN shrinkage_reasons sr ON sr.code = ss.reason_code
-           LEFT JOIN product_variants pv ON pv.id = ss.variant_id
-           ${whereClause}
-           ORDER BY ss.created_at DESC
-           LIMIT 60`,
+      const reasonsRes = await client.query(
+        `SELECT code, name, category, requires_photo FROM shrinkage_reasons WHERE is_active = true ORDER BY name ASC`
+      );
+      const rowsRes = await client.query(
+        `SELECT ss.*, s.name AS store_name, p.name AS product_name, pv.name AS variant_name, sr.name AS reason_name,
+                COUNT(*) OVER()::int AS _total_count
+         FROM stock_shrinkages ss
+         JOIN stores s ON s.id = ss.store_id
+         JOIN products p ON p.id = ss.product_id
+         JOIN shrinkage_reasons sr ON sr.code = ss.reason_code
+         LEFT JOIN product_variants pv ON pv.id = ss.variant_id
+         ${whereClause}
+         ORDER BY ss.created_at DESC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        [...queryParams, limit, offset]
+      );
+      let total = Number(rowsRes.rows[0]?._total_count ?? 0);
+      if (page > 1 && rowsRes.rows.length === 0) {
+        const cnt = await client.query<{ total: number }>(
+          `SELECT COUNT(*)::int AS total FROM stock_shrinkages ss ${whereClause}`,
           queryParams
-        ),
-      ]);
+        );
+        total = Number(cnt.rows[0]?.total ?? 0);
+      }
+      const shrinkages = rowsRes.rows.map((r: Record<string, unknown>) => {
+        const rest = { ...r };
+        delete rest._total_count;
+        return rest;
+      });
 
-      return { reasons: reasonsRes.rows, shrinkages: rowsRes.rows };
+      return {
+        reasons: reasonsRes.rows,
+        shrinkages,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
+      };
     });
 
     return NextResponse.json({ success: true, ...data });
@@ -94,7 +131,11 @@ export async function POST(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'inventory');
     const body = await request.json();
-    const parsed = createShrinkageSchema.safeParse(body);
+    const idempKey = extractIdempotencyKey(body?.idempotency_key, request.headers);
+    const parsed = createShrinkageSchema.safeParse({
+      ...body,
+      idempotency_key: idempKey ?? body?.idempotency_key,
+    });
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -104,6 +145,16 @@ export async function POST(
     }
 
     const d = parsed.data;
+    if (
+      d.evidence_image_url &&
+      d.evidence_image_url.trim().length > 0 &&
+      !isValidTenantScopedMediaRef(d.evidence_image_url, slug, ['shrinkages', 'products', 'general'])
+    ) {
+      return NextResponse.json(
+        { error: 'URL de evidencia inválida. Debe pertenecer a shrinkages, products o general del comercio.' },
+        { status: 400 }
+      );
+    }
     const storeId = await resolveOperationalStoreId(ctx, d.store_id ?? null);
     if (!storeId) {
       return NextResponse.json({ error: 'Sucursal requerida para registrar merma' }, { status: 400 });
@@ -113,7 +164,7 @@ export async function POST(
       const res = await client.query(
         `SELECT platform.rpc_core_record_shrinkage(
            $1::text, $2::uuid, $3::uuid, $4::uuid, $5::text, $6::numeric, $7::text,
-           $8::uuid, $9::text, $10::text, $11::boolean, $12::text, $13::uuid
+           $8::uuid, $9::text, $10::text, $11::boolean, $12::text, $13::uuid, $14::text
          ) AS res`,
         [
           ctx.tenant.db_schema_name,
@@ -129,23 +180,25 @@ export async function POST(
           d.from_quarantine,
           d.evidence_image_url || null,
           d.batch_id || null,
+          d.idempotency_key ?? idempKey ?? null,
         ]
       );
       const result = res.rows[0]?.res;
       if (!result?.success) {
-        throw new Error(result?.error || 'No se pudo registrar la merma');
+        throw new TenantAuthError(result?.error || 'No se pudo registrar la merma', 400);
       }
       return result;
     });
 
-    invalidateTenantCache(slug, 'catalog');
-    return NextResponse.json(out, { status: 201 });
-  } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
+    if (!out?.idempotent) {
+      invalidateTenantCache(slug, 'overlay', 'immediate', storeId);
     }
-    const message = err instanceof Error ? err.message : 'Error registrando merma';
-    return NextResponse.json({ error: message }, { status: 400 });
+    return NextResponse.json(out, { status: out?.idempotent ? 200 : 201 });
+  } catch (err) {
+    return safeApiErrorResponse(err, 'Error registrando merma', {
+      defaultStatus: 400,
+      logLabel: '[inventory/shrinkages POST]',
+    });
   }
 }
 
@@ -171,11 +224,13 @@ export async function PATCH(
     const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
 
     const out = await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
-      if (!isGlobal) {
-        const sRes = await client.query(`SELECT store_id FROM stock_shrinkages WHERE id = $1 LIMIT 1`, [shrinkage_id]);
-        if ((sRes.rowCount || 0) > 0 && !allowedIds.includes(sRes.rows[0].store_id)) {
-          throw new TenantAuthError('No autorizado para aprobar mermas de otra sucursal', 403);
-        }
+      const sRes = await client.query<{ store_id: string | null }>(
+        `SELECT store_id FROM stock_shrinkages WHERE id = $1 LIMIT 1`,
+        [shrinkage_id]
+      );
+      const affectedStoreId = sRes.rows[0]?.store_id ?? null;
+      if (!isGlobal && affectedStoreId && !allowedIds.includes(affectedStoreId)) {
+        throw new TenantAuthError('No autorizado para aprobar mermas de otra sucursal', 403);
       }
 
       const res = await client.query(
@@ -184,18 +239,20 @@ export async function PATCH(
       );
       const result = res.rows[0]?.res;
       if (!result?.success) {
-        throw new Error(result?.error || 'No se pudo procesar la aprobación de merma');
+        throw new TenantAuthError(
+          result?.error || 'No se pudo procesar la aprobación de merma',
+          400
+        );
       }
-      return result;
+      return { result, storeId: affectedStoreId };
     });
 
-    invalidateTenantCache(slug, 'catalog');
-    return NextResponse.json(out);
+    invalidateTenantCache(slug, 'overlay', 'immediate', out.storeId);
+    return NextResponse.json(out.result);
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    const message = err instanceof Error ? err.message : 'Error procesando merma';
-    return NextResponse.json({ error: message }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error procesando merma', {
+      defaultStatus: 400,
+      logLabel: '[inventory/shrinkages PATCH]',
+    });
   }
 }

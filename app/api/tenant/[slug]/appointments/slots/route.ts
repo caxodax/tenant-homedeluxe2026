@@ -2,9 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
 import { assertValidUuid, UUID_REGEX } from '@/lib/auth/tenant-guard';
 import {
+  getRequestClientIp,
   mapAppointmentSqlError,
   resolvePublicAppointmentsTenant,
+  stripPrivateSlotFields,
 } from '@/lib/plugins/appointments-server';
+import { checkRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -14,7 +17,20 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const apptCtx = await resolvePublicAppointmentsTenant(slug);
+    const cleanSlug = String(slug || '').toLowerCase().trim();
+    const rl = await checkRateLimit(
+      `appt-slots:${cleanSlug}:${getRequestClientIp(req)}`,
+      60,
+      60_000
+    );
+    if (!rl.allowed) {
+      return rateLimitExceededResponse(
+        rl.resetAt,
+        'Demasiadas consultas de disponibilidad. Intenta en un minuto.'
+      );
+    }
+
+    const apptCtx = await resolvePublicAppointmentsTenant(cleanSlug);
     if (!apptCtx) {
       return NextResponse.json({ error: 'Módulo de citas no activo.' }, { status: 404 });
     }
@@ -25,7 +41,6 @@ export async function GET(
     const dateFrom = sp.get('date_from') || '';
     const dateTo = sp.get('date_to') || dateFrom;
     const resourceId = sp.get('resource_id') || null;
-    const customerIdNumber = sp.get('customer_id_number') || null;
 
     assertValidUuid(storeId, 'store_id');
     assertValidUuid(serviceId, 'service_id');
@@ -38,7 +53,7 @@ export async function GET(
 
     const slotsRes = await withTenantDb(apptCtx.dbSchemaName, null, async (client) => {
       const r = await client.query(
-        `SELECT platform.rpc_appt_get_available_slots($1, $2, $3, $4::date, $5::date, $6, $7, false) AS res`,
+        `SELECT platform.rpc_appt_get_available_slots($1, $2, $3, $4::date, $5::date, $6, NULL, false) AS res`,
         [
           apptCtx.dbSchemaName,
           storeId,
@@ -46,13 +61,16 @@ export async function GET(
           dateFrom,
           dateTo,
           resourceId,
-          customerIdNumber,
         ]
       );
       return r.rows[0].res;
     });
 
-    return NextResponse.json(slotsRes);
+    return NextResponse.json(stripPrivateSlotFields(slotsRes), {
+      headers: {
+        'Cache-Control': 'public, s-maxage=15, stale-while-revalidate=30',
+      },
+    });
   } catch (err) {
     return mapAppointmentSqlError(err);
   }

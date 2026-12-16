@@ -25,21 +25,24 @@ export function BillingPrintDrawer({ slug, target, onClose }: Props) {
   useEffect(() => {
     if (!target) return;
     let active = true;
-    setLoading(true);
     const url =
       target.kind === 'DOCUMENT'
         ? `/api/tenant/${slug}/fiscal/documents?id=${target.id}`
         : target.kind === 'WITHHOLDING'
           ? `/api/tenant/${slug}/fiscal/withholdings?id=${target.id}`
           : `/api/tenant/${slug}/fiscal/waybills?id=${target.id}`;
-    fetch(url)
-      .then((r) => r.json())
-      .then((d) => {
+    (async () => {
+      await Promise.resolve();
+      if (!active) return;
+      setLoading(true);
+      try {
+        const r = await fetch(url);
+        const d = await r.json();
         if (active && d.success) setPayload(d);
-      })
-      .finally(() => {
+      } finally {
         if (active) setLoading(false);
-      });
+      }
+    })();
     return () => { active = false; };
   }, [slug, target]);
 
@@ -52,27 +55,32 @@ export function BillingPrintDrawer({ slug, target, onClose }: Props) {
   const isThermal = paperMode === 'THERMAL_80MM';
 
   return (
-    <ModalPortal isOpen={Boolean(target)}>
-      <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto print:bg-white print:p-0">
+    <ModalPortal
+      isOpen={Boolean(target)}
+      onClose={onClose}
+      backdropClassName="bg-black/70 backdrop-blur-xs print:hidden"
+      dialogClassName="print:static print:overflow-visible print:bg-white"
+      containerClassName="p-0 sm:p-4 print:p-0"
+    >
         <div className="bg-white text-black border border-stone-200 rounded-3xl w-full max-w-3xl shadow-2xl overflow-hidden print:border-0 print:shadow-none print:rounded-none print:max-w-none">
           <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 border-b border-stone-200 bg-stone-50 print:hidden">
             <div className="flex items-center gap-2">
               <FileCheck2 className="w-4 h-4 text-emerald-600" />
               <span className="text-xs font-extrabold text-stone-900">Vista de Impresión Nativa</span>
               <div className="flex rounded-xl border border-stone-200 bg-white p-0.5 ml-2 text-xs font-bold">
-                <button type="button" onClick={() => setPaperMode('A4')} className={`px-2.5 py-1 rounded-lg cursor-pointer ${!isThermal ? 'bg-stone-900 text-white' : 'text-stone-600'}`}>
+                <button type="button" onClick={() => setPaperMode('A4')} className={`min-h-11 sm:min-h-0 px-2.5 py-1 rounded-lg cursor-pointer ${!isThermal ? 'bg-stone-900 text-white' : 'text-stone-600'}`}>
                   Carta / A4
                 </button>
-                <button type="button" onClick={() => setPaperMode('THERMAL_80MM')} className={`px-2.5 py-1 rounded-lg cursor-pointer ${isThermal ? 'bg-stone-900 text-white' : 'text-stone-600'}`}>
+                <button type="button" onClick={() => setPaperMode('THERMAL_80MM')} className={`min-h-11 sm:min-h-0 px-2.5 py-1 rounded-lg cursor-pointer ${isThermal ? 'bg-stone-900 text-white' : 'text-stone-600'}`}>
                   Ticket 80mm
                 </button>
               </div>
             </div>
             <div className="flex items-center gap-2">
-              <button type="button" onClick={() => window.print()} disabled={loading || !doc} className="h-8 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
+              <button type="button" onClick={() => window.print()} disabled={loading || !doc} className="min-h-11 sm:min-h-0 sm:h-8 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
                 <Printer className="w-3.5 h-3.5" /> Imprimir / PDF
               </button>
-              <button type="button" onClick={onClose} className="p-1.5 rounded-lg text-stone-500 hover:bg-stone-200 cursor-pointer"><X className="w-4 h-4" /></button>
+              <button type="button" onClick={onClose} aria-label="Cerrar vista de impresión" className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 p-1.5 inline-flex items-center justify-center rounded-lg text-stone-500 hover:bg-stone-200 cursor-pointer"><X className="w-4 h-4" /></button>
             </div>
           </div>
 
@@ -113,6 +121,7 @@ export function BillingPrintDrawer({ slug, target, onClose }: Props) {
                   )}
                 </div>
 
+                <div className="w-full overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="border-b border-stone-200 text-stone-600">
@@ -136,6 +145,7 @@ export function BillingPrintDrawer({ slug, target, onClose }: Props) {
                     ))}
                   </tbody>
                 </table>
+                </div>
 
                 <div className="flex flex-col items-end gap-1 pt-2 border-t border-stone-200 text-xs font-mono">
                   {target.kind === 'DOCUMENT' && (
@@ -161,7 +171,6 @@ export function BillingPrintDrawer({ slug, target, onClose }: Props) {
             )}
           </div>
         </div>
-      </div>
     </ModalPortal>
   );
 }

@@ -1,6 +1,9 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { parseEnumParam, parsePositiveIntParam, useUrlQuerySync } from '@/lib/ui/use-url-query-state';
+import { createDebouncedInvoker } from '@/lib/plugins/food-service-shared';
 import {
   Bike,
   Search,
@@ -11,8 +14,6 @@ import {
   Clock,
   CheckCircle2,
   AlertCircle,
-  ChevronLeft,
-  ChevronRight,
   User,
   ArrowRight,
   Car,
@@ -21,6 +22,7 @@ import {
   Send,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { TablePaginationBar } from '@/components/ui/table';
 import type { DispatchRoute, DeliveryDriver } from '@/lib/plugins/delivery-fleet';
 
 interface DispatchesManagerProps {
@@ -36,7 +38,7 @@ export function DispatchesManager({
   slug,
   storeName = 'MarketOS Store',
   currencySymbol = '$',
-  secondaryCurrencySymbol = 'Bs.',
+  secondaryCurrencySymbol = '',
 }: DispatchesManagerProps) {
   const [dispatches, setDispatches] = useState<DispatchRoute[]>([]);
   const [drivers, setDrivers] = useState<DeliveryDriver[]>([]);
@@ -45,10 +47,18 @@ export function DispatchesManager({
   const [updatingId, setUpdatingId] = useState<string | null>(null);
 
   // Filtros y Búsqueda
-  const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'ASSIGNED' | 'EN_ROUTE' | 'COMPLETED' | 'FAILED'>('ALL');
-  const [driverFilter, setDriverFilter] = useState<string>('ALL');
-  const [currentPage, setCurrentPage] = useState(1);
+  const searchParams = useSearchParams();
+  const [searchQuery, setSearchQuery] = useState(() => searchParams.get('q') ?? '');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'ASSIGNED' | 'EN_ROUTE' | 'COMPLETED' | 'FAILED'>(() =>
+    parseEnumParam(searchParams.get('status'), ['ALL', 'PENDING', 'ASSIGNED', 'EN_ROUTE', 'COMPLETED', 'FAILED'] as const, 'ALL')
+  );
+  const [driverFilter, setDriverFilter] = useState<string>(() => searchParams.get('driver') || 'ALL');
+  const [currentPage, setCurrentPage] = useState(() => parsePositiveIntParam(searchParams.get('page'), 1));
+
+  useUrlQuerySync(
+    { q: searchQuery.trim(), status: statusFilter, driver: driverFilter, page: currentPage },
+    { q: '', status: 'ALL', driver: 'ALL', page: 1 }
+  );
 
   // Cargar lista de choferes activos
   const loadDrivers = useCallback(async () => {
@@ -64,39 +74,76 @@ export function DispatchesManager({
   }, [slug]);
 
   // Cargar lista de despachos
+  const dispatchesAbortRef = useRef<AbortController | null>(null);
+
   const loadDispatches = useCallback(async (isSilent = false) => {
+    dispatchesAbortRef.current?.abort();
+    const controller = new AbortController();
+    dispatchesAbortRef.current = controller;
     if (!isSilent) setRefreshing(true);
     try {
-      const res = await fetch(`/api/tenant/${slug}/delivery/dispatches?limit=150`, { cache: 'no-store' });
+      const res = await fetch(`/api/tenant/${slug}/delivery/dispatches?limit=150`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (data.success && Array.isArray(data.dispatches)) {
         setDispatches(data.dispatches);
       }
     } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) {
+        return;
+      }
       console.error('Error cargando despachos:', err);
       if (!isSilent) toast.error('Error al cargar la lista de despachos');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [slug]);
 
+  const loadDispatchesRef = useRef(loadDispatches);
   useEffect(() => {
-    loadDrivers();
-    loadDispatches();
+    loadDispatchesRef.current = loadDispatches;
+  }, [loadDispatches]);
 
-    const handleRealtime = () => {
-      if (document.visibilityState === 'visible') void loadDispatches(true);
+  useEffect(() => {
+    const initTimer = window.setTimeout(() => {
+      void loadDrivers();
+      void loadDispatchesRef.current(false);
+    }, 0);
+
+    const debouncedRefresh = createDebouncedInvoker(() => {
+      if (document.visibilityState === 'visible') {
+        void loadDispatchesRef.current(true);
+      }
+    }, 350);
+
+    const handleRealtime = (ev: Event) => {
+      const custom = ev as CustomEvent<{ slug?: string }>;
+      if (custom.detail?.slug && custom.detail.slug !== slug) return;
+      debouncedRefresh.trigger();
     };
     window.addEventListener('marketos:order-realtime', handleRealtime);
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void loadDispatches(true);
+      if (
+        document.visibilityState === 'visible' &&
+        window.__marketosRealtimeStatus?.[slug] !== 'SUBSCRIBED'
+      ) {
+        void loadDispatchesRef.current(true);
+      }
     }, 60000);
     return () => {
+      window.clearTimeout(initTimer);
+      debouncedRefresh.cancel();
+      dispatchesAbortRef.current?.abort();
       window.removeEventListener('marketos:order-realtime', handleRealtime);
       clearInterval(timer);
     };
-  }, [loadDrivers, loadDispatches]);
+  }, [slug, loadDrivers]);
 
   // Asignar Chofer
   async function handleAssignDriver(dispatchId: string, driverId: string) {
@@ -203,10 +250,11 @@ export function DispatchesManager({
 
   // Paginación
   const totalPages = Math.max(1, Math.ceil(filteredDispatches.length / ITEMS_PER_PAGE));
+  const safePage = Math.min(currentPage, totalPages);
   const paginatedDispatches = useMemo(() => {
-    const start = (currentPage - 1) * ITEMS_PER_PAGE;
+    const start = (safePage - 1) * ITEMS_PER_PAGE;
     return filteredDispatches.slice(start, start + ITEMS_PER_PAGE);
-  }, [filteredDispatches, currentPage]);
+  }, [filteredDispatches, safePage]);
 
   const getStatusBadge = (status: string) => {
     switch (status) {
@@ -359,13 +407,13 @@ export function DispatchesManager({
                 setSearchQuery(e.target.value);
                 setCurrentPage(1);
               }}
-              className="w-full pl-9 pr-4 py-2 text-xs rounded-xl bg-stone-50 dark:bg-zinc-800/60 border border-stone-200 dark:border-zinc-700 focus:outline-hidden focus:ring-2 focus:ring-stone-900 dark:focus:ring-white text-stone-900 dark:text-white"
+              className="w-full pl-9 pr-4 py-2 text-base sm:text-xs rounded-xl bg-stone-50 dark:bg-zinc-800/60 border border-stone-200 dark:border-zinc-700 focus:outline-hidden focus:ring-2 focus:ring-stone-900 dark:focus:ring-white text-stone-900 dark:text-white"
             />
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
             {/* Filtro por Repartidor */}
-            <div className="flex items-center gap-1.5 bg-stone-50 dark:bg-zinc-800/60 px-3 py-1.5 rounded-xl border border-stone-200 dark:border-zinc-700">
+            <div className="flex items-center gap-1.5 bg-stone-50 dark:bg-zinc-900 px-3 py-1.5 rounded-xl border border-stone-200 dark:border-zinc-700">
               <Filter className="w-3.5 h-3.5 text-stone-400" />
               <select
                 value={driverFilter}
@@ -373,7 +421,7 @@ export function DispatchesManager({
                   setDriverFilter(e.target.value);
                   setCurrentPage(1);
                 }}
-                className="bg-transparent text-xs font-semibold text-stone-900 dark:text-white focus:outline-hidden cursor-pointer"
+                className="bg-stone-50 dark:bg-zinc-900 text-base sm:text-xs font-semibold text-stone-900 dark:text-white focus:outline-hidden cursor-pointer"
               >
                 <option value="ALL">Todos los Repartidores</option>
                 <option value="UNASSIGNED">Sin Repartidor</option>
@@ -386,14 +434,16 @@ export function DispatchesManager({
             </div>
 
             {/* Filtro por Estatus */}
-            <div className="flex items-center gap-1.5 bg-stone-50 dark:bg-zinc-800/60 px-3 py-1.5 rounded-xl border border-stone-200 dark:border-zinc-700">
+            <div className="flex items-center gap-1.5 bg-stone-50 dark:bg-zinc-900 px-3 py-1.5 rounded-xl border border-stone-200 dark:border-zinc-700">
               <select
                 value={statusFilter}
                 onChange={(e) => {
-                  setStatusFilter(e.target.value as any);
+                  setStatusFilter(
+                    e.target.value as 'ALL' | 'PENDING' | 'ASSIGNED' | 'EN_ROUTE' | 'COMPLETED' | 'FAILED'
+                  );
                   setCurrentPage(1);
                 }}
-                className="bg-transparent text-xs font-semibold text-stone-900 dark:text-white focus:outline-hidden cursor-pointer"
+                className="bg-stone-50 dark:bg-zinc-900 text-base sm:text-xs font-semibold text-stone-900 dark:text-white focus:outline-hidden cursor-pointer"
               >
                 <option value="ALL">Todos los Estatus</option>
                 <option value="PENDING">Por Asignar</option>
@@ -409,7 +459,8 @@ export function DispatchesManager({
               onClick={() => loadDispatches()}
               disabled={refreshing}
               title="Refrescar lista"
-              className="p-2 rounded-xl border border-stone-200 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 text-stone-600 dark:text-zinc-300 transition-all cursor-pointer disabled:opacity-50"
+              aria-label="Refrescar lista de despachos"
+              className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-2 rounded-xl border border-stone-200 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 text-stone-600 dark:text-zinc-300 transition-all cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-stone-900 dark:text-white' : ''}`} />
             </button>
@@ -464,7 +515,7 @@ export function DispatchesManager({
                     <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400 mt-1">
                       {currencySymbol}
                       {Number(dispatch.order_total_primary || dispatch.zone_rate_snapshot_primary || 0).toFixed(2)}
-                      {Boolean(dispatch.order_total_secondary) && (
+                      {Boolean(secondaryCurrencySymbol) && Number(dispatch.order_total_secondary || 0) > 0 && (
                         <span className="text-[11px] font-medium text-stone-400 dark:text-zinc-500 ml-1.5">
                           ({secondaryCurrencySymbol} {Number(dispatch.order_total_secondary).toFixed(2)})
                         </span>
@@ -595,7 +646,7 @@ export function DispatchesManager({
                           <select
                             onChange={(e) => handleAssignDriver(dispatch.id, e.target.value)}
                             value=""
-                            className="text-[10px] text-stone-400 hover:text-stone-700 dark:hover:text-zinc-200 bg-transparent border-0 cursor-pointer p-0 w-4 focus:ring-0"
+                            className="text-base sm:text-[10px] text-stone-400 hover:text-stone-700 dark:hover:text-zinc-200 bg-white dark:bg-zinc-900 border-0 cursor-pointer p-0 w-4 focus:ring-0"
                             title="Cambiar repartidor"
                           >
                             <option value="" disabled>
@@ -614,7 +665,7 @@ export function DispatchesManager({
                         <select
                           id={`select-driver-${dispatch.id}`}
                           defaultValue=""
-                          className="w-full text-xs font-semibold px-2 py-1.5 rounded-xl bg-white dark:bg-zinc-800 border border-stone-200 dark:border-zinc-700 text-stone-900 dark:text-white focus:outline-hidden"
+                          className="w-full text-base sm:text-xs font-semibold px-2 py-1.5 rounded-xl bg-white dark:bg-zinc-800 border border-stone-200 dark:border-zinc-700 text-stone-900 dark:text-white focus:outline-hidden"
                           onChange={(e) => {
                             if (e.target.value) handleAssignDriver(dispatch.id, e.target.value);
                           }}
@@ -677,32 +728,15 @@ export function DispatchesManager({
             );
           })}
 
-          {/* Barra de Paginación */}
-          {totalPages > 1 && (
-            <div className="flex items-center justify-between px-3 py-3 bg-white dark:bg-zinc-900 rounded-2xl border border-stone-200 dark:border-zinc-800 text-xs">
-              <span className="text-stone-500 dark:text-zinc-400">
-                Mostrando página <strong className="text-stone-900 dark:text-white">{currentPage}</strong> de{' '}
-                <strong className="text-stone-900 dark:text-white">{totalPages}</strong> ({filteredDispatches.length}{' '}
-                despachos)
-              </span>
-
-              <div className="flex items-center gap-1">
-                <button
-                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                  disabled={currentPage === 1}
-                  className="p-1.5 rounded-xl border border-stone-200 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <ChevronLeft className="w-4 h-4 text-stone-700 dark:text-zinc-300" />
-                </button>
-                <button
-                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                  disabled={currentPage === totalPages}
-                  className="p-1.5 rounded-xl border border-stone-200 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <ChevronRight className="w-4 h-4 text-stone-700 dark:text-zinc-300" />
-                </button>
-              </div>
-            </div>
+          {filteredDispatches.length > 0 && (
+            <TablePaginationBar
+              page={safePage}
+              totalPages={totalPages}
+              totalItems={filteredDispatches.length}
+              pageSize={ITEMS_PER_PAGE}
+              onPageChange={setCurrentPage}
+              itemLabel="despachos"
+            />
           )}
         </div>
       )}

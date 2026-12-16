@@ -260,7 +260,7 @@ export function formatDriverWhatsAppDispatchMessage({
   dispatch,
   storeName = 'MarketOS Delivery',
   currencySymbol = '$',
-  secondaryCurrencySymbol = 'Bs.',
+  secondaryCurrencySymbol = '',
 }: DriverDispatchPayload): string {
   const lines: string[] = [];
 
@@ -318,8 +318,8 @@ export function formatDriverWhatsAppDispatchMessage({
 
   if (totalPrimary != null) {
     let totalStr = ` • *Total a Cobrar:* ${currencySymbol} ${totalPrimary.toFixed(2)}`;
-    if (totalSecondary != null && totalSecondary > 0) {
-      totalStr += ` (${secondaryCurrencySymbol} ${totalSecondary.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`;
+    if (secondaryCurrencySymbol && totalSecondary != null && totalSecondary > 0) {
+      totalStr += ` (${secondaryCurrencySymbol} ${totalSecondary.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`;
     }
     lines.push(totalStr);
   }

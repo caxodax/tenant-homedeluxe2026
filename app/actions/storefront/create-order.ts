@@ -1,21 +1,28 @@
 'use server';
 
+import { headers } from 'next/headers';
 import { pool, withTenantDb } from '@/lib/db';
 import { fetchTenantPaymentMethods } from '@/lib/payment-methods';
 import { z } from 'zod';
 import { revalidatePath } from 'next/cache';
 import { invalidateTenantCache } from '@/lib/tenant';
-import { broadcastTenantOrderEvent } from '@/lib/realtime/tenant-orders-channel';
+import { scheduleTenantOrderBroadcast } from '@/lib/realtime/server-broadcast';
+import { isValidTenantProofUrl } from '@/lib/r2';
+import { createOrderAccessToken, verifyProofUploadReceipt } from '@/lib/auth/session';
+import { checkRateLimit, getTrustedClientIp } from '@/lib/rate-limit';
+import { getSafeDomainOrGenericError } from '@/lib/security/http-sanitize';
+import { convertCurrencyAmount, fetchLatestCrossRates } from '@/lib/currency';
+import { getCurrencySymbol } from '@/lib/utils';
 
 const ModifierInputSchema = z.object({
   id: z.string().uuid('ID de modificador inválido'),
-  name: z.string().optional(),
+  name: z.string().max(120).optional(),
 });
 
 const CartItemSchema = z.object({
   product_id: z.string().uuid('ID de producto inválido'),
-  product_name: z.string(),
-  quantity: z.number().int().positive(),
+  product_name: z.string().max(200),
+  quantity: z.number().int().positive().max(999),
   // Informativo únicamente: el servidor calcula siempre el precio autoritativo desde la BD (S-01)
   unit_price_primary: z.number().nonnegative().optional(),
   variant_id: z.string().uuid().optional().nullable(),
@@ -23,28 +30,31 @@ const CartItemSchema = z.object({
 });
 
 const CheckoutSchema = z.object({
-  slug: z.string().min(1),
-  customer_name: z.string().min(3, 'El nombre debe tener al menos 3 caracteres'),
-  customer_phone: z.string().min(7, 'El teléfono es requerido para coordinar la entrega'),
-  customer_id_number: z.string().optional().default('N/A'),
+  slug: z.string().min(1).max(80),
+  customer_name: z.string().min(3, 'El nombre debe tener al menos 3 caracteres').max(120),
+  customer_phone: z.string().min(7, 'El teléfono es requerido para coordinar la entrega').max(40),
+  customer_id_number: z.string().max(40).optional().default('N/A'),
   payment_method: z.string().trim().min(2, 'Selecciona un método de pago').max(50),
   payment_reference: z.string().trim().max(100).optional(),
   bank_source: z.string().trim().max(100).optional(),
   proof_image_url: z.string().trim().max(500).optional(),
   proof_file_hash: z.string().trim().max(128).optional(),
-  notes: z.string().optional(),
-  items: z.array(CartItemSchema).min(1, 'El carrito no puede estar vacío'),
+  proof_receipt: z.string().trim().max(512).optional(),
+  notes: z.string().max(1000).optional(),
+  items: z.array(CartItemSchema).min(1, 'El carrito no puede estar vacío').max(50),
   delivery_type: z.enum(['PICKUP', 'DELIVERY']).default('PICKUP'),
   store_id: z.string().uuid().optional().nullable(),
-  delivery_address: z.string().optional(),
+  delivery_address: z.string().max(400).optional(),
   delivery_zone_id: z.string().uuid().optional().nullable(),
-  delivery_reference_point: z.string().optional().nullable(),
+  delivery_reference_point: z.string().max(250).optional().nullable(),
   delivery_latitude: z.number().nullable().optional(),
   delivery_longitude: z.number().nullable().optional(),
   delivery_accuracy: z.number().nullable().optional(),
   delivery_gps_consent: z.boolean().default(false),
   cash_tendered_primary: z.number().optional().nullable(),
   cash_change_primary: z.number().optional().nullable(),
+  turnstile_token: z.string().max(4096).optional(),
+  idempotency_key: z.string().trim().uuid().optional().nullable(),
 });
 
 export type CheckoutFormData = z.infer<typeof CheckoutSchema>;
@@ -69,6 +79,7 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
       bank_source,
       proof_image_url,
       proof_file_hash,
+      proof_receipt,
       notes,
       items,
       delivery_type,
@@ -82,7 +93,85 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
       delivery_gps_consent,
       cash_tendered_primary,
       cash_change_primary,
+      turnstile_token,
+      idempotency_key,
     } = validated.data;
+
+    let clientIp = 'unknown';
+    try {
+      const hdrs = await headers();
+      clientIp = getTrustedClientIp(hdrs);
+    } catch {
+      clientIp = 'unknown';
+    }
+
+    const cleanSlug = slug.toLowerCase().trim();
+    const rl = await checkRateLimit(`storefront-order:${cleanSlug}:${clientIp}`, 10, 10 * 60_000);
+    if (!rl.allowed) {
+      return {
+        success: false,
+        error: 'Demasiados pedidos realizados en poco tiempo. Espera unos minutos antes de intentar nuevamente.',
+      };
+    }
+
+    const turnstileSecret = process.env.TURNSTILE_SECRET_KEY?.trim();
+    if (turnstileSecret) {
+      if (!turnstile_token) {
+        return {
+          success: false,
+          error: 'Verificación de seguridad requerida para completar el pedido.',
+        };
+      }
+      try {
+        const verifyRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            secret: turnstileSecret,
+            response: turnstile_token,
+            ...(clientIp !== 'unknown' ? { remoteip: clientIp } : {}),
+          }),
+          signal: AbortSignal.timeout(4000),
+        });
+        const verifyJson = (await verifyRes.json()) as { success?: boolean };
+        if (!verifyRes.ok || !verifyJson?.success) {
+          return {
+            success: false,
+            error: 'No se pudo validar la verificación anti-bot. Recarga la página e intenta de nuevo.',
+          };
+        }
+      } catch {
+        return {
+          success: false,
+          error: 'Error validando la verificación de seguridad. Intenta nuevamente.',
+        };
+      }
+    }
+
+    const hasAnyProof = Boolean(
+      (proof_image_url && proof_image_url.trim() !== '') ||
+        (proof_file_hash && proof_file_hash.trim() !== '') ||
+        (proof_receipt && proof_receipt.trim() !== '')
+    );
+
+    if (proof_image_url && !isValidTenantProofUrl(proof_image_url, slug)) {
+      return {
+        success: false,
+        error: 'Ruta de comprobante inválida para este comercio.',
+      };
+    }
+
+    if (
+      hasAnyProof &&
+      (!proof_image_url ||
+        !proof_file_hash ||
+        !verifyProofUploadReceipt(proof_receipt, cleanSlug, proof_image_url, proof_file_hash))
+    ) {
+      return {
+        success: false,
+        error: 'Comprobante de pago inválido o alterado. Vuelve a subir la captura.',
+      };
+    }
 
     // 1. Obtener datos del tenant y plugins activos (1 sola consulta plataforma)
     const tRes = await pool.query(
@@ -118,7 +207,7 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
     const txOutcome = await withTenantDb(tenant.db_schema_name, null, async (client) => {
       // 2.1 Resolver zona de delivery primero (incluyendo store_id asignado a la zona si aplica)
       let shippingPrimary = 0.0;
-      let resolvedZoneId: string | null = delivery_zone_id || null;
+      let resolvedZoneId: string | null = null;
       let zoneStoreId: string | null = null;
 
       if (delivery_type === 'DELIVERY' && isDeliveryFleet) {
@@ -128,6 +217,7 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
             [delivery_zone_id]
           );
           if (zRes.rows[0]) {
+            resolvedZoneId = zRes.rows[0].id;
             shippingPrimary = Number(zRes.rows[0].rate_primary) || 0.0;
             zoneStoreId = zRes.rows[0].store_id || null;
           }
@@ -137,23 +227,32 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
             [tenant.db_schema_name, delivery_latitude, delivery_longitude]
           );
           const z = resolved.rows[0]?.zone;
-          if (z) {
-            shippingPrimary = Number(z.rate_primary) || 0.0;
-            resolvedZoneId = z.id || null;
-            if (resolvedZoneId) {
-              const zsRes = await client.query(`SELECT store_id FROM df_zones WHERE id = $1 LIMIT 1`, [resolvedZoneId]);
-              zoneStoreId = zsRes.rows[0]?.store_id || null;
+          if (z?.id) {
+            const zsRes = await client.query(
+              `SELECT id, store_id, rate_primary FROM df_zones WHERE id = $1 AND is_active = true LIMIT 1`,
+              [z.id]
+            );
+            if (zsRes.rows[0]) {
+              resolvedZoneId = zsRes.rows[0].id;
+              shippingPrimary = Number(zsRes.rows[0].rate_primary ?? z.rate_primary) || 0.0;
+              zoneStoreId = zsRes.rows[0].store_id || null;
             }
           }
+        }
+        if (!resolvedZoneId) {
+          return {
+            ok: false as const,
+            error: 'Debes seleccionar una zona de cobertura válida para el servicio de delivery.',
+          };
         }
       }
 
       // 2.2 Resolver sede operativa efectiva (excluye WAREHOUSE_HUB y respeta is_public_pickup en Storefront)
       const candidateStoreId = (delivery_type === 'DELIVERY' && zoneStoreId) ? zoneStoreId : requestedStoreId;
-      let storeRow: { id: string; address: string | null; store_type?: string; is_public_pickup?: boolean } | null = null;
+      let storeRow: { id: string; address: string | null; store_type?: string; is_public_pickup?: boolean; timezone?: string | null } | null = null;
       if (candidateStoreId) {
         const stRes = await client.query(
-          `SELECT id, address, store_type, is_public_pickup FROM stores WHERE id = $1 AND is_active = true LIMIT 1`,
+          `SELECT id, address, store_type, is_public_pickup, timezone FROM stores WHERE id = $1 AND is_active = true LIMIT 1`,
           [candidateStoreId]
         );
         storeRow = stRes.rows[0] || null;
@@ -166,7 +265,7 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
       }
       if (!storeRow) {
         const defRes = await client.query(
-          `SELECT id, address, store_type, is_public_pickup FROM stores
+          `SELECT id, address, store_type, is_public_pickup, timezone FROM stores
            WHERE is_active = true
              AND store_type <> 'WAREHOUSE_HUB'
              ${delivery_type === 'PICKUP' ? 'AND is_public_pickup = true' : ''}
@@ -196,67 +295,71 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
         return { ok: false as const, error: 'Los modificadores de producto no están habilitados en este comercio' };
       }
 
-      // 2.3 Consultas autoritativas en la misma conexión client (cero pool.query anidados)
-      const [sRes, methods, lvPluginRes, prodRes, varRes, modRes, daily86Res] = await Promise.all([
-        client.query(
-          `SELECT address, primary_currency, secondary_currency, exchange_rate, value
-           FROM settings WHERE key = 'general' LIMIT 1`
-        ),
-        fetchTenantPaymentMethods(client, {
-          activePlugins,
-          onlyActive: true,
-          channel: 'storefront',
-        }),
-        isLocalVenezuela
-          ? client.query(
-              `SELECT config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela' AND is_active = true`,
-              [tenant.id]
-            )
-          : Promise.resolve({ rows: [] as Array<{ config?: { igtf_enabled?: boolean } }> }),
-        client.query(
-          `SELECT p.id, p.name, p.price_primary, p.is_tax_exempt, p.is_active, p.deleted_at,
-                  spo.price_override, spo.is_available AS override_available,
-                  fn_effective_product_price(
-                    p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
-                  ) AS effective_price_primary
-           FROM products p
-           LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $2
-           WHERE p.id = ANY($1::uuid[])`,
-          [productIds, storeId]
-        ),
+      // 2.3 Consultas autoritativas en la misma conexión client (secuencial sobre PoolClient único)
+      const sRes = await client.query(
+        `SELECT address, primary_currency, secondary_currency, exchange_rate, value
+         FROM settings WHERE key = 'general' LIMIT 1`
+      );
+      const methods = await fetchTenantPaymentMethods(client, {
+        activePlugins,
+        onlyActive: true,
+        channel: 'storefront',
+      });
+      const lvPluginRes = isLocalVenezuela
+        ? await client.query(
+            `SELECT config FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela' AND is_active = true`,
+            [tenant.id]
+          )
+        : { rows: [] as Array<{ config?: { igtf_enabled?: boolean } }> };
+      const prodRes = await client.query(
+        `SELECT p.id, p.name, p.price_primary, p.is_tax_exempt, p.is_active, p.deleted_at,
+                spo.price_override, spo.is_available AS override_available,
+                fn_effective_product_price(
+                  p.price_primary, spo.price_override, spo.promo_price_primary, spo.promo_starts_at, spo.promo_ends_at
+                ) AS effective_price_primary
+         FROM products p
+         LEFT JOIN store_product_overrides spo ON spo.product_id = p.id AND spo.store_id = $2
+         WHERE p.id = ANY($1::uuid[])`,
+        [productIds, storeId]
+      );
+      const varRes =
         variantIds.length > 0
-          ? client.query(
+          ? await client.query(
               `SELECT id, product_id, name, price_adjustment_primary, is_active
                FROM product_variants
                WHERE id = ANY($1::uuid[])`,
               [variantIds]
             )
-          : Promise.resolve({ rows: [] as Array<{ id: string; product_id: string; name: string; price_adjustment_primary: string | number; is_active: boolean }> }),
-        hasRequestedModifiers
-          ? client.query(
-              `SELECT pg.product_id AS parent_product_id, opt.id AS mod_id, opt.name AS mod_name,
-                      COALESCE(opt.price_primary, 0) AS price_primary
-               FROM fs_product_groups pg
-               JOIN fs_modifier_groups mg ON mg.id = pg.group_id AND mg.is_active = true
-               JOIN fs_group_modifiers gm ON gm.group_id = mg.id
-               JOIN products opt ON opt.id = gm.product_id AND opt.is_active = true AND opt.deleted_at IS NULL
-               WHERE pg.product_id = ANY($1::uuid[])`,
-              [productIds]
-            )
-          : Promise.resolve({ rows: [] as Array<{ parent_product_id: string; mod_id: string; mod_name: string; price_primary: string | number }> }),
-        isFoodService
-          ? client.query(
-              `SELECT product_id FROM fs_daily_86
-               WHERE store_id = $1 AND service_date = CURRENT_DATE AND is_86 = true AND product_id = ANY($2::uuid[])`,
-              [storeId, productIds]
-            )
-          : Promise.resolve({ rows: [] as Array<{ product_id: string }> }),
-      ]);
+          : { rows: [] as Array<{ id: string; product_id: string; name: string; price_adjustment_primary: string | number; is_active: boolean }> };
+      const modRes = hasRequestedModifiers
+        ? await client.query(
+            `SELECT pg.product_id AS parent_product_id, opt.id AS mod_id, opt.name AS mod_name,
+                    COALESCE(opt.price_primary, 0) AS price_primary
+             FROM fs_product_groups pg
+             JOIN fs_modifier_groups mg ON mg.id = pg.group_id AND mg.is_active = true
+             JOIN fs_group_modifiers gm ON gm.group_id = mg.id
+             JOIN products opt ON opt.id = gm.product_id AND opt.is_active = true AND opt.deleted_at IS NULL
+             WHERE pg.product_id = ANY($1::uuid[])`,
+            [productIds]
+          )
+        : { rows: [] as Array<{ parent_product_id: string; mod_id: string; mod_name: string; price_primary: string | number }> };
+      const daily86Res = isFoodService
+        ? await client.query(
+            `SELECT product_id FROM fs_daily_86
+             WHERE store_id = $1 AND service_date = platform.fn_store_local_date($3) AND is_86 = true AND product_id = ANY($2::uuid[])`,
+            [storeId, productIds, storeRow.timezone || null]
+          )
+        : { rows: [] as Array<{ product_id: string }> };
 
       const settingsRow = sRes.rows[0] || {};
       const primaryCurrency = String(settingsRow.primary_currency || 'USD').toUpperCase();
-      const secondaryCurrency = String(settingsRow.secondary_currency || 'VES').toUpperCase();
-      const exchangeRate = settingsRow.exchange_rate ? Number(settingsRow.exchange_rate) : 1.0;
+      const secondaryCurrency = String(
+        settingsRow.secondary_currency || (isLocalVenezuela ? 'VES' : primaryCurrency)
+      ).toUpperCase();
+      const exchangeRate =
+        secondaryCurrency !== primaryCurrency && settingsRow.exchange_rate
+          ? Number(settingsRow.exchange_rate)
+          : 1.0;
       const storeAddress = storeRow.address || settingsRow.address || 'Sede Principal del Comercio';
       const selectedMethod = methods.find((m) => m.code === payment_method) || null;
 
@@ -431,17 +534,35 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
       const totalPrimary = Number((totalPrimaryBeforeShipping + shippingPrimary).toFixed(2));
       const additiveTaxPrimary = !taxEnabled ? 0.0 : pricesIncludeTax ? igtfPrimary : totalTaxPrimary;
 
+      const isEurCashPayment = selectedMethod.code === 'CASH_EUR';
       const isSecondaryCurrencyPayment =
-        selectedMethod.currency === secondaryCurrency ||
-        selectedMethod.currency === 'LOCAL' ||
-        (isLocalVenezuela && (selectedMethod.code === 'PAGO_MOVIL' || selectedMethod.code === 'CASH_LOCAL'));
+        !isEurCashPayment &&
+        (selectedMethod.currency === secondaryCurrency ||
+          selectedMethod.currency === 'LOCAL' ||
+          (isLocalVenezuela && (selectedMethod.code === 'PAGO_MOVIL' || selectedMethod.code === 'CASH_LOCAL')));
 
-      const paymentCurrency = isSecondaryCurrencyPayment
-        ? secondaryCurrency
-        : selectedMethod.currency || primaryCurrency;
-      const paymentAmount = isSecondaryCurrencyPayment
-        ? Number((totalPrimary * exchangeRate).toFixed(2))
-        : totalPrimary;
+      const paymentCurrency = isEurCashPayment
+        ? 'EUR'
+        : isSecondaryCurrencyPayment
+          ? secondaryCurrency
+          : selectedMethod.currency || primaryCurrency;
+
+      const needsCrossRate =
+        paymentCurrency !== primaryCurrency &&
+        (paymentCurrency === 'EUR' || primaryCurrency === 'EUR' || paymentCurrency !== secondaryCurrency);
+      const crossRates = isLocalVenezuela && needsCrossRate ? await fetchLatestCrossRates(client) : null;
+
+      const paymentAmount = convertCurrencyAmount({
+        amount: totalPrimary,
+        fromCurrency: primaryCurrency,
+        toCurrency: paymentCurrency,
+        primaryCurrency,
+        secondaryCurrency,
+        exchangeRate,
+        rateVesUsd: crossRates?.rateVesUsd,
+        rateEurUsd: crossRates?.rateEurUsd,
+        strict: true,
+      });
 
       const totalSecondary =
         exchangeRate > 0 && secondaryCurrency !== primaryCurrency
@@ -452,7 +573,7 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
       const needsVerification =
         selectedMethod.requires_reference || selectedMethod.requires_proof || Boolean(proof_image_url);
       const initialStatus = needsVerification ? 'PENDING_PAYMENT_VERIFICATION' : 'CREATED';
-      const primarySymbol = primaryCurrency === 'EUR' ? '€' : '$';
+      const primarySymbol = getCurrencySymbol(primaryCurrency);
 
       const formattedNotes = [
         customer_id_number && customer_id_number !== 'N/A' ? `[Doc: ${customer_id_number}]` : '',
@@ -480,6 +601,7 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
         total_secondary: totalSecondary,
         exchange_rate_applied: exchangeRateApplied,
         is_offline_sale: false,
+        idempotency_key: idempotency_key || undefined,
         notes: formattedNotes,
         items: authoritativeItems,
         payment: {
@@ -506,8 +628,10 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
         };
       }
 
-      // 2.7 Si es DELIVERY con delivery_fleet activo, crear ruta dentro de SAVEPOINT en la misma transacción
-      if (delivery_type === 'DELIVERY' && isDeliveryFleet) {
+      const isIdempotent = Boolean(result.idempotent);
+
+      // 2.7 Si es DELIVERY con delivery_fleet activo, crear ruta dentro de SAVEPOINT en la misma transacción (omitir en reintento idempotente)
+      if (!isIdempotent && delivery_type === 'DELIVERY' && isDeliveryFleet) {
         await client.query('SAVEPOINT sp_delivery_dispatch');
         try {
           await client.query(
@@ -540,11 +664,13 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
 
       return {
         ok: true as const,
+        idempotent: isIdempotent,
+        storeId,
         orderId: String(result.order_id),
         orderNumber: String(result.order_number),
         totalPrimary: Number(result.total_primary ?? totalPrimary),
         primaryCurrency,
-        status: initialStatus,
+        status: String(result.status ?? initialStatus),
         selectedMethodName: selectedMethod.name,
         needsVerification,
       };
@@ -554,42 +680,47 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
       return { success: false, error: txOutcome.error };
     }
 
-    // 3. Emitir evento Realtime hacia los paneles Admin conectados
-    await broadcastTenantOrderEvent(slug, {
-      type: 'ORDER_CREATED',
-      orderId: txOutcome.orderId,
-      orderNumber: txOutcome.orderNumber,
-      status: txOutcome.status,
-      totalPrimary: txOutcome.totalPrimary,
-      primaryCurrency: txOutcome.primaryCurrency,
-      customerName: customer_name,
-      paymentMethodName: txOutcome.selectedMethodName,
-      source: 'STOREFRONT',
-      needsVerification: txOutcome.needsVerification,
-      hasProof: Boolean(proof_image_url),
-    });
+    if (!txOutcome.idempotent) {
+      // 3. Emitir evento Realtime hacia los paneles Admin conectados sin bloquear respuesta HTTP
+      scheduleTenantOrderBroadcast(slug, {
+        type: 'ORDER_CREATED',
+        orderId: txOutcome.orderId,
+        orderNumber: txOutcome.orderNumber,
+        status: txOutcome.status,
+        totalPrimary: txOutcome.totalPrimary,
+        primaryCurrency: txOutcome.primaryCurrency,
+        customerName: customer_name,
+        paymentMethodName: txOutcome.selectedMethodName,
+        source: 'STOREFRONT',
+        needsVerification: txOutcome.needsVerification,
+        hasProof: Boolean(proof_image_url),
+      });
 
-    // 4. Invalidar caches relevantes
-    invalidateTenantCache(slug, 'catalog');
-    try {
-      revalidatePath(`/t/${slug}/admin`);
-      revalidatePath(`/t/${slug}/admin/orders`);
-      revalidatePath(`/t/${slug}/admin/inventory`);
-    } catch {
-      // Ignorado fuera de un request context de Next.js
+      // 4. Invalidar caches relevantes (overlay aislado por sucursal)
+      invalidateTenantCache(slug, 'overlay', 'immediate', txOutcome.storeId);
+      try {
+        revalidatePath(`/t/${slug}/admin`);
+        revalidatePath(`/t/${slug}/admin/orders`);
+        revalidatePath(`/t/${slug}/admin/inventory`);
+      } catch {
+        // Ignorado fuera de un request context de Next.js
+      }
     }
 
+    const accessToken = createOrderAccessToken(slug, txOutcome.orderId);
     return {
       success: true,
+      idempotent: txOutcome.idempotent,
       orderId: txOutcome.orderId,
       orderNumber: txOutcome.orderNumber,
       totalPrimary: txOutcome.totalPrimary,
+      accessToken,
     };
   } catch (error: unknown) {
     console.error('Error in createStorefrontOrder:', error);
     return {
       success: false,
-      error: error instanceof Error ? error.message : 'Error inesperado al procesar la orden',
+      error: getSafeDomainOrGenericError(error, 'Error inesperado al procesar la orden. Intenta nuevamente.'),
     };
   }
 }

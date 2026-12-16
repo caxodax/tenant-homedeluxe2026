@@ -44,7 +44,7 @@ export function ThemeToggle({ className }: { className?: string }) {
       title={theme === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
       aria-label={theme === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
       className={cn(
-        "relative w-9 h-9 flex items-center justify-center rounded-xl bg-stone-100 hover:bg-stone-200/80 dark:bg-zinc-800/80 dark:hover:bg-zinc-700/80 border border-stone-200/80 dark:border-zinc-700/80 text-stone-700 dark:text-zinc-200 shadow-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-stone-400/30",
+        "relative w-11 h-11 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl bg-stone-100 hover:bg-stone-200/80 dark:bg-zinc-800/80 dark:hover:bg-zinc-700/80 border border-stone-200/80 dark:border-zinc-700/80 text-stone-700 dark:text-zinc-200 shadow-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-stone-400/30",
         className
       )}
     >

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { isValidTenantPublicMediaUrl } from '@/lib/r2';
+import { invalidateTenantCache } from '@/lib/tenant';
 import { slugify } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
@@ -70,7 +72,9 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'inventory');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    assertGlobalStoreAccess(ctx, 'gestión global de categorías');
+    const { tenant } = ctx;
     const body = await request.json();
     const name = (body.name || '').trim();
 
@@ -83,7 +87,22 @@ export async function POST(
 
     const baseSlug = slugify(name) || 'categoria';
     const sortOrder = typeof body.sort_order === 'number' ? body.sort_order : 0;
-    const imageUrl = body.image_url || null;
+    let imageUrl: string | null = null;
+    if (body.image_url !== undefined && body.image_url !== null) {
+      if (typeof body.image_url !== 'string') {
+        return NextResponse.json({ error: 'image_url inválida' }, { status: 400 });
+      }
+      const trimmedUrl = body.image_url.trim();
+      if (trimmedUrl.length > 0) {
+        if (!isValidTenantPublicMediaUrl(trimmedUrl, slug, ['categories', 'products', 'general'])) {
+          return NextResponse.json(
+            { error: 'La URL de imagen no es válida o no pertenece a este comercio' },
+            { status: 400 }
+          );
+        }
+        imageUrl = trimmedUrl;
+      }
+    }
     const isActive = body.is_active !== undefined ? Boolean(body.is_active) : true;
 
     const newCategory = await withTenantDb(tenant.db_schema_name, null, async (client) => {
@@ -109,6 +128,7 @@ export async function POST(
       return res.rows[0];
     });
 
+    invalidateTenantCache(slug, 'catalog');
     return NextResponse.json({ category: newCategory }, { status: 201 });
   } catch (error) {
     if (error instanceof TenantAuthError) {

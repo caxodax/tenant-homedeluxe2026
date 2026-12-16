@@ -1,4 +1,5 @@
 import type { EdiProviderAdapter, EdiSubmissionResult } from '../types';
+import { safeExternalFetch } from '@/lib/security/safe-fetch';
 
 function classifyHttpStatus(status: number, body: Record<string, unknown>): EdiSubmissionResult['outcome'] {
   if (status >= 200 && status < 300) return 'ACCEPTED';
@@ -20,16 +21,16 @@ export const ublGenericAdapter: EdiProviderAdapter = {
     const endpoint = `${config.baseUrl.replace(/\/+$/, '')}/documents`;
     const reqBody = { dispatchId, entityType, ...universalPayload };
     try {
-      const res = await fetch(endpoint, {
+      const res = await safeExternalFetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${config.apiToken}`,
         },
         body: JSON.stringify(reqBody),
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
       });
-      const text = await res.text();
+      const text = res.text();
       let json: Record<string, unknown> = {};
       try {
         json = JSON.parse(text);
@@ -69,20 +70,31 @@ export const ublGenericAdapter: EdiProviderAdapter = {
     }
   },
   async cancelDocument({ externalUuid, reason, config }) {
-    const res = await fetch(`${config.baseUrl.replace(/\/+$/, '')}/documents/${encodeURIComponent(externalUuid)}/void`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiToken}` },
-      body: JSON.stringify({ reason }),
-      signal: AbortSignal.timeout(15000),
-    });
+    const res = await safeExternalFetch(
+      `${config.baseUrl.replace(/\/+$/, '')}/documents/${encodeURIComponent(externalUuid)}/void`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiToken}` },
+        body: JSON.stringify({ reason }),
+        timeoutMs: 15000,
+      }
+    );
     return { cancelled: res.ok, errorMessage: res.ok ? undefined : `HTTP ${res.status}` };
   },
   async queryStatus({ externalUuid, config }) {
-    const res = await fetch(`${config.baseUrl.replace(/\/+$/, '')}/documents/${encodeURIComponent(externalUuid)}`, {
-      headers: { Authorization: `Bearer ${config.apiToken}` },
-      signal: AbortSignal.timeout(10000),
-    });
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const res = await safeExternalFetch(
+      `${config.baseUrl.replace(/\/+$/, '')}/documents/${encodeURIComponent(externalUuid)}`,
+      {
+        headers: { Authorization: `Bearer ${config.apiToken}` },
+        timeoutMs: 10000,
+      }
+    );
+    let json: Record<string, unknown> = {};
+    try {
+      json = res.json<Record<string, unknown>>();
+    } catch {
+      json = {};
+    }
     return {
       status: json.status === 'ACCEPTED' ? 'ACCEPTED' : json.status === 'REJECTED' ? 'REJECTED' : 'PROCESSING',
       assignedControlCode: typeof json.controlCode === 'string' ? json.controlCode : undefined,

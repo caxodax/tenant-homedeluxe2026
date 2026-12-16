@@ -1,0 +1,14 @@
+.git
+.github
+.next
+node_modules
+.env*
+!.env.example
+tests
+public/media
+.private-media
+.agents
+*.log
+*.tsbuildinfo
+coverage
+README.md

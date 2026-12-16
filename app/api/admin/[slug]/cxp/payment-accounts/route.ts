@@ -6,6 +6,14 @@ import {
   resolveOperationalStoreId,
   TenantAuthError,
 } from '@/lib/auth/tenant-guard';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
+import {
+  convertCurrencyAmount,
+  fetchLatestCrossRates,
+  resolveTenantSecondaryCurrency,
+} from '@/lib/currency';
+import { invalidateTenantCache } from '@/lib/tenant';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -48,7 +56,7 @@ export async function GET(
     const scope = await resolveAccessibleStoreScope(ctx, request.nextUrl.searchParams.get('store_id'));
 
     return await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
-      const storeFilter = scope.storeIds !== null ? 'AND (pa.store_id IS NULL OR pa.store_id = ANY($1::uuid[]))' : '';
+      const storeFilter = scope.storeIds !== null ? 'AND pa.store_id = ANY($1::uuid[])' : '';
       const qParams = scope.storeIds !== null ? [scope.storeIds] : [];
       const res = await client.query(
         `SELECT pa.id, pa.name, pa.type, pa.details, pa.is_default, pa.is_active, pa.sort_order,
@@ -65,13 +73,10 @@ export async function GET(
       return NextResponse.json({ success: true, accounts: res.rows });
     });
   } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Error al listar cuentas de tesorería' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(err, 'Error al listar cuentas de tesorería', {
+      defaultStatus: 500,
+      logLabel: '[cxp/payment-accounts GET]',
+    });
   }
 }
 
@@ -82,6 +87,7 @@ export async function POST(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'finance');
+    const scope = await resolveAccessibleStoreScope(ctx);
     const body = await request.json();
     const data = paymentAccountSchema.parse(body);
 
@@ -90,16 +96,21 @@ export async function POST(
       : data.store_id
         ? await resolveOperationalStoreId(ctx, data.store_id)
         : null;
+    assertStoreInScope(scope, storeId, 'cuenta de tesorería', { allowNullForGlobalOnly: true });
 
-    return await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
+    const account = await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const setRes = await client.query(
         `SELECT COALESCE(NULLIF(primary_currency, ''), 'USD') AS primary_currency,
-                COALESCE(NULLIF(secondary_currency, ''), 'VES') AS secondary_currency,
+                NULLIF(upper(trim(secondary_currency)), '') AS secondary_currency,
                 COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate
          FROM settings WHERE key = 'general' LIMIT 1`
       );
       const pCur = String(setRes.rows[0]?.primary_currency || 'USD').toUpperCase();
-      const sCur = String(setRes.rows[0]?.secondary_currency || 'VES').toUpperCase();
+      const sCur = resolveTenantSecondaryCurrency(
+        setRes.rows[0]?.secondary_currency,
+        pCur,
+        ctx.activePlugins.includes('local_venezuela')
+      );
       const rate = Math.max(Number(data.exchange_rate_applied || setRes.rows[0]?.exchange_rate || 1), 0.0001);
       const currency = (data.currency || (data.type === 'PAGO_MOVIL' ? sCur : pCur)).toUpperCase();
 
@@ -132,32 +143,48 @@ export async function POST(
           trackRunning,
         ]
       );
-      let account = ins.rows[0];
+      let createdAcc = ins.rows[0];
 
       const openOrig = Number((data.opening_balance_original || 0).toFixed(2));
       if (openOrig > 0) {
-        const isSec = currency !== pCur && sCur !== pCur;
+        const crossRates =
+          ctx.activePlugins.includes('local_venezuela') && currency !== pCur && currency !== sCur
+            ? await fetchLatestCrossRates(client)
+            : null;
         const openPri = Number(
-          (data.opening_balance_primary ?? (isSec && rate > 0 ? openOrig / rate : openOrig)).toFixed(2)
+          (
+            data.opening_balance_primary ??
+            convertCurrencyAmount({
+              amount: openOrig,
+              fromCurrency: currency,
+              toCurrency: pCur,
+              primaryCurrency: pCur,
+              secondaryCurrency: sCur,
+              exchangeRate: rate,
+              rateVesUsd: crossRates?.rateVesUsd,
+              rateEurUsd: crossRates?.rateEurUsd,
+              strict: true,
+            })
+          ).toFixed(2)
         );
         await client.query(
           `SELECT platform.rpc_treasury_append_ledger_entry($1, $2, 'OPENING_BALANCE', $3, $4, $5, 'opening_balance', $2, 'Saldo inicial de cuenta', $6, true)`,
-          [ctx.tenant.db_schema_name, account.id, openOrig, openPri, rate, ctx.staffProfileId]
+          [ctx.tenant.db_schema_name, createdAcc.id, openOrig, openPri, rate, ctx.staffProfileId]
         );
-        const refreshed = await client.query(`SELECT * FROM cxp_payment_accounts WHERE id = $1`, [account.id]);
-        account = refreshed.rows[0];
+        const refreshed = await client.query(`SELECT * FROM cxp_payment_accounts WHERE id = $1`, [createdAcc.id]);
+        createdAcc = refreshed.rows[0];
       }
 
-      return NextResponse.json({ success: true, account }, { status: 201 });
+      return createdAcc;
     });
+
+    invalidateTenantCache(slug, 'settings');
+    return NextResponse.json({ success: true, account }, { status: 201 });
   } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Error al crear cuenta de tesorería' },
-      { status: 400 }
-    );
+    return safeApiErrorResponse(err, 'Error al crear cuenta de tesorería', {
+      defaultStatus: 400,
+      logLabel: '[cxp/payment-accounts POST]',
+    });
   }
 }
 
@@ -168,37 +195,57 @@ export async function PATCH(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'finance');
+    const scope = await resolveAccessibleStoreScope(ctx);
     const body = await request.json();
     const data = ledgerAdjustSchema.parse(body);
 
-    return await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
-      const [accRes, setRes] = await Promise.all([
-        client.query(`SELECT * FROM cxp_payment_accounts WHERE id = $1 AND is_active = true LIMIT 1`, [
-          data.account_id,
-        ]),
-        client.query(
-          `SELECT COALESCE(NULLIF(primary_currency, ''), 'USD') AS primary_currency,
-                  COALESCE(NULLIF(secondary_currency, ''), 'VES') AS secondary_currency,
-                  COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate
-           FROM settings WHERE key = 'general' LIMIT 1`
-        ),
-      ]);
+    const ledgerResult = await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
+      const accRes = await client.query(
+        `SELECT * FROM cxp_payment_accounts WHERE id = $1 AND is_active = true LIMIT 1`,
+        [data.account_id]
+      );
+      const setRes = await client.query(
+        `SELECT COALESCE(NULLIF(primary_currency, ''), 'USD') AS primary_currency,
+                NULLIF(upper(trim(secondary_currency)), '') AS secondary_currency,
+                COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate
+         FROM settings WHERE key = 'general' LIMIT 1`
+      );
       if (accRes.rowCount === 0) {
         throw new TenantAuthError('Cuenta de tesorería no encontrada', 404);
       }
       const acc = accRes.rows[0];
-      if (acc.store_id) {
-        await resolveOperationalStoreId(ctx, acc.store_id);
-      }
+      assertStoreInScope(scope, acc.store_id, 'cuenta de tesorería', {
+        allowNullForGlobalOnly: true,
+      });
 
       const pCur = String(setRes.rows[0]?.primary_currency || 'USD').toUpperCase();
-      const sCur = String(setRes.rows[0]?.secondary_currency || 'VES').toUpperCase();
+      const sCur = resolveTenantSecondaryCurrency(
+        setRes.rows[0]?.secondary_currency,
+        pCur,
+        ctx.activePlugins.includes('local_venezuela')
+      );
       const rate = Math.max(Number(data.exchange_rate_applied || setRes.rows[0]?.exchange_rate || 1), 0.0001);
       const cur = String(acc.currency || pCur).toUpperCase();
       const deltaOrig = Number(data.delta_original.toFixed(2));
-      const isSec = cur !== pCur && sCur !== pCur;
+      const crossRates =
+        ctx.activePlugins.includes('local_venezuela') && cur !== pCur && cur !== sCur
+          ? await fetchLatestCrossRates(client)
+          : null;
       const deltaPri = Number(
-        (data.delta_primary ?? (isSec && rate > 0 ? deltaOrig / rate : deltaOrig)).toFixed(2)
+        (
+          data.delta_primary ??
+          convertCurrencyAmount({
+            amount: deltaOrig,
+            fromCurrency: cur,
+            toCurrency: pCur,
+            primaryCurrency: pCur,
+            secondaryCurrency: sCur,
+            exchangeRate: rate,
+            rateVesUsd: crossRates?.rateVesUsd,
+            rateEurUsd: crossRates?.rateEurUsd,
+            strict: true,
+          })
+        ).toFixed(2)
       );
 
       const rpcRes = await client.query(
@@ -215,15 +262,15 @@ export async function PATCH(
         ]
       );
 
-      return NextResponse.json({ success: true, ledger_result: rpcRes.rows[0]?.res });
+      return rpcRes.rows[0]?.res;
     });
+
+    invalidateTenantCache(slug, 'settings');
+    return NextResponse.json({ success: true, ledger_result: ledgerResult });
   } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Error al ajustar cuenta de tesorería' },
-      { status: 400 }
-    );
+    return safeApiErrorResponse(err, 'Error al ajustar cuenta de tesorería', {
+      defaultStatus: 400,
+      logLabel: '[cxp/payment-accounts PATCH]',
+    });
   }
 }

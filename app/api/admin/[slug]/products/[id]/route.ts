@@ -1,17 +1,108 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { withTenantDb } from '@/lib/db';
+import type { PoolClient } from 'pg';
+import { queryOptionalWithSavepoint, withTenantDb } from '@/lib/db';
 import {
+  assertGlobalStoreAccess,
   assertTenantPlanQuota,
   assertValidUuid,
+  isGlobalStoreAccess,
   requireTenantStaffApi,
   resolveOperationalStoreId,
   TenantAuthError,
   UUID_REGEX,
 } from '@/lib/auth/tenant-guard';
+import { isValidTenantPublicMediaUrl } from '@/lib/r2';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { invalidateTenantCache } from '@/lib/tenant';
+import { insertProductGroupsBatch, insertRecipeItemsBatch } from '@/lib/plugins/food-service';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
+
+/** Ajusta inventario de una sede bajo FOR UPDATE y registra el delta exacto en Kardex. */
+async function adjustBranchInventoryWithKardex(
+  client: PoolClient,
+  params: {
+    storeId: string;
+    productId: string;
+    variantId: string | null;
+    targetQty?: number;
+    minQty?: number;
+    isBatchTrackedSku: boolean;
+    batchErrorMsg: string;
+    isNewVariant: boolean;
+    movementNotes: string;
+    createdBy: string | null;
+  }
+): Promise<void> {
+  const invRes = await client.query<{ id: string; quantity: string }>(
+    `SELECT id, quantity FROM inventory
+     WHERE store_id = $1 AND product_id = $2 AND variant_id IS NOT DISTINCT FROM $3
+     FOR UPDATE`,
+    [params.storeId, params.productId, params.variantId]
+  );
+
+  const prevQty = invRes.rows[0] ? Number(invRes.rows[0].quantity) : 0;
+  const targetQty = params.targetQty !== undefined ? Number(params.targetQty) : undefined;
+  const delta = targetQty !== undefined ? Number((targetQty - prevQty).toFixed(3)) : 0;
+  const hasStockChange = targetQty !== undefined && Math.abs(delta) > 0.0005;
+  const hasMinQtyUpdate = params.minQty !== undefined;
+
+  if (params.isBatchTrackedSku && !params.isNewVariant && hasStockChange) {
+    throw new TenantAuthError(
+      params.batchErrorMsg,
+      409,
+      'BATCH_TRACKED_STOCK_LOCKED'
+    );
+  }
+
+  const shouldApplyQty = !params.isBatchTrackedSku && hasStockChange;
+  if ((invRes.rowCount || 0) === 0) {
+    if (!params.isBatchTrackedSku || hasMinQtyUpdate) {
+      const insertQty = !params.isBatchTrackedSku && targetQty !== undefined ? targetQty : 0;
+      await client.query(
+        `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [params.storeId, params.productId, params.variantId, insertQty, params.minQty ?? 5]
+      );
+    }
+  } else if (shouldApplyQty) {
+    await client.query(
+      `UPDATE inventory
+       SET quantity = $1,
+           min_quantity = CASE WHEN $2::boolean THEN $3 ELSE min_quantity END,
+           updated_at = now()
+       WHERE id = $4`,
+      [targetQty, hasMinQtyUpdate, params.minQty ?? 5, invRes.rows[0].id]
+    );
+  } else if (hasMinQtyUpdate) {
+    await client.query(
+      `UPDATE inventory SET min_quantity = $1, updated_at = now() WHERE id = $2`,
+      [params.minQty, invRes.rows[0].id]
+    );
+  }
+
+  if (shouldApplyQty && targetQty !== undefined) {
+    await client.query(
+      `INSERT INTO inventory_movements (
+         store_id, product_id, variant_id, quantity_change, previous_quantity,
+         new_quantity, movement_type, reference_id, notes, created_by
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        params.storeId,
+        params.productId,
+        params.variantId,
+        delta,
+        prevQty,
+        targetQty,
+        params.isNewVariant ? 'INITIAL_STOCK' : 'MANUAL_ADJUSTMENT',
+        `PRODUCT_EDIT:${params.productId}`,
+        params.movementNotes,
+        params.createdBy,
+      ]
+    );
+  }
+}
 
 const productVariantInputSchema = z.object({
   id: z.string().optional(),
@@ -19,7 +110,8 @@ const productVariantInputSchema = z.object({
   sku: z.string().optional().nullable(),
   size: z.string().optional().nullable(),
   protein: z.string().optional().nullable(),
-  price: z.number().positive('El precio de la variante debe ser mayor a 0'),
+  price: z.number().positive('El precio de la variante debe ser mayor a 0').optional(),
+  price_adjustment_primary: z.number().optional(),
   stock: z.number().nonnegative().optional().default(0),
   is_default: z.boolean().optional().default(false),
   recipe_items: z.array(z.object({
@@ -27,7 +119,10 @@ const productVariantInputSchema = z.object({
     quantity: z.number().positive(),
     waste_pct: z.number().min(0).max(100).optional().default(0),
   })).optional(),
-});
+}).refine(
+  (v) => v.price !== undefined || v.price_adjustment_primary !== undefined,
+  { message: 'Cada variante requiere price o price_adjustment_primary' }
+);
 
 const optionalIsoDateSchema = z
   .string()
@@ -96,6 +191,7 @@ export async function GET(
                 COALESCE(i.min_quantity, p.min_stock_alert)::numeric as min_stock_alert,
                 i.max_quantity::numeric as max_quantity,
                 i.location_bin,
+                COALESCE((SELECT primary_currency FROM settings WHERE key = 'general' LIMIT 1), 'USD') as primary_currency,
                 spo.price_override,
                 spo.promo_price_primary,
                 spo.promo_starts_at,
@@ -156,6 +252,7 @@ export async function PATCH(
 
     // Soporte para restaurar producto archivado (soft-deleted)
     if (body.restore === true) {
+      assertGlobalStoreAccess(ctx, 'restauración global de productos');
       await withTenantDb(schema, null, async (client) => {
         const cur = await client.query(`SELECT deleted_at FROM products WHERE id = $1 LIMIT 1`, [id]);
         if ((cur.rowCount || 0) > 0 && cur.rows[0].deleted_at) {
@@ -182,6 +279,17 @@ export async function PATCH(
     }
 
     const data = parsed.data;
+    if (data.category_id && data.category_id.trim()) {
+      assertValidUuid(data.category_id.trim(), 'category_id');
+    }
+    if (typeof data.image_url === 'string' && data.image_url.trim().length > 0) {
+      if (!isValidTenantPublicMediaUrl(data.image_url, slug, ['products', 'general'])) {
+        return NextResponse.json(
+          { error: 'La URL de imagen no es válida o no pertenece a este comercio' },
+          { status: 400 }
+        );
+      }
+    }
     const {
       variants,
       modifier_group_ids,
@@ -198,20 +306,44 @@ export async function PATCH(
       ...rawProductFields
     } = data;
 
+    const hasGlobalCatalogMutation =
+      variants !== undefined ||
+      modifier_group_ids !== undefined ||
+      recipe_items !== undefined ||
+      is_dish !== undefined ||
+      stock_control_mode !== undefined ||
+      price_usd !== undefined ||
+      Object.entries(rawProductFields).some(
+        ([k, v]) => v !== undefined && k !== 'current_stock' && k !== 'min_stock_alert'
+      );
+    if (hasGlobalCatalogMutation) {
+      assertGlobalStoreAccess(ctx, 'modificación del catálogo global de productos');
+    }
+
     const targetStoreId = await resolveOperationalStoreId(ctx, store_id || null);
 
-    const productFields: Record<string, any> = { ...rawProductFields };
+    const productFields: Record<string, unknown> = { ...rawProductFields };
+    if (typeof productFields.image_url === 'string') {
+      productFields.image_url = productFields.image_url.trim() || null;
+    }
     if (productFields.price_primary === undefined && price_usd !== undefined) {
       productFields.price_primary = price_usd;
     }
 
-    const requestedBranchStock = productFields.current_stock;
-    const requestedMinAlert = productFields.min_stock_alert;
+    const requestedBranchStock =
+      typeof productFields.current_stock === 'number' ? productFields.current_stock : undefined;
+    const requestedMinAlert =
+      typeof productFields.min_stock_alert === 'number' ? productFields.min_stock_alert : undefined;
 
     const hasVariants = Boolean(variants && variants.length > 0);
     if (hasVariants && variants) {
-      const basePrice = Math.min(...variants.map((v) => v.price));
-      productFields.price_primary = basePrice;
+      if (
+        is_dish === true &&
+        productFields.price_primary === undefined &&
+        variants.every((v) => v.price !== undefined)
+      ) {
+        productFields.price_primary = Math.min(...variants.map((v) => v.price as number));
+      }
       if (is_dish) {
         if (stock_control_mode === 'UNLIMITED') {
           productFields.track_inventory = false;
@@ -223,13 +355,16 @@ export async function PATCH(
       }
     }
 
-    // No pisar el acumulado global products.current_stock con el stock de 1 sola sede: se recalcula desde SUM(inventory) abajo
+    // No pisar el acumulado global products.current_stock con el stock de 1 sola sede: lo recalcula trg_sync_product_stock
     if (targetStoreId && (requestedBranchStock !== undefined || hasVariants)) {
       delete productFields.current_stock;
     }
+    if (targetStoreId && !isGlobalStoreAccess(ctx)) {
+      delete productFields.min_stock_alert;
+    }
 
     const fields: string[] = [];
-    const values: any[] = [];
+    const values: unknown[] = [];
     let paramIndex = 1;
 
     for (const [key, value] of Object.entries(productFields)) {
@@ -244,50 +379,26 @@ export async function PATCH(
 
     const isBatchesActive = ctx.activePlugins.includes('inventory_batches');
 
-    await withTenantDb(schema, null, async (client) => {
+    await withTenantDb(schema, ctx.staffProfileId, async (client) => {
+      // Jerarquía global de locks (C-06): products -> product_variants -> inventory
+      const prodLock = await client.query<{ id: string; price_primary: string | number }>(
+        `SELECT id, price_primary FROM products WHERE id = $1 FOR UPDATE`,
+        [id]
+      );
+      if ((prodLock.rowCount || 0) === 0) {
+        throw new TenantAuthError('Producto no encontrado', 404);
+      }
+      const existingPricePrimary = Number(prodLock.rows[0].price_primary ?? 0);
+
       let isBatchTrackedSku = false;
       if (isBatchesActive) {
-        const ibCfg = await client.query(
+        const ibCfg = await queryOptionalWithSavepoint<{ is_batch_tracked: boolean }>(
+          client,
+          'sp_ib_product_cfg',
           `SELECT is_batch_tracked FROM ib_product_settings WHERE product_id = $1 LIMIT 1`,
           [id]
-        ).catch(() => ({ rows: [] as Array<{ is_batch_tracked: boolean }> }));
-        isBatchTrackedSku = Boolean(ibCfg.rows[0]?.is_batch_tracked);
-      }
-
-      if (isBatchTrackedSku && targetStoreId) {
-        if (variants === undefined && requestedBranchStock !== undefined) {
-          const curInv = await client.query(
-            `SELECT COALESCE(quantity, 0)::numeric AS qty FROM inventory
-             WHERE store_id = $1 AND product_id = $2 AND variant_id IS NULL LIMIT 1`,
-            [targetStoreId, id]
-          );
-          const curQty = Number(curInv.rows[0]?.qty ?? 0);
-          if (Math.abs(Number(requestedBranchStock) - curQty) > 0.0005) {
-            throw new TenantAuthError(
-              'Este producto controla existencias por Lotes. Registre un Lote Manual, Cuarentena o Merma en lugar de editar el stock directo.',
-              409,
-              'BATCH_TRACKED_STOCK_LOCKED'
-            );
-          }
-        } else if (variants !== undefined && variants.length > 0) {
-          for (const v of variants) {
-            if (v.id && UUID_REGEX.test(v.id) && v.stock !== undefined) {
-              const curVInv = await client.query(
-                `SELECT COALESCE(quantity, 0)::numeric AS qty FROM inventory
-                 WHERE store_id = $1 AND product_id = $2 AND variant_id = $3 LIMIT 1`,
-                [targetStoreId, id, v.id]
-              );
-              const curVQty = Number(curVInv.rows[0]?.qty ?? 0);
-              if (Math.abs(Number(v.stock) - curVQty) > 0.0005) {
-                throw new TenantAuthError(
-                  `La variante "${v.name}" controla existencias por Lotes. Gestione sus unidades desde Lotes, CxP, Cuarentena o Mermas.`,
-                  409,
-                  'BATCH_TRACKED_STOCK_LOCKED'
-                );
-              }
-            }
-          }
-        }
+        );
+        isBatchTrackedSku = Boolean(ibCfg?.rows[0]?.is_batch_tracked);
       }
 
       if (fields.length > 0) {
@@ -295,16 +406,26 @@ export async function PATCH(
           `UPDATE products SET ${fields.join(', ')}, updated_at = now() WHERE id = $${paramIndex}`,
           values
         );
+      } else if (variants !== undefined || modifier_group_ids !== undefined || recipe_items !== undefined) {
+        await client.query(`UPDATE products SET updated_at = now() WHERE id = $1`, [id]);
       }
 
       // 1. Sincronizar Variantes de Plato por UPSERT + desactivación lógica (sin destruir inventario multi-sede ni FKs)
       if (variants !== undefined) {
         const keptVariantIds: string[] = [];
         if (variants.length > 0) {
-          const effectiveBasePrice = Number(productFields.price_primary ?? 0);
+          const effectiveBasePrice =
+            productFields.price_primary !== undefined
+              ? Number(productFields.price_primary)
+              : existingPricePrimary;
           for (let i = 0; i < variants.length; i++) {
             const v = variants[i];
-            const priceAdj = Math.max(0, Number((v.price - effectiveBasePrice).toFixed(2)));
+            const priceAdj =
+              v.price_adjustment_primary !== undefined && v.price === undefined
+                ? Number(v.price_adjustment_primary.toFixed(2))
+                : is_dish
+                  ? Math.max(0, Number(((v.price ?? effectiveBasePrice) - effectiveBasePrice).toFixed(2)))
+                  : Number(((v.price ?? effectiveBasePrice) - effectiveBasePrice).toFixed(2));
             const vSku = v.sku || `VAR-${id.slice(0, 4)}-${i + 1}`;
             const vAttributes = {
               size: v.size || '',
@@ -316,6 +437,7 @@ export async function PATCH(
             };
 
             let variantId: string | null = null;
+            let isNewVariant = false;
             if (v.id && UUID_REGEX.test(v.id)) {
               const upd = await client.query(
                 `UPDATE product_variants
@@ -328,31 +450,33 @@ export async function PATCH(
             }
 
             if (!variantId) {
+              isNewVariant = true;
+              const initialVarStock = targetStoreId ? 0 : (v.stock ?? 0);
               const ins = await client.query(
                 `INSERT INTO product_variants (
                   id, product_id, sku, name, attributes, price_adjustment_primary, current_stock, is_active
                 ) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, true) RETURNING id`,
-                [id, vSku, v.name, JSON.stringify(vAttributes), priceAdj, v.stock ?? 0]
+                [id, vSku, v.name, JSON.stringify(vAttributes), priceAdj, initialVarStock]
               );
               variantId = ins.rows[0].id as string;
             }
             keptVariantIds.push(variantId);
 
-            // Actualizar stock SOLO en la sucursal objetivo, preservando otras sedes intactas (salvo SKUs con lotes)
-            if (targetStoreId && !isBatchTrackedSku) {
-              await client.query(
-                `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
-                 VALUES ($1, $2, $3, $4, 5.000)
-                 ON CONFLICT ON CONSTRAINT uq_inventory_store_product_variant
-                 DO UPDATE SET quantity = EXCLUDED.quantity, updated_at = now()`,
-                [targetStoreId, id, variantId, v.stock ?? 0]
-              );
-              await client.query(
-                `UPDATE product_variants
-                 SET current_stock = COALESCE((SELECT SUM(quantity) FROM inventory WHERE product_id = $1 AND variant_id = $2), 0)
-                 WHERE id = $2`,
-                [id, variantId]
-              );
+            // Actualizar stock SOLO en la sucursal objetivo bajo FOR UPDATE + Kardex (trg_sync_product_stock consolida totales)
+            if (targetStoreId) {
+              await adjustBranchInventoryWithKardex(client, {
+                storeId: targetStoreId,
+                productId: id,
+                variantId,
+                targetQty: v.stock ?? 0,
+                isBatchTrackedSku,
+                batchErrorMsg: `La variante "${v.name}" controla existencias por Lotes. Gestione sus unidades desde Lotes, CxP, Cuarentena o Mermas.`,
+                isNewVariant,
+                movementNotes: isNewVariant
+                  ? `Stock inicial al crear variante ${v.name}`
+                  : `Ajuste manual de stock en variante ${v.name}`,
+                createdBy: ctx.staffProfileId,
+              });
             }
 
             if (v.recipe_items && v.recipe_items.length > 0) {
@@ -362,20 +486,13 @@ export async function PATCH(
                  VALUES (gen_random_uuid(), $1, $2, $3, 1.0) RETURNING id`,
                 [id, variantId, `Receta ${v.name}`]
               );
-              const recipeId = recRes.rows[0].id;
-              for (const item of v.recipe_items) {
-                await client.query(
-                  `INSERT INTO fs_recipe_items (recipe_id, raw_material_id, quantity, waste_pct)
-                   VALUES ($1, $2, $3, $4)
-                   ON CONFLICT (recipe_id, raw_material_id) DO UPDATE SET quantity = EXCLUDED.quantity`,
-                  [recipeId, item.raw_material_id, item.quantity, item.waste_pct || 0]
-                );
-              }
+              const recipeId = recRes.rows[0].id as string;
+              await insertRecipeItemsBatch(client, recipeId, v.recipe_items);
             }
           }
         }
 
-        // Desactivar lógicamente las variantes removidas en lugar de borrarlas físicamente
+        // Desactivar lógicamente las variantes removidas (trg_sync_product_stock_on_variant recalcula products.current_stock)
         if (keptVariantIds.length > 0) {
           await client.query(
             `UPDATE product_variants SET is_active = false WHERE product_id = $1 AND id != ALL($2::uuid[])`,
@@ -387,45 +504,21 @@ export async function PATCH(
             [id]
           );
         }
-
-        if (targetStoreId) {
-          await client.query(
-            `UPDATE products
-             SET current_stock = COALESCE((
-               SELECT SUM(i.quantity) FROM inventory i
-               JOIN product_variants pv ON pv.id = i.variant_id
-               WHERE i.product_id = $1 AND pv.is_active = true
-             ), 0), updated_at = now()
-             WHERE id = $1`,
-            [id]
-          );
-        }
       } else if (targetStoreId && (requestedBranchStock !== undefined || requestedMinAlert !== undefined)) {
-        // Producto simple sin variantes: actualizar stock de la sucursal objetivo y recalcular total agregado
-        await client.query(
-          `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
-           VALUES ($1, $2, NULL, $3, $4)
-           ON CONFLICT ON CONSTRAINT uq_inventory_store_product_variant
-           DO UPDATE SET
-             quantity = CASE WHEN $5::boolean THEN EXCLUDED.quantity ELSE inventory.quantity END,
-             min_quantity = CASE WHEN $6::boolean THEN EXCLUDED.min_quantity ELSE inventory.min_quantity END,
-             updated_at = now()`,
-          [
-            targetStoreId,
-            id,
-            requestedBranchStock ?? 0,
-            requestedMinAlert ?? 5,
-            requestedBranchStock !== undefined && !isBatchTrackedSku,
-            requestedMinAlert !== undefined,
-          ]
-        );
-        await client.query(
-          `UPDATE products
-           SET current_stock = COALESCE((SELECT SUM(quantity) FROM inventory WHERE product_id = $1 AND variant_id IS NULL), 0),
-               updated_at = now()
-           WHERE id = $1`,
-          [id]
-        );
+        // Producto simple sin variantes: actualizar stock bajo FOR UPDATE + Kardex (trg_sync_product_stock consolida totales)
+        await adjustBranchInventoryWithKardex(client, {
+          storeId: targetStoreId,
+          productId: id,
+          variantId: null,
+          targetQty: requestedBranchStock,
+          minQty: requestedMinAlert,
+          isBatchTrackedSku,
+          batchErrorMsg:
+            'Este producto controla existencias por Lotes. Registre un Lote Manual, Cuarentena o Merma en lugar de editar el stock directo.',
+          isNewVariant: false,
+          movementNotes: 'Ajuste manual de stock al editar producto',
+          createdBy: ctx.staffProfileId,
+        });
       }
 
       // 1b. Guardar overrides locales y promociones programadas por sucursal
@@ -471,13 +564,7 @@ export async function PATCH(
       // 2. Sincronizar Grupos de Modificadores (Salsas / Bebidas)
       if (modifier_group_ids !== undefined) {
         await client.query(`DELETE FROM fs_product_groups WHERE product_id = $1`, [id]);
-        for (const groupId of modifier_group_ids) {
-          await client.query(
-            `INSERT INTO fs_product_groups (product_id, group_id)
-             VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-            [id, groupId]
-          );
-        }
+        await insertProductGroupsBatch(client, id, modifier_group_ids);
       }
 
       // 3. Sincronizar Receta Base
@@ -489,15 +576,8 @@ export async function PATCH(
              VALUES (gen_random_uuid(), $1, NULL, $2, 1.0) RETURNING id`,
             [id, `Receta ${productFields.name || 'Platillo'}`]
           );
-          const baseRecId = baseRecRes.rows[0].id;
-          for (const item of recipe_items) {
-            await client.query(
-              `INSERT INTO fs_recipe_items (recipe_id, raw_material_id, quantity, waste_pct)
-               VALUES ($1, $2, $3, $4)
-               ON CONFLICT (recipe_id, raw_material_id) DO UPDATE SET quantity = EXCLUDED.quantity`,
-              [baseRecId, item.raw_material_id, item.quantity, item.waste_pct || 0]
-            );
-          }
+          const baseRecId = baseRecRes.rows[0].id as string;
+          await insertRecipeItemsBatch(client, baseRecId, recipe_items);
         }
       }
     });
@@ -505,17 +585,10 @@ export async function PATCH(
     invalidateTenantCache(slug, 'catalog');
     return NextResponse.json({ success: true });
   } catch (error) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json(
-        { error: error.message, ...(error.code ? { code: error.code } : {}) },
-        { status: error.statusCode }
-      );
-    }
-    console.error('Error updating product:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error interno' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(error, 'Error actualizando producto', {
+      defaultStatus: 500,
+      logLabel: '[products PATCH]',
+    });
   }
 }
 
@@ -525,7 +598,10 @@ export async function DELETE(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'inventory');
+    assertValidUuid(id, 'ID de producto');
+    const ctx = await requireTenantStaffApi(slug, 'inventory');
+    assertGlobalStoreAccess(ctx, 'archivo global de productos');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
 
     // Eliminación lógica canónica (Soft-Delete)

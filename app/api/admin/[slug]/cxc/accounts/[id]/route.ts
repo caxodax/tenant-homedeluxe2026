@@ -1,7 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
 import { hasPermission } from '@/lib/auth/rbac';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
+import { cancelOrderInventoryAndDocsInTx } from '@/lib/orders/cancel-order';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -20,23 +28,32 @@ export async function GET(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'cxc', 'credit_cxc');
+    assertValidUuid(id, 'account_id');
+    const ctx = await requireTenantStaffApi(slug, 'cxc', 'credit_cxc');
+    const scope = await resolveAccessibleStoreScope(ctx);
+    const { tenant } = ctx;
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      // 1. Account details with customer and seller
+      // 1. Account details with customer, seller and originating store
       const accRes = await client.query(`
         SELECT 
           a.*,
+          COALESCE(o.store_id, sp.assigned_store_id) AS resolved_store_id,
           c.name as customer_name,
           c.phone as customer_phone,
           c.email as customer_email,
           c.id_number as customer_id_number,
           c.address as customer_address,
           sp.full_name as seller_name,
-          (a.due_date - CURRENT_DATE) as days_remaining
+          (a.due_date - platform.fn_store_local_date(COALESCE(st.timezone, def_st.timezone))) as days_remaining
         FROM ${tenant.db_schema_name}.cxc_accounts a
         JOIN ${tenant.db_schema_name}.customers c ON c.id = a.customer_id
-        LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp ON sp.id = a.seller_id
+        LEFT JOIN ${tenant.db_schema_name}.orders o ON o.id = a.order_id
+        LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp ON sp.id = COALESCE(a.seller_id, a.opened_by)
+        LEFT JOIN ${tenant.db_schema_name}.stores st ON st.id = COALESCE(o.store_id, sp.assigned_store_id)
+        LEFT JOIN LATERAL (
+          SELECT timezone FROM ${tenant.db_schema_name}.stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1
+        ) def_st ON true
         WHERE a.id = $1
       `, [id]);
 
@@ -45,6 +62,9 @@ export async function GET(
       }
 
       const account = accRes.rows[0];
+      assertStoreInScope(scope, account.resolved_store_id, 'cuenta por cobrar', {
+        allowNullForGlobalOnly: true,
+      });
 
       // 2. Tranches
       const tranchesRes = await client.query(`
@@ -94,14 +114,10 @@ export async function GET(
       });
     });
   } catch (error) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error fetching account details:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error al consultar cuenta' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(error, 'Error al consultar cuenta', {
+      defaultStatus: 500,
+      logLabel: '[cxc/accounts/id GET]',
+    });
   }
 }
 
@@ -111,7 +127,9 @@ export async function PATCH(
 ) {
   try {
     const { slug, id } = await params;
+    assertValidUuid(id, 'account_id');
     const ctx = await requireTenantStaffApi(slug, 'cxc', 'credit_cxc');
+    const scope = await resolveAccessibleStoreScope(ctx);
     const { tenant, staff } = ctx;
     const staffProfileId = ctx.isSuperAdmin ? null : staff.id;
     const body = await request.json();
@@ -128,7 +146,12 @@ export async function PATCH(
 
     return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
       const currentRes = await client.query(
-        `SELECT * FROM "${tenant.db_schema_name}".cxc_accounts WHERE id = $1 FOR UPDATE`,
+        `SELECT a.*, COALESCE(o.store_id, sp.assigned_store_id) AS resolved_store_id
+         FROM "${tenant.db_schema_name}".cxc_accounts a
+         LEFT JOIN "${tenant.db_schema_name}".orders o ON o.id = a.order_id
+         LEFT JOIN "${tenant.db_schema_name}".staff_profiles sp ON sp.id = COALESCE(a.seller_id, a.opened_by)
+         WHERE a.id = $1
+         FOR UPDATE OF a`,
         [id]
       );
 
@@ -137,6 +160,7 @@ export async function PATCH(
       }
 
       const acc = currentRes.rows[0];
+      assertStoreInScope(scope, acc.resolved_store_id, 'cuenta por cobrar', { allowNullForGlobalOnly: true });
 
       if (action === 'RELEASE_CUSTODY') {
         const balancePrimary = Number(acc.balance_primary ?? acc.balance_usd ?? 0);
@@ -158,6 +182,20 @@ export async function PATCH(
       }
 
       if (action === 'MARK_DELIVERED') {
+        const balancePrimary = Number(acc.balance_primary ?? acc.balance_usd ?? 0);
+        if (acc.status === 'CANCELLED') {
+          return NextResponse.json({ error: 'No se puede entregar una cuenta cancelada.' }, { status: 400 });
+        }
+        if (balancePrimary > 0.005) {
+          return NextResponse.json(
+            { error: 'No se puede marcar como entregada una mercancía con saldo pendiente por cobrar.' },
+            { status: 400 }
+          );
+        }
+        if (acc.custody_status === 'DELIVERED') {
+          return NextResponse.json({ error: 'Esta mercancía ya fue entregada previamente.' }, { status: 400 });
+        }
+
         await client.query(`
           UPDATE "${tenant.db_schema_name}".cxc_accounts
           SET custody_status = 'DELIVERED', updated_at = now()
@@ -172,14 +210,22 @@ export async function PATCH(
           throw new TenantAuthError('Solo Gerencia o Propietario puede prorrogar plazos de crédito.', 403);
         }
         await client.query(`
-          UPDATE "${tenant.db_schema_name}".cxc_accounts
+          UPDATE "${tenant.db_schema_name}".cxc_accounts a
           SET 
-            due_date = due_date + $2 * INTERVAL '1 day',
-            term_days = term_days + $2,
-            status = CASE WHEN due_date + $2 * INTERVAL '1 day' >= CURRENT_DATE THEN 'CURRENT' ELSE status END,
-            notes = COALESCE(notes, '') || E'\n[Prórroga]: Extendidos ' || $2 || ' días el ' || to_char(now(), 'YYYY-MM-DD HH24:MI'),
+            due_date = a.due_date + $2 * INTERVAL '1 day',
+            term_days = a.term_days + $2,
+            status = CASE
+              WHEN a.due_date + $2 * INTERVAL '1 day' >= platform.fn_store_local_date(
+                COALESCE(
+                  (SELECT st.timezone FROM "${tenant.db_schema_name}".orders o JOIN "${tenant.db_schema_name}".stores st ON st.id = o.store_id WHERE o.id = a.order_id LIMIT 1),
+                  (SELECT st.timezone FROM "${tenant.db_schema_name}".stores st WHERE st.is_active = true ORDER BY st.is_default DESC, st.created_at ASC LIMIT 1)
+                )
+              ) THEN 'CURRENT'
+              ELSE a.status
+            END,
+            notes = COALESCE(a.notes, '') || E'\n[Prórroga]: Extendidos ' || $2 || ' días el ' || to_char(now(), 'YYYY-MM-DD HH24:MI'),
             updated_at = now()
-          WHERE id = $1
+          WHERE a.id = $1
         `, [id, additional_days]);
 
         return NextResponse.json({ success: true, message: `Plazo extendido por ${additional_days} días` });
@@ -192,97 +238,58 @@ export async function PATCH(
         if (acc.status === 'CANCELLED') {
           return NextResponse.json({ error: 'Este apartado ya se encuentra cancelado.' }, { status: 400 });
         }
+        if (acc.account_type !== 'LAYAWAY') {
+          return NextResponse.json(
+            { error: 'La acción CANCEL_APARTADO solo aplica a cuentas de tipo apartado (LAYAWAY).' },
+            { status: 400 }
+          );
+        }
+        if (acc.custody_status === 'DELIVERED') {
+          return NextResponse.json(
+            { error: 'No se puede cancelar un apartado cuya mercancía ya fue entregada.' },
+            { status: 400 }
+          );
+        }
+        if (acc.status === 'SETTLED') {
+          return NextResponse.json(
+            { error: 'No se puede anular un apartado ya liquidado.' },
+            { status: 400 }
+          );
+        }
 
         const penalty = penalty_percent !== undefined ? penalty_percent : 15;
         const totalPaidPrimary = Number(acc.total_paid_primary ?? acc.total_paid_usd ?? 0);
         const penaltyAmountPrimary = Number(((totalPaidPrimary * penalty) / 100).toFixed(2));
         const refundOrCreditPrimary = Number((totalPaidPrimary - penaltyAmountPrimary).toFixed(2));
 
-        // DB-07: Reintegrar unidades físicas a stock (RETURN_IN) si la orden asociada aún no estaba cancelada
+        // DB-07: Reintegrar unidades físicas a stock (RETURN_IN) y anular docs si la orden asociada aún no estaba cancelada
         if (acc.order_id) {
-          const ordRes = await client.query(
+          const ordRes = await client.query<{
+            id: string;
+            order_number: string;
+            store_id: string;
+            status: string;
+          }>(
             `SELECT id, order_number, store_id, status FROM orders WHERE id = $1 FOR UPDATE`,
             [acc.order_id]
           );
           const ord = ordRes.rows[0];
           if (ord && ord.status !== 'CANCELLED') {
-            const ordItems = await client.query(
-              `SELECT oi.product_id, oi.quantity, oi.metadata, p.track_inventory
-               FROM order_items oi
-               JOIN products p ON p.id = oi.product_id
-               WHERE oi.order_id = $1
-               ORDER BY oi.product_id ASC`,
-              [ord.id]
-            );
-
-            for (const it of ordItems.rows) {
-              if (!it.track_inventory) continue;
-              const qty = Number(it.quantity || 0);
-              if (qty <= 0) continue;
-              const rawVar = it.metadata?.variant_id;
-              const variantId = typeof rawVar === 'string' && rawVar.trim().length > 0 ? rawVar.trim() : null;
-
-              const invRes = await client.query(
-                `SELECT quantity FROM inventory
-                 WHERE store_id = $1 AND product_id = $2 AND variant_id IS NOT DISTINCT FROM $3
-                 FOR UPDATE`,
-                [ord.store_id, it.product_id, variantId]
-              );
-              const prevQty = Number(invRes.rows[0]?.quantity ?? 0);
-              const nextQty = Number((prevQty + qty).toFixed(3));
-
-              if ((invRes.rowCount || 0) > 0) {
-                await client.query(
-                  `UPDATE inventory
-                   SET quantity = $1, updated_at = now()
-                   WHERE store_id = $2 AND product_id = $3 AND variant_id IS NOT DISTINCT FROM $4`,
-                  [nextQty, ord.store_id, it.product_id, variantId]
-                );
-              } else {
-                await client.query(
-                  `INSERT INTO inventory (store_id, product_id, variant_id, quantity)
-                   VALUES ($1, $2, $3, $4)`,
-                  [ord.store_id, it.product_id, variantId, nextQty]
-                );
-              }
-
-              if (variantId) {
-                await client.query(
-                  `UPDATE product_variants SET current_stock = current_stock + $1, updated_at = now() WHERE id = $2`,
-                  [qty, variantId]
-                );
-              }
-
-              await client.query(
-                `INSERT INTO inventory_movements (
-                   store_id, product_id, variant_id, quantity_change, previous_quantity,
-                   new_quantity, movement_type, reference_id, notes, created_by
-                 ) VALUES ($1, $2, $3, $4, $5, $6, 'RETURN_IN', $7, $8, $9)`,
-                [
-                  ord.store_id,
-                  it.product_id,
-                  variantId,
-                  qty,
-                  prevQty,
-                  nextQty,
-                  ord.order_number,
-                  `Reintegro a stock por anulación de apartado ${acc.account_number}`,
-                  staffProfileId,
-                ]
-              );
-            }
+            await cancelOrderInventoryAndDocsInTx(client, {
+              schemaName: tenant.db_schema_name,
+              orderId: ord.id,
+              orderNumber: ord.order_number,
+              staffId: staffProfileId,
+              note: `Cancelación de apartado ${acc.account_number}`,
+              voidDocuments: true,
+              reverseBatches: ctx.activePlugins.includes('inventory_batches'),
+              allowLayawayForfeiture: true,
+            });
 
             await client.query(
               `UPDATE orders SET status = 'CANCELLED', updated_at = now() WHERE id = $1`,
               [ord.id]
             );
-
-            if (ctx.activePlugins.includes('inventory_batches')) {
-              await client.query(
-                `SELECT platform.rpc_ib_reverse_order_batches($1, $2::uuid, NULL, NULL, 'AVAILABLE', $3::uuid, $4, 'CANCELLED')`,
-                [tenant.db_schema_name, ord.id, staffProfileId, `Cancelación de apartado ${acc.account_number}`]
-              );
-            }
           }
         }
 
@@ -290,6 +297,8 @@ export async function PATCH(
           UPDATE "${tenant.db_schema_name}".cxc_accounts
           SET 
             status = 'CANCELLED',
+            balance_primary = 0.00,
+            balance_usd = 0.00,
             custody_status = 'CANCELLED_FORFEITED',
             closed_at = now(),
             notes = COALESCE(notes, '') || E'\n[Cancelación Apartado]: ' || $2 || 
@@ -318,13 +327,9 @@ export async function PATCH(
       return NextResponse.json({ success: true });
     });
   } catch (error) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error updating account:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error al actualizar cuenta' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(error, 'Error al actualizar cuenta', {
+      defaultStatus: 500,
+      logLabel: '[cxc/accounts/id PATCH]',
+    });
   }
 }

@@ -4,6 +4,7 @@
  * Server-side only: interactúa con PostgreSQL y pool de conexiones.
  */
 
+import type { PoolClient } from 'pg';
 import { withTenantDb, pool } from '@/lib/db';
 import {
   FoodServiceConfigSchema,
@@ -242,6 +243,73 @@ export async function getZonesAndTables(tenantSchema: string, storeId?: string |
   });
 }
 
+export interface RecipeItemBatchInput {
+  raw_material_id: string;
+  quantity: number;
+  waste_pct?: number | null;
+}
+
+/**
+ * Inserta grupos de modificadores para un producto en una sola sentencia UNNEST.
+ */
+export async function insertProductGroupsBatch(
+  client: PoolClient,
+  productId: string,
+  groupIds: string[]
+): Promise<void> {
+  if (groupIds.length === 0) return;
+  await client.query(
+    `INSERT INTO fs_product_groups (product_id, group_id)
+     SELECT $1, g FROM UNNEST($2::uuid[]) AS g
+     ON CONFLICT DO NOTHING`,
+    [productId, groupIds]
+  );
+}
+
+/**
+ * Inserta ingredientes de receta en lote vía UNNEST, deduplicando `raw_material_id` (último gana)
+ * para evitar PG 21000 (`ON CONFLICT DO UPDATE command cannot affect row a second time`).
+ */
+export async function insertRecipeItemsBatch(
+  client: PoolClient,
+  recipeId: string,
+  items: RecipeItemBatchInput[]
+): Promise<void> {
+  if (items.length === 0) return;
+  const deduped = new Map<string, { quantity: number; wastePct: number }>();
+  for (const item of items) {
+    deduped.set(item.raw_material_id, {
+      quantity: Number(item.quantity),
+      wastePct: Number(item.waste_pct || 0),
+    });
+  }
+  const rawMaterialIds: string[] = [];
+  const quantities: number[] = [];
+  const wastePcts: number[] = [];
+  for (const [rawMaterialId, vals] of deduped.entries()) {
+    rawMaterialIds.push(rawMaterialId);
+    quantities.push(vals.quantity);
+    wastePcts.push(vals.wastePct);
+  }
+  await client.query(
+    `INSERT INTO fs_recipe_items (recipe_id, raw_material_id, quantity, waste_pct)
+     SELECT $1, u.raw_material_id, u.quantity, u.waste_pct
+     FROM UNNEST($2::uuid[], $3::numeric[], $4::numeric[]) AS u(raw_material_id, quantity, waste_pct)
+     ON CONFLICT (recipe_id, raw_material_id)
+     DO UPDATE SET quantity = EXCLUDED.quantity, waste_pct = EXCLUDED.waste_pct`,
+    [recipeId, rawMaterialIds, quantities, wastePcts]
+  );
+}
+
+async function runWithOptionalClient<T>(
+  tenantSchema: string,
+  userId: string | null,
+  existingClient: PoolClient | undefined,
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  return existingClient ? fn(existingClient) : withTenantDb(tenantSchema, userId, fn);
+}
+
 /**
  * Abre una mesa o retorna el ticket abierto existente llamando al RPC `platform.rpc_fs_open_table`.
  */
@@ -250,13 +318,17 @@ export async function openTable(
   tableId: string,
   staffId: string | null,
   covers = 1,
-  notes: string | null = null
+  notes: string | null = null,
+  idempotencyKey: string | null = null,
+  existingClient?: PoolClient
 ) {
-  const res = await pool.query(
-    `SELECT platform.rpc_fs_open_table($1, $2, $3, $4, $5) as result`,
-    [tenantSchema, tableId, staffId, covers, notes]
-  );
-  return res.rows[0]?.result;
+  return runWithOptionalClient(tenantSchema, staffId, existingClient, async (client) => {
+    const res = await client.query(
+      `SELECT platform.rpc_fs_open_table($1, $2, $3, $4, $5, $6) as result`,
+      [tenantSchema, tableId, staffId, covers, notes, idempotencyKey]
+    );
+    return res.rows[0]?.result;
+  });
 }
 
 /**
@@ -268,11 +340,13 @@ export async function sendToKitchen(
   ticketId: string | null = null,
   prepNotes: Record<string, string> = {}
 ) {
-  const res = await pool.query(
-    `SELECT platform.rpc_fs_send_to_kitchen($1, $2, $3, $4::jsonb) as result`,
-    [tenantSchema, orderId, ticketId, JSON.stringify(prepNotes)]
-  );
-  return res.rows[0]?.result;
+  return withTenantDb(tenantSchema, null, async (client) => {
+    const res = await client.query(
+      `SELECT platform.rpc_fs_send_to_kitchen($1, $2, $3, $4::jsonb) as result`,
+      [tenantSchema, orderId, ticketId, JSON.stringify(prepNotes)]
+    );
+    return res.rows[0]?.result;
+  });
 }
 
 /**
@@ -284,33 +358,42 @@ export async function updateKitchenStatus(
   itemIds: string[] | null = null,
   action: 'READY_ITEM' | 'READY_ALL' | 'SERVED' | 'VOID' | 'RECALL' = 'READY_ALL'
 ) {
-  const res = await pool.query(
-    `SELECT platform.rpc_fs_kitchen_update($1, $2, $3, $4) as result`,
-    [tenantSchema, kitchenTicketId, itemIds, action]
-  );
-  return res.rows[0]?.result;
+  return withTenantDb(tenantSchema, null, async (client) => {
+    const res = await client.query(
+      `SELECT platform.rpc_fs_kitchen_update($1, $2, $3, $4) as result`,
+      [tenantSchema, kitchenTicketId, itemIds, action]
+    );
+    return res.rows[0]?.result;
+  });
 }
 
 /**
  * Cobra y liquida (total o parcialmente) la cuenta de una mesa llamando a `platform.rpc_fs_pay_table`.
  */
-export async function payTable(tenantSchema: string, payload: FsPayTableInput) {
-  const res = await pool.query(
-    `SELECT platform.rpc_fs_pay_table($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10) as result`,
-    [
-      tenantSchema,
-      payload.ticket_id,
-      payload.pay_mode,
-      JSON.stringify(payload.splits || []),
-      payload.tip_amount_primary || 0.0,
-      payload.payment_method || 'CASH',
-      payload.exchange_rate || 1.0,
-      payload.staff_id || null,
-      payload.reference_number || null,
-      Boolean(payload.mark_pending),
-    ]
-  );
-  return res.rows[0]?.result;
+export async function payTable(
+  tenantSchema: string,
+  payload: FsPayTableInput,
+  existingClient?: PoolClient
+) {
+  return runWithOptionalClient(tenantSchema, payload.staff_id || null, existingClient, async (client) => {
+    const res = await client.query(
+      `SELECT platform.rpc_fs_pay_table($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11) as result`,
+      [
+        tenantSchema,
+        payload.ticket_id,
+        payload.pay_mode,
+        JSON.stringify(payload.splits || []),
+        payload.tip_amount_primary || 0.0,
+        payload.payment_method || 'CASH',
+        payload.exchange_rate || 1.0,
+        payload.staff_id || null,
+        payload.reference_number || null,
+        Boolean(payload.mark_pending),
+        payload.idempotency_key || null,
+      ]
+    );
+    return res.rows[0]?.result;
+  });
 }
 
 /**
@@ -322,51 +405,69 @@ export async function validateTablePayment(
   paymentId: string,
   approve: boolean,
   staffId: string | null,
-  rejectionReason: string | null = null
+  rejectionReason: string | null = null,
+  existingClient?: PoolClient
 ) {
-  const res = await pool.query(
-    `SELECT platform.rpc_fs_validate_table_payment($1, $2, $3, $4, $5, $6) as result`,
-    [tenantSchema, ticketId, paymentId, approve, staffId, rejectionReason]
-  );
-  return res.rows[0]?.result;
+  return runWithOptionalClient(tenantSchema, staffId, existingClient, async (client) => {
+    const res = await client.query(
+      `SELECT platform.rpc_fs_validate_table_payment($1, $2, $3, $4, $5, $6) as result`,
+      [tenantSchema, ticketId, paymentId, approve, staffId, rejectionReason]
+    );
+    return res.rows[0]?.result;
+  });
 }
 
 /**
  * Traslada una comanda abierta de una mesa a otra mesa libre.
  */
-export async function moveTable(tenantSchema: string, fromTableId: string, toTableId: string) {
-  const res = await pool.query(
-    `SELECT platform.rpc_fs_move_table($1, $2, $3) as result`,
-    [tenantSchema, fromTableId, toTableId]
-  );
-  return res.rows[0]?.result;
+export async function moveTable(
+  tenantSchema: string,
+  fromTableId: string,
+  toTableId: string,
+  existingClient?: PoolClient
+) {
+  return runWithOptionalClient(tenantSchema, null, existingClient, async (client) => {
+    const res = await client.query(
+      `SELECT platform.rpc_fs_move_table($1, $2, $3) as result`,
+      [tenantSchema, fromTableId, toTableId]
+    );
+    return res.rows[0]?.result;
+  });
 }
 
 /**
  * Libera una mesa vacía que no tiene órdenes activas.
  */
-export async function releaseEmptyTable(tenantSchema: string, tableId: string) {
-  const res = await pool.query(
-    `SELECT platform.rpc_fs_release_empty_table($1, $2) as result`,
-    [tenantSchema, tableId]
-  );
-  return res.rows[0]?.result;
+export async function releaseEmptyTable(
+  tenantSchema: string,
+  tableId: string,
+  existingClient?: PoolClient
+) {
+  return runWithOptionalClient(tenantSchema, null, existingClient, async (client) => {
+    const res = await client.query(
+      `SELECT platform.rpc_fs_release_empty_table($1, $2) as result`,
+      [tenantSchema, tableId]
+    );
+    return res.rows[0]?.result;
+  });
 }
 
 /**
  * Marca o desmarca un producto como 86 (agotado hoy) llamando a `platform.rpc_fs_toggle_86`.
  */
 export async function toggleProduct86(tenantSchema: string, productId: string, is86 = true, storeId?: string | null) {
-  const res = storeId
-    ? await pool.query(
-        `SELECT platform.rpc_fs_toggle_86($1, $2, $3, $4) as result`,
-        [tenantSchema, productId, is86, storeId]
-      )
-    : await pool.query(
-        `SELECT platform.rpc_fs_toggle_86($1, $2, $3) as result`,
-        [tenantSchema, productId, is86]
-      );
-  return res.rows[0]?.result;
+  return withTenantDb(tenantSchema, null, async (client) => {
+    const res = storeId
+      ? await client.query(
+          `SELECT platform.rpc_fs_toggle_86($1, $2, $3, $4) as result`,
+          [tenantSchema, productId, is86, storeId]
+        )
+      : await client.query(
+          `SELECT platform.rpc_fs_toggle_86($1, $2, $3) as result`,
+          [tenantSchema, productId, is86]
+        );
+    return res.rows[0]?.result;
+  });
 }
 
 /**
@@ -376,10 +477,11 @@ export async function getDaily86Products(tenantSchema: string, storeId?: string 
   return withTenantDb(tenantSchema, null, async (client) => {
     const res = await client.query(
       `
-      SELECT product_id
-      FROM fs_daily_86
-      WHERE service_date = CURRENT_DATE AND is_86 = true
-        ${storeId ? 'AND store_id = $1' : ''}
+      SELECT d.product_id
+      FROM fs_daily_86 d
+      LEFT JOIN stores s ON s.id = d.store_id
+      WHERE d.service_date = platform.fn_store_local_date(s.timezone) AND d.is_86 = true
+        ${storeId ? 'AND d.store_id = $1' : ''}
     `,
       storeId ? [storeId] : []
     );
@@ -409,11 +511,15 @@ export async function getActiveKitchenTickets(tenantSchema: string, storeId?: st
         ) as table_label
       FROM fs_kitchen_tickets kt
       JOIN orders o ON o.id = kt.order_id
+      LEFT JOIN stores s ON s.id = kt.store_id
       LEFT JOIN fs_table_tickets tk ON tk.id = kt.ticket_id
       LEFT JOIN fs_tables t ON t.id = tk.table_id
       WHERE (${storeId ? 'kt.store_id = $1 AND ' : ''}(
         kt.status IN ('PENDING', 'FIRED', 'PREPARING', 'READY')
-         OR (kt.status = 'SERVED' AND kt.served_at >= CURRENT_DATE)
+         OR (
+           kt.status = 'SERVED'
+           AND kt.served_at >= (platform.fn_store_local_date(s.timezone)::timestamp AT TIME ZONE platform.fn_resolve_timezone(s.timezone))
+         )
       ))
       ORDER BY 
         CASE WHEN kt.status = 'SERVED' THEN 1 ELSE 0 END ASC,

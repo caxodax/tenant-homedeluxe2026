@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { withTenantDb } from '@/lib/db';
+import { extractIdempotencyKey } from '@/lib/idempotency';
 import {
   getRequestClientIp,
   mapAppointmentSqlError,
   resolvePublicAppointmentsTenant,
 } from '@/lib/plugins/appointments-server';
-import { normalizePhoneDigits } from '@/lib/plugins/appointments-booking';
-import { checkMemoryRateLimit } from '@/lib/rate-limit';
-import { broadcastTenantAppointmentEvent } from '@/lib/realtime/tenant-appointments-channel';
+import { createAppointmentIcsToken } from '@/lib/auth/session';
+import { checkRateLimit, rateLimitExceededResponse } from '@/lib/rate-limit';
+import { scheduleTenantAppointmentBroadcast } from '@/lib/realtime/server-broadcast';
 
 export const dynamic = 'force-dynamic';
 
@@ -22,6 +23,7 @@ const publicBookingSchema = z.object({
   customer_id_number: z.string().trim().min(5, 'Cédula válida obligatoria').max(40),
   customer_email: z.string().trim().email().optional().nullable().or(z.literal('')),
   answers_json: z.record(z.string(), z.unknown()).optional(),
+  idempotency_key: z.string().trim().uuid().optional().nullable(),
 });
 
 export async function POST(
@@ -36,16 +38,17 @@ export async function POST(
     }
 
     const ip = getRequestClientIp(req);
-    const rl = checkMemoryRateLimit(`appt_book:${apptCtx.slug}:${ip}`, 20, 60_000);
+    const rl = await checkRateLimit(`appt_book:${apptCtx.slug}:${ip}`, 20, 60_000);
     if (!rl.allowed) {
-      return NextResponse.json(
-        { error: 'Demasiadas solicitudes. Intenta nuevamente en un minuto.' },
-        { status: 429 }
-      );
+      return rateLimitExceededResponse(rl.resetAt, 'Demasiadas solicitudes. Intenta nuevamente en un minuto.');
     }
 
     const body = await req.json();
-    const parsed = publicBookingSchema.safeParse(body);
+    const headerKey = extractIdempotencyKey(body?.idempotency_key, req.headers);
+    const parsed = publicBookingSchema.safeParse({
+      ...body,
+      idempotency_key: headerKey ?? body?.idempotency_key,
+    });
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message || 'Datos inválidos' },
@@ -53,6 +56,7 @@ export async function POST(
       );
     }
     const d = parsed.data;
+    const idempKey = d.idempotency_key ?? headerKey ?? null;
 
     const result = await withTenantDb(apptCtx.dbSchemaName, null, async (client) => {
       const rpcRes = await client.query(
@@ -62,6 +66,7 @@ export async function POST(
           JSON.stringify({
             ...d,
             customer_email: d.customer_email || null,
+            idempotency_key: idempKey,
             source: 'PUBLIC_WEB',
           }),
         ]
@@ -69,25 +74,30 @@ export async function POST(
       return rpcRes.rows[0].res;
     });
 
+    const isIdempotent = Boolean(result.idempotent);
     const booking = result.booking;
-    const phone4 = normalizePhoneDigits(d.customer_phone).slice(-4);
+    const bookingCode = String(booking?.booking_code || '');
+    const icsToken = createAppointmentIcsToken(apptCtx.slug, bookingCode);
 
-    void broadcastTenantAppointmentEvent(apptCtx.slug, {
-      type: 'BOOKING_CREATED',
-      bookingId: booking?.id,
-      bookingCode: booking?.booking_code,
-      status: booking?.status,
-      storeId: booking?.store_id,
-    });
+    if (!isIdempotent) {
+      scheduleTenantAppointmentBroadcast(apptCtx.slug, {
+        type: 'BOOKING_CREATED',
+        bookingId: booking?.id,
+        bookingCode: booking?.booking_code,
+        status: booking?.status,
+        storeId: booking?.store_id,
+      });
+    }
 
     return NextResponse.json(
       {
         success: true,
+        idempotent: isIdempotent,
         booking,
         timezone: result.timezone,
-        ics_url: `/api/tenant/${apptCtx.slug}/appointments/ics/${encodeURIComponent(booking.booking_code)}?phone4=${phone4}`,
+        ics_url: `/api/tenant/${apptCtx.slug}/appointments/ics/${encodeURIComponent(bookingCode)}?token=${encodeURIComponent(icsToken)}`,
       },
-      { status: 201 }
+      { status: isIdempotent ? 200 : 201 }
     );
   } catch (err) {
     return mapAppointmentSqlError(err);

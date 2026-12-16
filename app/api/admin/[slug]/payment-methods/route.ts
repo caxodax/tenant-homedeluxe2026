@@ -1,12 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { pool, withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { withTenantDb } from '@/lib/db';
+import { assertGlobalStoreAccess, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { invalidateTenantCache } from '@/lib/tenant';
 import {
   fetchTenantPaymentMethods,
   normalizeMethodConfig,
   SYSTEM_PAYMENT_CODES,
   writeTenantAuditLog,
 } from '@/lib/payment-methods';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -106,22 +108,13 @@ async function upsertPaymentMethodConfig(
   );
 }
 
-async function getActivePluginIds(tenantId: string): Promise<string[]> {
-  const res = await pool.query(
-    `SELECT plugin_id FROM platform.tenant_plugins WHERE tenant_id = $1 AND is_active = true`,
-    [tenantId]
-  );
-  return res.rows.map((r: { plugin_id: string }) => r.plugin_id);
-}
-
 export async function GET(
   _request: NextRequest,
   { params }: { params: Promise<{ slug: string }> }
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug);
-    const activePlugins = await getActivePluginIds(tenant.id);
+    const { tenant, activePlugins } = await requireTenantStaffApi(slug);
 
     const methods = await withTenantDb(tenant.db_schema_name, null, async (client) => {
       return fetchTenantPaymentMethods(client, { activePlugins });
@@ -143,7 +136,9 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'settings');
+    const ctx = await requireTenantStaffApi(slug, 'settings');
+    assertGlobalStoreAccess(ctx, 'gestión de métodos de pago');
+    const { tenant, staff, activePlugins } = ctx;
     const body = await request.json();
     const parsed = createMethodSchema.safeParse(body);
 
@@ -159,10 +154,10 @@ export async function POST(
       return NextResponse.json({ error: 'Código de método inválido' }, { status: 400 });
     }
 
-    await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
+    const methods = await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
       const existing = await client.query(`SELECT code FROM payment_methods WHERE code = $1`, [d.code]);
       if ((existing.rowCount || 0) > 0) {
-        throw new Error(`El método con código "${d.code}" ya existe.`);
+        throw new TenantAuthError(`El método con código "${d.code}" ya existe.`, 409);
       }
 
       // Core Agnóstico: métodos propios creados desde el Core se almacenan con su divisa (plugin_id = NULL)
@@ -195,23 +190,18 @@ export async function POST(
         entityId: d.code,
         newData: { code: d.code, name: d.name, ...cfg },
       });
+
+      return fetchTenantPaymentMethods(client, { activePlugins });
     });
 
-    const activePlugins = await getActivePluginIds(tenant.id);
-    const methods = await withTenantDb(tenant.db_schema_name, null, async (client) =>
-      fetchTenantPaymentMethods(client, { activePlugins })
-    );
+    await invalidateTenantCache(slug, 'settings');
 
     return NextResponse.json({ success: true, methods }, { status: 201 });
   } catch (error: unknown) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error creating payment method:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error interno' },
-      { status: 400 }
-    );
+    return safeApiErrorResponse(error, 'Error creando método de pago', {
+      defaultStatus: 400,
+      logLabel: '[payment-methods POST]',
+    });
   }
 }
 
@@ -221,7 +211,9 @@ export async function PATCH(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'settings');
+    const ctx = await requireTenantStaffApi(slug, 'settings');
+    assertGlobalStoreAccess(ctx, 'gestión de métodos de pago');
+    const { tenant, staff, activePlugins } = ctx;
     const body = await request.json();
     const parsed = updateMethodSchema.safeParse(body);
 
@@ -234,13 +226,13 @@ export async function PATCH(
 
     const d = parsed.data;
 
-    await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
+    const methods = await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
       const currentRes = await client.query(
         `SELECT code, name, currency, is_active FROM payment_methods WHERE code = $1`,
         [d.code]
       );
       if ((currentRes.rowCount || 0) === 0) {
-        throw new Error(`Método de pago "${d.code}" no encontrado.`);
+        throw new TenantAuthError(`Método de pago "${d.code}" no encontrado.`, 404);
       }
       const prevRow = currentRes.rows[0];
 
@@ -288,23 +280,18 @@ export async function PATCH(
           ...nextCfg,
         },
       });
+
+      return fetchTenantPaymentMethods(client, { activePlugins });
     });
 
-    const activePlugins = await getActivePluginIds(tenant.id);
-    const methods = await withTenantDb(tenant.db_schema_name, null, async (client) =>
-      fetchTenantPaymentMethods(client, { activePlugins })
-    );
+    await invalidateTenantCache(slug, 'settings');
 
     return NextResponse.json({ success: true, methods });
   } catch (error: unknown) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error updating payment method:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error interno' },
-      { status: 400 }
-    );
+    return safeApiErrorResponse(error, 'Error actualizando método de pago', {
+      defaultStatus: 400,
+      logLabel: '[payment-methods PATCH]',
+    });
   }
 }
 
@@ -314,7 +301,9 @@ export async function DELETE(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'settings');
+    const ctx = await requireTenantStaffApi(slug, 'settings');
+    assertGlobalStoreAccess(ctx, 'gestión de métodos de pago');
+    const { tenant, staff, activePlugins } = ctx;
     const code = request.nextUrl.searchParams.get('code');
 
     if (!code) {
@@ -328,7 +317,7 @@ export async function DELETE(
       );
     }
 
-    await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
+    const methods = await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
       const usedRes = await client.query(
         `SELECT COUNT(*) AS cnt FROM payments WHERE method = $1`,
         [code]
@@ -361,22 +350,17 @@ export async function DELETE(
         entity: 'payment_method',
         entityId: code,
       });
+
+      return fetchTenantPaymentMethods(client, { activePlugins });
     });
 
-    const activePlugins = await getActivePluginIds(tenant.id);
-    const methods = await withTenantDb(tenant.db_schema_name, null, async (client) =>
-      fetchTenantPaymentMethods(client, { activePlugins })
-    );
+    await invalidateTenantCache(slug, 'settings');
 
     return NextResponse.json({ success: true, methods });
   } catch (error: unknown) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error deleting payment method:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error interno' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(error, 'Error eliminando método de pago', {
+      defaultStatus: 500,
+      logLabel: '[payment-methods DELETE]',
+    });
   }
 }

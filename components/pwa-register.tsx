@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { Download, X } from 'lucide-react';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -11,9 +12,11 @@ interface BeforeInstallPromptEvent extends Event {
 const DISMISS_KEY = 'marketos_pwa_prompt_dismissed';
 
 export function PwaRegister() {
+  const pathname = usePathname();
+  const isOperationalRoute = /^\/t\/[^/]+\/(admin|pos)(\/|$)/.test(pathname || '');
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
-  const [dismissed, setDismissed] = useState(true);
+  const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -38,18 +41,16 @@ export function PwaRegister() {
         });
     }
 
+    if (isOperationalRoute) return;
+
     const isStandalone =
       window.matchMedia?.('(display-mode: standalone)').matches ||
       (navigator as unknown as { standalone?: boolean }).standalone === true;
 
     if (isStandalone) return;
 
-    const alreadyDismissed = sessionStorage.getItem(DISMISS_KEY) === '1';
-    if (!alreadyDismissed) {
-      setDismissed(false);
-    }
-
     const handleBeforeInstall = (e: Event) => {
+      if (sessionStorage.getItem(DISMISS_KEY) === '1') return;
       e.preventDefault();
       setDeferredPrompt(e as BeforeInstallPromptEvent);
     };
@@ -66,7 +67,7 @@ export function PwaRegister() {
       window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
       window.removeEventListener('appinstalled', handleInstalled);
     };
-  }, []);
+  }, [isOperationalRoute]);
 
   const handleInstall = async () => {
     if (!deferredPrompt) return;
@@ -86,14 +87,14 @@ export function PwaRegister() {
     }
   };
 
-  if (!deferredPrompt || dismissed) return null;
+  if (isOperationalRoute || !deferredPrompt || dismissed) return null;
 
   return (
-    <div className="fixed bottom-4 left-4 z-40 max-w-[calc(100vw-2rem)] flex items-center gap-2 rounded-2xl bg-zinc-950/95 text-white border border-zinc-800 px-3.5 py-2.5 shadow-xl backdrop-blur">
+    <div className="fixed bottom-[calc(5.5rem+env(safe-area-inset-bottom))] sm:bottom-6 left-4 z-40 max-w-[calc(100vw-2rem)] flex items-center gap-1 rounded-2xl bg-zinc-950/95 text-white border border-zinc-800 pl-3.5 pr-1 py-1 shadow-xl backdrop-blur">
       <button
         type="button"
         onClick={handleInstall}
-        className="flex items-center gap-2 text-xs font-bold hover:text-lime-400 transition-colors"
+        className="flex items-center gap-2 min-h-11 text-xs font-bold hover:text-lime-400 transition-colors cursor-pointer"
       >
         <Download className="w-4 h-4 text-lime-400" />
         <span>Instalar App en Móvil</span>
@@ -102,9 +103,9 @@ export function PwaRegister() {
         type="button"
         onClick={handleDismiss}
         aria-label="Cerrar sugerencia de instalación"
-        className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors"
+        className="min-w-11 min-h-11 flex items-center justify-center rounded-xl text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors cursor-pointer"
       >
-        <X className="w-3.5 h-3.5" />
+        <X className="w-4 h-4" />
       </button>
     </div>
   );

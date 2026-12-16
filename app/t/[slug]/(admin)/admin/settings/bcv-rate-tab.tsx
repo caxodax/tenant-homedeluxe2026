@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { getErrorMessage } from '@/lib/utils';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -66,7 +67,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
   const [fiscalRif, setFiscalRif] = useState('');
   const [savingRif, setSavingRif] = useState(false);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetch(`/api/admin/${slug}/plugins/local-venezuela`);
@@ -88,11 +89,17 @@ export function BcvRateTab({ slug }: { slug: string }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [slug]);
 
   useEffect(() => {
-    loadData();
-  }, [slug]);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadData();
+    });
+    return () => {
+      active = false;
+    };
+  }, [loadData]);
 
   // Tasas en vivo
   const liveUsd = data?.liveBcv?.usdRate || 0;
@@ -168,8 +175,8 @@ export function BcvRateTab({ slug }: { slug: string }) {
       });
 
       await loadData();
-    } catch (err: any) {
-      toast.error(err.message || 'Error al guardar configuración');
+    } catch (err: unknown) {
+      toast.error(getErrorMessage(err, 'Error al guardar configuración'));
     } finally {
       setIsSaving(false);
     }
@@ -585,7 +592,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
                         value={customRateInput}
                         onChange={(e) => setCustomRateInput(e.target.value)}
                         placeholder={`Ej: ${liveUsd.toFixed(2)}`}
-                        className="pl-9 h-8 text-xs rounded-xl font-mono font-bold"
+                        className="pl-9 h-8 sm:text-xs rounded-xl font-mono font-bold"
                       />
                     </div>
                   </div>
@@ -634,7 +641,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
                     value={simTestAmount}
                     onChange={(e) => setSimTestAmount(e.target.value)}
                     placeholder="10.00"
-                    className="pl-8 h-12 text-sm rounded-xl font-mono font-bold"
+                    className="pl-8 h-12 rounded-xl font-mono font-bold"
                   />
                 </div>
               </div>
@@ -762,7 +769,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
                 placeholder="RIF: J-50123456-7"
                 value={fiscalRif}
                 onChange={(e) => setFiscalRif(e.target.value)}
-                className="h-8 text-xs font-mono uppercase rounded-lg"
+                className="h-8 sm:text-xs font-mono uppercase rounded-lg"
               />
               <Button
                 type="button"

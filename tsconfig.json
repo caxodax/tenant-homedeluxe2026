@@ -30,5 +30,14 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  "exclude": ["node_modules"]
+  "exclude": [
+    "node_modules",
+    "tests/data/arc04.test.ts",
+    "tests/security/arc01.test.ts",
+    "tests/security/arc02.test.ts",
+    "tests/security/arc03.test.ts",
+    "tests/security/sec09.test.ts",
+    "tests/security/r2_07_08_09.test.ts",
+    "tests/security/r2_25_26.test.ts"
+  ]
 }

@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
+import { extractIdempotencyKey } from '@/lib/idempotency';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -16,6 +24,7 @@ const registerAdvanceSchema = z.object({
   purpose: z.string().trim().min(3, 'Indique el propósito o motivo del anticipo (ej. compra de madera)'),
   link_option: z.enum(['LINK_EXISTING', 'UNLINKED']).default('UNLINKED'),
   bill_id: z.string().uuid().optional().nullable(),
+  idempotency_key: z.string().trim().uuid().optional().nullable(),
 }).refine(data => (data.amount_primary ?? data.amount_usd) !== undefined, {
   message: 'El monto del anticipo es requerido',
   path: ['amount_primary'],
@@ -27,10 +36,13 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
+    const { tenant } = ctx;
     const { searchParams } = new URL(request.url);
+    const scope = await resolveAccessibleStoreScope(ctx, searchParams.get('store_id'));
 
-    const supplierId = searchParams.get('supplier_id');
+    const rawSupplierId = searchParams.get('supplier_id');
+    const supplierId = rawSupplierId ? assertValidUuid(rawSupplierId, 'supplier_id') : null;
     const status = searchParams.get('status') || 'ALL';
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
@@ -38,6 +50,10 @@ export async function GET(
       const values: unknown[] = [];
       let paramIdx = 1;
 
+      if (scope.storeIds !== null) {
+        conditions.push(`pa.store_id = ANY($${paramIdx++}::uuid[])`);
+        values.push(scope.storeIds);
+      }
       if (supplierId) {
         conditions.push(`a.supplier_id = $${paramIdx++}`);
         values.push(supplierId);
@@ -111,11 +127,10 @@ export async function GET(
       });
     });
   } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    const message = err instanceof Error ? err.message : 'Error al listar anticipos';
-    return NextResponse.json({ error: message }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error al listar anticipos', {
+      defaultStatus: 500,
+      logLabel: '[cxp/advances GET]',
+    });
   }
 }
 
@@ -128,15 +143,45 @@ export async function POST(
     const ctx = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const { tenant, staff } = ctx;
     const staffProfileId = ctx.isSuperAdmin ? null : staff.id;
+    const scope = await resolveAccessibleStoreScope(ctx);
     const body = await request.json();
     const data = registerAdvanceSchema.parse(body);
     const amountPrimary = data.amount_primary ?? data.amount_usd ?? 0;
+    const idempotencyKey = extractIdempotencyKey(data.idempotency_key, request.headers) ?? null;
 
     return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      if (scope.storeIds !== null) {
+        const accScopeRes = await client.query<{ store_id: string | null }>(
+          `SELECT store_id FROM cxp_payment_accounts WHERE id = $1 LIMIT 1`,
+          [data.account_id]
+        );
+        if ((accScopeRes.rowCount || 0) === 0) {
+          throw new TenantAuthError('La cuenta de tesorería no existe', 404);
+        }
+        assertStoreInScope(scope, accScopeRes.rows[0].store_id, 'cuenta de pago', {
+          allowNullForGlobalOnly: true,
+        });
+        if (data.bill_id) {
+          const billScopeRes = await client.query<{ store_id: string | null }>(
+            `SELECT gr.store_id
+             FROM cxp_bills b
+             LEFT JOIN cxp_goods_receipts gr ON gr.id = b.goods_receipt_id
+             WHERE b.id = $1 LIMIT 1`,
+            [data.bill_id]
+          );
+          if ((billScopeRes.rowCount || 0) === 0) {
+            throw new TenantAuthError('Factura CxP vinculada no encontrada', 404);
+          }
+          assertStoreInScope(scope, billScopeRes.rows[0].store_id, 'factura CxP', {
+            allowNullForGlobalOnly: true,
+          });
+        }
+      }
       const res = await client.query(
         `SELECT platform.rpc_cxp_register_advance(
           $1::text, $2::uuid, $3::numeric, $4::uuid, $5::text,
-          $6::numeric, $7::text, $8::uuid, $9::text, $10::uuid, $11::jsonb
+          $6::numeric, $7::text, $8::uuid, $9::text, $10::uuid, $11::jsonb,
+          $12::text, $13::numeric
         ) AS result;`,
         [
           tenant.db_schema_name,
@@ -150,12 +195,14 @@ export async function POST(
           data.link_option,
           data.bill_id || null,
           null,
+          idempotencyKey,
+          data.original_amount ?? null,
         ]
       );
 
       const result = res.rows[0]?.result;
       if (!result?.success) {
-        throw new Error(result?.message || 'Error al registrar anticipo');
+        throw new TenantAuthError(result?.message || 'Error al registrar anticipo', 400);
       }
 
       return NextResponse.json({
@@ -164,10 +211,9 @@ export async function POST(
       }, { status: 201 });
     });
   } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    const message = err instanceof Error ? err.message : 'Error al registrar anticipo';
-    return NextResponse.json({ error: message }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error al registrar anticipo', {
+      defaultStatus: 500,
+      logLabel: '[cxp/advances POST]',
+    });
   }
 }

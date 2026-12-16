@@ -1,6 +1,8 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { getErrorMessage } from '@/lib/utils';
+import { createDebouncedInvoker } from '@/lib/plugins/food-service-shared';
 import {
   Bike,
   Clock,
@@ -39,48 +41,93 @@ export function DispatchBoard({
   slug,
   storeName = 'MarketOS Store',
   currencySymbol = '$',
-  secondaryCurrencySymbol = 'Bs.',
+  secondaryCurrencySymbol = '',
 }: DispatchBoardProps) {
   const [dispatches, setDispatches] = useState<DispatchRoute[]>([]);
   const [drivers, setDrivers] = useState<DeliveryDriver[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [assigningId, setAssigningId] = useState<string | null>(null);
   const [selectedDriverId, setSelectedDriverId] = useState<string>('');
   const [failingId, setFailingId] = useState<string | null>(null);
   const [failureReason, setFailureReason] = useState<string>('');
   const [actionLoading, setActionLoading] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [mobileCol, setMobileCol] = useState<'PENDING' | 'ASSIGNED' | 'EN_ROUTE' | 'COMPLETED'>('PENDING');
+  const abortRef = useRef<AbortController | null>(null);
 
   // Fetch active dispatches & drivers
-  const fetchData = async () => {
-    try {
-      setLoading(true);
-      const [dispRes, drivRes] = await Promise.all([
-        fetch(`/api/tenant/${slug}/delivery/dispatches?limit=150`),
-        fetch(`/api/tenant/${slug}/delivery/drivers`),
-      ]);
-      const dispData = await dispRes.json();
-      const drivData = await drivRes.json();
+  const fetchData = useCallback(
+    async (silent = false) => {
+      const isSilent = silent === true;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      if (!isSilent) setRefreshing(true);
+      try {
+        const [dispRes, drivRes] = await Promise.all([
+          fetch(`/api/tenant/${slug}/delivery/dispatches?limit=150`, { signal: controller.signal }),
+          fetch(`/api/tenant/${slug}/delivery/drivers`, { signal: controller.signal }),
+        ]);
+        const dispData = await dispRes.json();
+        const drivData = await drivRes.json();
+        if (controller.signal.aborted) return;
 
-      if (dispData.success) setDispatches(dispData.dispatches || []);
-      if (drivData.success) setDrivers((drivData.drivers || []).filter((d: DeliveryDriver) => d.is_active));
-    } catch (err) {
-      console.error(err);
-      toast.error('Error al actualizar el tablero de despacho');
-    } finally {
-      setLoading(false);
-    }
-  };
+        if (dispData.success) setDispatches(dispData.dispatches || []);
+        if (drivData.success) setDrivers((drivData.drivers || []).filter((d: DeliveryDriver) => d.is_active));
+        setNowMs(Date.now());
+      } catch (err) {
+        if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) {
+          return;
+        }
+        console.error(err);
+        toast.error('Error al actualizar el tablero de despacho');
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [slug]
+  );
+
+  const fetchDataRef = useRef(fetchData);
+  useEffect(() => {
+    fetchDataRef.current = fetchData;
+  }, [fetchData]);
 
   useEffect(() => {
-    fetchData();
-    const handleRealtime = () => {
-      if (document.visibilityState === 'visible') fetchData();
+    const initTimer = window.setTimeout(() => {
+      void fetchDataRef.current(false);
+    }, 0);
+
+    const debouncedRefresh = createDebouncedInvoker(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchDataRef.current(true);
+      }
+    }, 350);
+
+    const handleRealtime = (ev: Event) => {
+      const custom = ev as CustomEvent<{ slug?: string }>;
+      if (custom.detail?.slug && custom.detail.slug !== slug) return;
+      debouncedRefresh.trigger();
     };
     window.addEventListener('marketos:order-realtime', handleRealtime);
     const interval = setInterval(() => {
-      if (document.visibilityState === 'visible') fetchData();
+      if (
+        document.visibilityState === 'visible' &&
+        window.__marketosRealtimeStatus?.[slug] !== 'SUBSCRIBED'
+      ) {
+        void fetchDataRef.current(true);
+      } else {
+        setNowMs(Date.now());
+      }
     }, 60000);
     return () => {
+      window.clearTimeout(initTimer);
+      debouncedRefresh.cancel();
+      abortRef.current?.abort();
       window.removeEventListener('marketos:order-realtime', handleRealtime);
       clearInterval(interval);
     };
@@ -108,10 +155,10 @@ export function DispatchBoard({
       toast.success('Repartidor asignado con éxito');
       setAssigningId(null);
       setSelectedDriverId('');
-      fetchData();
-    } catch (err: any) {
+      void fetchData(true);
+    } catch (err: unknown) {
       console.error(err);
-      toast.error(err.message || 'Error al asignar');
+      toast.error(getErrorMessage(err, 'Error al asignar'));
     } finally {
       setActionLoading(false);
     }
@@ -141,10 +188,10 @@ export function DispatchBoard({
         toast.success(`Estado actualizado a: ${newStatus}`);
       }
 
-      fetchData();
-    } catch (err: any) {
+      void fetchData(true);
+    } catch (err: unknown) {
       console.error(err);
-      toast.error(err.message || 'Error en la transición de estado');
+      toast.error(getErrorMessage(err, 'Error en la transición de estado'));
     } finally {
       setActionLoading(false);
     }
@@ -158,7 +205,7 @@ export function DispatchBoard({
 
   // Helper para tiempo transcurrido
   const getElapsedTime = (dateStr: string) => {
-    const diff = Math.floor((Date.now() - new Date(dateStr).getTime()) / 60000);
+    const diff = Math.max(0, Math.floor((nowMs - new Date(dateStr).getTime()) / 60000));
     if (diff < 1) return 'Hace un momento';
     if (diff < 60) return `Hace ${diff} min`;
     const hours = Math.floor(diff / 60);
@@ -251,7 +298,7 @@ export function DispatchBoard({
               href={whatsappUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px] shadow-xs"
+              className="inline-flex items-center gap-1 min-h-11 sm:min-h-0 px-2.5 sm:px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-[10px] shadow-xs"
               title="Enviar Comanda por WhatsApp"
             >
               <MessageCircle className="w-3 h-3" />
@@ -287,7 +334,7 @@ export function DispatchBoard({
                 setAssigningId(dispatch.id);
                 setSelectedDriverId('');
               }}
-              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-colors shadow-xs"
+              className="w-full flex items-center justify-center gap-1.5 min-h-11 sm:min-h-9 py-2 sm:py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-colors shadow-xs"
             >
               <Bike className="w-3.5 h-3.5" />
               Asignar Chofer
@@ -298,7 +345,7 @@ export function DispatchBoard({
             <button
               onClick={() => handleUpdateStatus(dispatch.id, 'EN_ROUTE')}
               disabled={actionLoading}
-              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs transition-colors shadow-xs disabled:opacity-50"
+              className="w-full flex items-center justify-center gap-1.5 min-h-11 sm:min-h-9 py-2 sm:py-1.5 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs transition-colors shadow-xs disabled:opacity-50"
             >
               <Send className="w-3.5 h-3.5" />
               Iniciar Ruta (En Camino)
@@ -311,7 +358,7 @@ export function DispatchBoard({
                 <button
                   onClick={() => handleUpdateStatus(dispatch.id, 'ARRIVED')}
                   disabled={actionLoading}
-                  className="flex-1 py-1.5 px-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-[11px] transition-colors shadow-xs"
+                  className="flex-1 min-h-11 sm:min-h-9 py-2 sm:py-1.5 px-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs sm:text-[11px] transition-colors shadow-xs"
                 >
                   Llegó
                 </button>
@@ -319,7 +366,7 @@ export function DispatchBoard({
               <button
                 onClick={() => handleUpdateStatus(dispatch.id, 'COMPLETED')}
                 disabled={actionLoading}
-                className="flex-1 py-1.5 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition-colors shadow-xs"
+                className="flex-1 min-h-11 sm:min-h-9 py-2 sm:py-1.5 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-[11px] transition-colors shadow-xs"
               >
                 Completar
               </button>
@@ -329,7 +376,7 @@ export function DispatchBoard({
                   setFailureReason('');
                 }}
                 disabled={actionLoading}
-                className="py-1.5 px-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 hover:bg-rose-100 font-bold text-[11px] transition-colors"
+                className="min-h-11 sm:min-h-9 py-2 sm:py-1.5 px-3 sm:px-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 hover:bg-rose-100 font-bold text-xs sm:text-[11px] transition-colors"
                 title="Marcar fallido"
               >
                 Fallido
@@ -362,19 +409,47 @@ export function DispatchBoard({
           </p>
         </div>
         <button
-          onClick={fetchData}
-          disabled={loading}
-          className="flex items-center gap-2 px-3 py-2 rounded-xl bg-stone-100 dark:bg-zinc-800 text-stone-700 dark:text-zinc-300 hover:bg-stone-200 text-xs font-semibold transition-colors"
+          onClick={() => void fetchData(false)}
+          disabled={refreshing || loading}
+          className="flex items-center gap-2 min-h-11 sm:min-h-9 px-3 py-2 rounded-xl bg-stone-100 dark:bg-zinc-800 text-stone-700 dark:text-zinc-300 hover:bg-stone-200 text-xs font-semibold transition-colors"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${refreshing || loading ? 'animate-spin' : ''}`} />
           Actualizar Tablero
         </button>
+      </div>
+
+      {/* Selector móvil por columna para evitar columnas apiladas infinitas en 375px */}
+      <div className="grid grid-cols-2 gap-2 md:hidden" role="tablist" aria-label="Columnas de despacho">
+        {([
+          { id: 'PENDING', label: 'Pendientes', count: pendingDispatches.length },
+          { id: 'ASSIGNED', label: 'Asignados', count: assignedDispatches.length },
+          { id: 'EN_ROUTE', label: 'En Ruta', count: enRouteDispatches.length },
+          { id: 'COMPLETED', label: 'Entregados', count: completedToday.length },
+        ] as const).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={mobileCol === tab.id}
+            onClick={() => setMobileCol(tab.id)}
+            className={`min-h-11 px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between transition ${
+              mobileCol === tab.id
+                ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                : 'bg-white dark:bg-[#141416] text-stone-700 dark:text-zinc-300 border-stone-200 dark:border-zinc-800'
+            }`}
+          >
+            <span className="truncate">{tab.label}</span>
+            <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${mobileCol === tab.id ? 'bg-white/20 text-white' : 'bg-stone-100 dark:bg-zinc-800'}`}>
+              {tab.count}
+            </span>
+          </button>
+        ))}
       </div>
 
       {/* Columnas Kanban */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Columna 1: PENDIENTES */}
-        <div className="bg-stone-100/60 dark:bg-zinc-900/40 p-3.5 rounded-2xl border border-stone-200/70 dark:border-zinc-800 flex flex-col min-h-[500px]">
+        <div className={`${mobileCol === 'PENDING' ? 'flex' : 'hidden'} md:flex bg-stone-100/60 dark:bg-zinc-900/40 p-3.5 rounded-2xl border border-stone-200/70 dark:border-zinc-800 flex-col md:min-h-[500px]`}>
           <div className="flex items-center justify-between mb-3 px-1">
             <span className="font-extrabold text-xs text-stone-700 dark:text-zinc-300 flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
@@ -396,7 +471,7 @@ export function DispatchBoard({
         </div>
 
         {/* Columna 2: ASIGNADOS */}
-        <div className="bg-stone-100/60 dark:bg-zinc-900/40 p-3.5 rounded-2xl border border-stone-200/70 dark:border-zinc-800 flex flex-col min-h-[500px]">
+        <div className={`${mobileCol === 'ASSIGNED' ? 'flex' : 'hidden'} md:flex bg-stone-100/60 dark:bg-zinc-900/40 p-3.5 rounded-2xl border border-stone-200/70 dark:border-zinc-800 flex-col md:min-h-[500px]`}>
           <div className="flex items-center justify-between mb-3 px-1">
             <span className="font-extrabold text-xs text-stone-700 dark:text-zinc-300 flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-blue-500" />
@@ -418,7 +493,7 @@ export function DispatchBoard({
         </div>
 
         {/* Columna 3: EN RUTA */}
-        <div className="bg-stone-100/60 dark:bg-zinc-900/40 p-3.5 rounded-2xl border border-stone-200/70 dark:border-zinc-800 flex flex-col min-h-[500px]">
+        <div className={`${mobileCol === 'EN_ROUTE' ? 'flex' : 'hidden'} md:flex bg-stone-100/60 dark:bg-zinc-900/40 p-3.5 rounded-2xl border border-stone-200/70 dark:border-zinc-800 flex-col md:min-h-[500px]`}>
           <div className="flex items-center justify-between mb-3 px-1">
             <span className="font-extrabold text-xs text-stone-700 dark:text-zinc-300 flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-indigo-500" />
@@ -440,7 +515,7 @@ export function DispatchBoard({
         </div>
 
         {/* Columna 4: COMPLETADOS HOY */}
-        <div className="bg-stone-100/60 dark:bg-zinc-900/40 p-3.5 rounded-2xl border border-stone-200/70 dark:border-zinc-800 flex flex-col min-h-[500px]">
+        <div className={`${mobileCol === 'COMPLETED' ? 'flex' : 'hidden'} md:flex bg-stone-100/60 dark:bg-zinc-900/40 p-3.5 rounded-2xl border border-stone-200/70 dark:border-zinc-800 flex-col md:min-h-[500px]`}>
           <div className="flex items-center justify-between mb-3 px-1">
             <span className="font-extrabold text-xs text-stone-700 dark:text-zinc-300 flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
@@ -477,7 +552,8 @@ export function DispatchBoard({
             </h3>
             <button
               onClick={() => setAssigningId(null)}
-              className="p-1 rounded-lg text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
+              aria-label="Cerrar asignación de repartidor"
+              className="min-w-11 min-h-11 sm:min-w-8 sm:min-h-8 inline-flex items-center justify-center rounded-lg text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
             >
               <X className="w-4 h-4" />
             </button>
@@ -490,7 +566,7 @@ export function DispatchBoard({
             <select
               value={selectedDriverId}
               onChange={(e) => setSelectedDriverId(e.target.value)}
-              className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 text-stone-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+              className="w-full px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 text-stone-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
             >
               <option value="">-- Seleccionar repartidor --</option>
               {drivers.map((d) => (
@@ -511,7 +587,7 @@ export function DispatchBoard({
             <button
               type="button"
               onClick={() => setAssigningId(null)}
-              className="px-4 py-2 rounded-xl text-xs font-semibold text-stone-600 dark:text-zinc-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
+              className="min-h-11 sm:min-h-9 px-4 py-2 rounded-xl text-xs font-semibold text-stone-600 dark:text-zinc-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
             >
               Cancelar
             </button>
@@ -519,7 +595,7 @@ export function DispatchBoard({
               type="button"
               disabled={actionLoading || !selectedDriverId || !assigningId}
               onClick={() => assigningId && handleAssignDriver(assigningId)}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs shadow-xs disabled:opacity-50"
+              className="flex items-center gap-2 min-h-11 sm:min-h-9 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs shadow-xs disabled:opacity-50"
             >
               {actionLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
               Confirmar Asignación
@@ -543,7 +619,8 @@ export function DispatchBoard({
             </h3>
             <button
               onClick={() => setFailingId(null)}
-              className="p-1 rounded-lg text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
+              aria-label="Cerrar modal de fallo"
+              className="min-w-11 min-h-11 sm:min-w-8 sm:min-h-8 inline-flex items-center justify-center rounded-lg text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200"
             >
               <X className="w-4 h-4" />
             </button>
@@ -559,7 +636,7 @@ export function DispatchBoard({
               value={failureReason}
               onChange={(e) => setFailureReason(e.target.value)}
               placeholder="Ej. El cliente no atendió las llamadas en la dirección de entrega."
-              className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 text-stone-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              className="w-full px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 text-stone-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
             />
           </div>
 
@@ -567,7 +644,7 @@ export function DispatchBoard({
             <button
               type="button"
               onClick={() => setFailingId(null)}
-              className="px-4 py-2 rounded-xl text-xs font-semibold text-stone-600 dark:text-zinc-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
+              className="min-h-11 sm:min-h-9 px-4 py-2 rounded-xl text-xs font-semibold text-stone-600 dark:text-zinc-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
             >
               Cancelar
             </button>
@@ -575,7 +652,7 @@ export function DispatchBoard({
               type="button"
               disabled={actionLoading || !failureReason.trim() || !failingId}
               onClick={() => failingId && handleUpdateStatus(failingId, 'FAILED', failureReason.trim())}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs shadow-xs disabled:opacity-50"
+              className="flex items-center gap-2 min-h-11 sm:min-h-9 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs shadow-xs disabled:opacity-50"
             >
               {actionLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
               Registrar Fallido

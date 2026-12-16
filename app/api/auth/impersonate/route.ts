@@ -1,17 +1,50 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { pool, withTenantDb } from '@/lib/db';
+import { pool } from '@/lib/db';
 import {
   createSignedSessionToken,
   LOGOUT_FLAG_COOKIE,
   STAFF_SESSION_COOKIE,
   verifyImpersonationToken,
 } from '@/lib/auth/session';
+import { isAllowedSuperAdminEmail } from '@/lib/auth/tenant-guard';
+import { getTrustedClientIp } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(request: NextRequest) {
+export async function GET() {
+  return NextResponse.json(
+    { error: 'Method Not Allowed. Usa POST para canjear el token de impersonación.' },
+    { status: 405, headers: { Allow: 'POST' } }
+  );
+}
+
+async function extractImpersonationToken(request: NextRequest): Promise<string | null> {
+  const ctype = (request.headers.get('content-type') || '').toLowerCase();
+  if (ctype.includes('application/json')) {
+    const body = (await request.json().catch(() => null)) as { token?: unknown } | null;
+    return typeof body?.token === 'string' ? body.token : null;
+  }
+  if (ctype.includes('application/x-www-form-urlencoded') || ctype.includes('multipart/form-data')) {
+    const fd = await request.formData().catch(() => null);
+    const val = fd?.get('token');
+    return typeof val === 'string' ? val : null;
+  }
+  const raw = await request.text().catch(() => '');
+  if (!raw) return null;
   try {
-    const token = request.nextUrl.searchParams.get('token');
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    if (typeof parsed?.token === 'string') return parsed.token;
+  } catch {
+    const params = new URLSearchParams(raw);
+    const t = params.get('token');
+    if (t) return t;
+  }
+  return null;
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const token = await extractImpersonationToken(request);
     if (!token) {
       return NextResponse.json({ error: 'Token de impersonación requerido' }, { status: 400 });
     }
@@ -33,91 +66,50 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // S-05: Protección anti-replay de un solo uso mediante jti en bitácora global
-    const replayRes = await pool.query(
-      `SELECT 1
-       FROM platform.global_audit_logs
-       WHERE action = 'IMPERSONATE_TENANT' AND details->>'jti' = $1
-       LIMIT 1`,
-      [payload.jti]
-    );
-    if ((replayRes.rowCount || 0) > 0) {
-      return NextResponse.json(
-        { error: 'Este enlace de impersonación ya fue utilizado.' },
-        { status: 401 }
-      );
+    if (!isAllowedSuperAdminEmail(payload.admin_email)) {
+      return NextResponse.json({ error: 'Super Admin no autorizado para impersonar' }, { status: 403 });
     }
 
-    // 1. Verificar que el Super Admin firmante sigue activo
-    const adminRes = await pool.query(
-      `SELECT id, email, full_name
-       FROM platform.super_admins
-       WHERE id = $1 AND is_active = true
-       LIMIT 1`,
-      [payload.admin_id]
-    );
-    if ((adminRes.rowCount || 0) === 0) {
-      return NextResponse.json({ error: 'Super Admin no autorizado o inactivo' }, { status: 403 });
-    }
-    const admin = adminRes.rows[0];
-
-    // 2. Obtener el comercio activo/trial
-    const tenantRes = await pool.query(
-      `SELECT id, slug, db_schema_name, status
-       FROM platform.tenants
-       WHERE slug = $1 AND status IN ('active', 'trial')
-       LIMIT 1`,
-      [tenantSlug]
-    );
-    if ((tenantRes.rowCount || 0) === 0) {
-      return NextResponse.json({ error: 'Comercio no encontrado o inactivo' }, { status: 404 });
-    }
-    const tenant = tenantRes.rows[0];
-
-    // 3. Buscar el propietario activo dentro del esquema aislado del comercio
-    const owner = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const oRes = await client.query(
-        `SELECT id, email, full_name, role
-         FROM staff_profiles
-         WHERE role = 'OWNER' AND is_active = true
-         ORDER BY created_at ASC
-         LIMIT 1`
-      );
-      return oRes.rows[0] ?? null;
-    });
-
-    if (!owner) {
-      return NextResponse.json(
-        { error: 'No se encontró un propietario activo en el comercio' },
-        { status: 404 }
-      );
-    }
-
-    // 4. Registrar redención única (jti) en bitácora global de auditoría
-    const ipAddress =
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-      request.headers.get('x-real-ip') ||
-      null;
-
-    await pool.query(
-      `INSERT INTO platform.global_audit_logs
-         (actor_type, actor_id, actor_label, action, target_tenant_id, details, ip_address)
-       VALUES ('SUPER_ADMIN', $1, $2, 'IMPERSONATE_TENANT', $3, $4::jsonb, $5)`,
+    // SEC-08 / R4-02: Validación y redención atómica vía RPC SECURITY DEFINER en platform
+    const ipAddress = getTrustedClientIp(request.headers);
+    type RedeemResult = {
+      ok?: boolean;
+      status?: number;
+      error?: string;
+      admin?: { id: string; email: string; full_name: string; token_version: number };
+      tenant?: { id: string; slug: string; db_schema_name: string; status: string };
+      owner?: { id: string; email: string; full_name: string; role: string; token_version: number };
+    };
+    const rpcRes = await pool.query<{ res: RedeemResult }>(
+      `SELECT platform.rpc_redeem_impersonation($1::uuid, $2, $3, $4) AS res`,
       [
-        admin.id,
-        admin.email,
-        tenant.id,
-        JSON.stringify({
-          jti: payload.jti,
-          tenant_slug: tenant.slug,
-          impersonated_email: owner.email,
-          impersonated_staff_id: owner.id,
-        }),
-        ipAddress,
+        payload.admin_id,
+        tenantSlug,
+        payload.jti,
+        ipAddress === 'unknown' ? null : ipAddress,
       ]
     );
+    const redeem = rpcRes.rows[0]?.res;
+    if (!redeem?.ok || !redeem.admin || !redeem.tenant || !redeem.owner) {
+      return NextResponse.json(
+        { error: redeem?.error || 'No se pudo procesar impersonación' },
+        { status: Number(redeem?.status || 403) }
+      );
+    }
 
-    // 5. Emitir cookie de sesión firmada del comercio (TTL 4h) y redirigir sin filtrar Referer
+    const { admin, tenant, owner } = redeem;
+    if (!isAllowedSuperAdminEmail(admin.email)) {
+      return NextResponse.json({ error: 'Super Admin no autorizado para impersonar' }, { status: 403 });
+    }
+
+    const adminTokenVersion =
+      typeof payload.admin_ver === 'number' && payload.admin_ver >= 1
+        ? payload.admin_ver
+        : typeof admin.token_version === 'number' && admin.token_version >= 1
+          ? admin.token_version
+          : 1;
+
+    // 5. Emitir cookie de sesión firmada del comercio conservando impersonatedBy + token_version (TTL 4h)
     const sessionToken = createSignedSessionToken(
       {
         kind: 'tenant_staff',
@@ -127,11 +119,20 @@ export async function GET(request: NextRequest) {
         role: owner.role,
         email: owner.email,
         fullName: owner.full_name,
+        ver: Number(owner.token_version ?? 1),
+        jti: payload.jti,
+        impersonatedBy: {
+          adminId: admin.id,
+          adminEmail: admin.email,
+          adminVer: adminTokenVersion,
+        },
       },
       60 * 60 * 4
     );
 
-    const response = NextResponse.redirect(new URL(`/t/${tenant.slug}/admin`, request.url));
+    const response = NextResponse.redirect(new URL(`/t/${tenant.slug}/admin`, request.url), {
+      status: 303,
+    });
     response.headers.set('Referrer-Policy', 'no-referrer');
     response.headers.set('Cache-Control', 'private, no-store');
     response.cookies.set(STAFF_SESSION_COOKIE, sessionToken, {
@@ -142,6 +143,11 @@ export async function GET(request: NextRequest) {
       maxAge: 60 * 60 * 4,
     });
     response.cookies.delete(LOGOUT_FLAG_COOKIE);
+    for (const c of request.cookies.getAll()) {
+      if (c.name.startsWith('sb-')) {
+        response.cookies.delete(c.name);
+      }
+    }
     return response;
   } catch (error) {
     console.error('Impersonate error:', error);

@@ -1,15 +1,25 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useState } from 'react';
-import { useParams } from 'next/navigation';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { useParams, useSearchParams } from 'next/navigation';
+import {
+  parseEnumParam,
+  parsePositiveIntParam,
+  useUrlQuerySync,
+} from '@/lib/ui/use-url-query-state';
+import {
+  parseSortParam,
+  toggleSort,
+  type SortState,
+} from '@/lib/ui/table-helpers';
 import {
   FileCheck2, FileText, FileWarning, Plus, Receipt,
   Search, Settings2, Truck,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { DEFAULT_BILLING_POLICY, type TenantBillingPolicy } from '@/lib/fiscal/types';
-import { BillingTables } from './billing-tables';
+import { BillingTables, type DocSortKey } from './billing-tables';
 
 const BillingIssueModal = dynamic(() => import('./billing-issue-modal').then((m) => m.BillingIssueModal));
 const BillingCreditVoidModal = dynamic(() => import('./billing-credit-void-modal').then((m) => m.BillingCreditVoidModal));
@@ -20,12 +30,15 @@ const WaybillIssueModal = dynamic(() => import('@/components/fiscal/waybill-issu
 
 type TabKey = 'DOCUMENTS' | 'WITHHOLDINGS' | 'WAYBILLS' | 'SETTINGS';
 
-export default function AdminBillingPage() {
+function AdminBillingPageInner() {
   const { slug } = useParams<{ slug: string }>();
-  const [tab, setTab] = useState<TabKey>('DOCUMENTS');
+  const searchParams = useSearchParams();
+  const initialQ = searchParams.get('q') ?? '';
+  const [tab, setTab] = useState<TabKey>(() =>
+    parseEnumParam(searchParams.get('tab'), ['DOCUMENTS', 'WITHHOLDINGS', 'WAYBILLS', 'SETTINGS'] as const, 'DOCUMENTS')
+  );
   const [summary, setSummary] = useState<Record<string, unknown>>({});
   const [docs, setDocs] = useState<Array<Record<string, unknown>>>([]);
-  const [nextCursor, setNextCursor] = useState<{ createdAt: string; id: string } | null>(null);
   const [vouchers, setVouchers] = useState<Array<Record<string, unknown>>>([]);
   const [waybills, setWaybills] = useState<Array<Record<string, unknown>>>([]);
   const [stores, setStores] = useState<Array<Record<string, unknown>>>([]);
@@ -33,8 +46,27 @@ export default function AdminBillingPage() {
   const [taxRates, setTaxRates] = useState<Array<Record<string, unknown>>>([]);
   const [billingPolicy, setBillingPolicy] = useState<TenantBillingPolicy>(DEFAULT_BILLING_POLICY);
   const [concepts, setConcepts] = useState<Array<{ id: string; code: string; name: string; tax_category: string; rate_percent: string | number }>>([]);
-  const [docTypeFilter, setDocTypeFilter] = useState('ALL');
-  const [search, setSearch] = useState('');
+  const [docTypeFilter, setDocTypeFilter] = useState<string>(() =>
+    parseEnumParam(
+      searchParams.get('type'),
+      ['ALL', 'INVOICE', 'DELIVERY_NOTE', 'CREDIT_NOTE', 'DEBIT_NOTE'] as const,
+      'ALL'
+    )
+  );
+  const [search, setSearch] = useState(initialQ);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialQ.trim());
+  const [loadingDocs, setLoadingDocs] = useState(true);
+  const [page, setPage] = useState(() => parsePositiveIntParam(searchParams.get('page'), 1));
+  const [pageSize, setPageSize] = useState(25);
+  const [pagination, setPagination] = useState({ total: 0, totalPages: 1 });
+  const [docSort, setDocSort] = useState<SortState<DocSortKey>>(() =>
+    parseSortParam(
+      searchParams.get('sort_by'),
+      searchParams.get('sort_dir'),
+      ['document', 'party', 'date', 'total', 'status'] as const
+    )
+  );
+  const docsAbortRef = useRef<AbortController | null>(null);
 
   const [issueOpen, setIssueOpen] = useState(false);
   const [whtOpen, setWhtOpen] = useState(false);
@@ -42,24 +74,38 @@ export default function AdminBillingPage() {
   const [adjustTarget, setAdjustTarget] = useState<{ doc: Record<string, unknown>; mode: 'VOID' | 'CREDIT_NOTE' | 'DEBIT_NOTE' } | null>(null);
   const [printTarget, setPrintTarget] = useState<{ kind: 'DOCUMENT' | 'WITHHOLDING' | 'WAYBILL'; id: string } | null>(null);
 
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (trimmed === debouncedSearch) return;
+    const t = window.setTimeout(() => {
+      setDebouncedSearch(trimmed);
+      setPage((prev) => (prev === 1 ? prev : 1));
+    }, 300);
+    return () => window.clearTimeout(t);
+  }, [search, debouncedSearch]);
+
+  useUrlQuerySync(
+    {
+      tab,
+      type: docTypeFilter,
+      q: debouncedSearch,
+      page,
+      sort_by: docSort?.key ?? '',
+      sort_dir: docSort?.dir ?? '',
+    },
+    { tab: 'DOCUMENTS', type: 'ALL', q: '', page: 1, sort_by: '', sort_dir: '' }
+  );
+
   const refreshSummary = useCallback(async () => {
     const sumR = await fetch(`/api/tenant/${slug}/fiscal/documents?summary=1`, { cache: 'no-store' }).then((r) => r.json());
     if (sumR.success) setSummary(sumR.summary || {});
   }, [slug]);
 
-  const loadBase = useCallback(async () => {
-    const qs = new URLSearchParams({ limit: '25', documentType: docTypeFilter, search });
-    const [sumR, docsR, serR, taxR] = await Promise.all([
-      fetch(`/api/tenant/${slug}/fiscal/documents?summary=1`, { cache: 'no-store' }).then((r) => r.json()),
-      fetch(`/api/tenant/${slug}/fiscal/documents?${qs}`, { cache: 'no-store' }).then((r) => r.json()),
+  const loadCatalog = useCallback(async () => {
+    const [serR, taxR] = await Promise.all([
       fetch(`/api/tenant/${slug}/fiscal/series`, { cache: 'no-store' }).then((r) => r.json()),
       fetch(`/api/tenant/${slug}/fiscal/taxes`, { cache: 'no-store' }).then((r) => r.json()),
     ]);
-    if (sumR.success) setSummary(sumR.summary || {});
-    if (docsR.success) {
-      setDocs(docsR.documents || []);
-      setNextCursor(docsR.nextCursor || null);
-    }
     if (serR.success) {
       setStores(serR.stores || []);
       setSeries(serR.series || []);
@@ -69,11 +115,61 @@ export default function AdminBillingPage() {
       setTaxRates(taxR.tax_rates || []);
       setConcepts(taxR.withholding_concepts || []);
     }
-  }, [slug, docTypeFilter, search]);
+  }, [slug]);
+
+  const loadDocuments = useCallback(async () => {
+    docsAbortRef.current?.abort();
+    const controller = new AbortController();
+    docsAbortRef.current = controller;
+    setLoadingDocs(true);
+    try {
+      const qs = new URLSearchParams({
+        page: String(page),
+        limit: String(pageSize),
+        documentType: docTypeFilter,
+        search: debouncedSearch,
+      });
+      if (docSort) {
+        qs.set('sort_by', docSort.key);
+        qs.set('sort_dir', docSort.dir);
+      }
+      const [sumR, docsR] = await Promise.all([
+        fetch(`/api/tenant/${slug}/fiscal/documents?summary=1`, { cache: 'no-store', signal: controller.signal }).then((r) => r.json()),
+        fetch(`/api/tenant/${slug}/fiscal/documents?${qs}`, { cache: 'no-store', signal: controller.signal }).then((r) => r.json()),
+      ]);
+      if (controller.signal.aborted) return;
+      if (sumR.success) setSummary(sumR.summary || {});
+      if (docsR.success) {
+        setDocs(docsR.documents || []);
+        setPagination({
+          total: Number(docsR.pagination?.total ?? docsR.documents?.length ?? 0),
+          totalPages: Math.max(1, Number(docsR.pagination?.totalPages ?? 1)),
+        });
+      }
+    } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) return;
+      toast.error('Error cargando documentos fiscales');
+    } finally {
+      if (!controller.signal.aborted) setLoadingDocs(false);
+    }
+  }, [slug, page, pageSize, docTypeFilter, debouncedSearch, docSort]);
 
   useEffect(() => {
-    loadBase();
-  }, [loadBase]);
+    const id = window.setTimeout(() => {
+      void loadCatalog();
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [loadCatalog]);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      void loadDocuments();
+    }, 0);
+    return () => {
+      window.clearTimeout(id);
+      docsAbortRef.current?.abort();
+    };
+  }, [loadDocuments]);
 
   useEffect(() => {
     if (tab === 'WITHHOLDINGS') {
@@ -109,19 +205,6 @@ export default function AdminBillingPage() {
     }
   }
 
-  async function loadMore() {
-    if (!nextCursor) return;
-    const qs = new URLSearchParams({
-      limit: '25', documentType: docTypeFilter, search,
-      cursorCreatedAt: nextCursor.createdAt, cursorId: nextCursor.id,
-    });
-    const d = await fetch(`/api/tenant/${slug}/fiscal/documents?${qs}`).then((r) => r.json());
-    if (d.success) {
-      setDocs((prev) => [...prev, ...(d.documents || [])]);
-      setNextCursor(d.nextCursor || null);
-    }
-  }
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -138,21 +221,21 @@ export default function AdminBillingPage() {
           <button
             type="button"
             onClick={() => setWhtOpen(true)}
-            className="h-9 px-3 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            className="min-h-11 sm:min-h-0 sm:h-9 px-3 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
             <Receipt className="w-3.5 h-3.5" /> Retención
           </button>
           <button
             type="button"
             onClick={() => setWbOpen(true)}
-            className="h-9 px-3 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            className="min-h-11 sm:min-h-0 sm:h-9 px-3 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
             <Truck className="w-3.5 h-3.5" /> Guía
           </button>
           <button
             type="button"
             onClick={() => setIssueOpen(true)}
-            className="h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
+            className="min-h-11 sm:min-h-0 sm:h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
           >
             <Plus className="w-3.5 h-3.5" /> Emitir Doc.
           </button>
@@ -177,13 +260,13 @@ export default function AdminBillingPage() {
         ))}
       </div>
 
-      <div className="inline-flex flex-wrap gap-1 p-1 rounded-2xl bg-stone-200/70 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800">
+      <div className="flex w-full sm:w-auto sm:inline-flex overflow-x-auto flex-nowrap gap-1 p-1 rounded-2xl bg-stone-200/70 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800">
         {(['DOCUMENTS', 'WITHHOLDINGS', 'WAYBILLS', 'SETTINGS'] as TabKey[]).map((k) => (
           <button
             key={k}
             type="button"
             onClick={() => setTab(k)}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
+            className={`shrink-0 whitespace-nowrap min-h-11 sm:min-h-0 px-3.5 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
               tab === k
                 ? 'bg-white dark:bg-zinc-800 text-stone-950 dark:text-white shadow-xs'
                 : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white'
@@ -199,9 +282,12 @@ export default function AdminBillingPage() {
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2.5 p-3 rounded-2xl bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 shadow-xs">
             <select
-              className="h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-xs font-bold text-stone-800 dark:text-zinc-200"
+              className="min-h-11 sm:min-h-0 sm:h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-base sm:text-xs font-bold text-stone-800 dark:text-zinc-200"
               value={docTypeFilter}
-              onChange={(e) => setDocTypeFilter(e.target.value)}
+              onChange={(e) => {
+                setDocTypeFilter(e.target.value);
+                setPage(1);
+              }}
             >
               <option value="ALL">Todos los tipos</option>
               <option value="INVOICE">Facturas Fiscales</option>
@@ -212,7 +298,8 @@ export default function AdminBillingPage() {
             <div className="relative flex-1 min-w-[200px] max-w-sm">
               <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
               <input
-                className="w-full h-9 pl-8 pr-3 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 text-xs text-stone-900 dark:text-white placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                aria-label="Buscar documento fiscal"
+                className="w-full min-h-11 sm:min-h-0 sm:h-9 pl-8 pr-3 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 text-base sm:text-xs text-stone-900 dark:text-white placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
                 placeholder="Buscar N°, cliente o ID fiscal..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -220,11 +307,37 @@ export default function AdminBillingPage() {
             </div>
           </div>
 
-          <BillingTables tab="DOCUMENTS" docs={docs} vouchers={vouchers} waybills={waybills} onPrint={setPrintTarget} onConvertDeliveryNote={convertDeliveryNote} onAdjust={setAdjustTarget} />
-          {nextCursor && (
-            <button type="button" onClick={loadMore} className="h-9 px-4 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold text-stone-700 dark:text-zinc-200 hover:bg-stone-50 cursor-pointer">
-              Cargar más documentos
-            </button>
+          {loadingDocs ? (
+            <div role="status" aria-busy="true" aria-label="Cargando documentos fiscales" className="space-y-2">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="h-14 rounded-2xl bg-stone-200/70 dark:bg-zinc-800/70 animate-pulse" />
+              ))}
+            </div>
+          ) : (
+            <BillingTables
+              tab="DOCUMENTS"
+              docs={docs}
+              vouchers={vouchers}
+              waybills={waybills}
+              page={page}
+              totalPages={pagination.totalPages}
+              totalItems={pagination.total}
+              pageSize={pageSize}
+              isLoading={loadingDocs}
+              docSort={docSort}
+              onDocSort={(key) => {
+                setDocSort((prev) => toggleSort(prev, key));
+                setPage(1);
+              }}
+              onPageChange={setPage}
+              onPageSizeChange={(next) => {
+                setPageSize(next);
+                setPage(1);
+              }}
+              onPrint={setPrintTarget}
+              onConvertDeliveryNote={convertDeliveryNote}
+              onAdjust={setAdjustTarget}
+            />
           )}
         </div>
       )}
@@ -234,7 +347,18 @@ export default function AdminBillingPage() {
       )}
 
       {tab === 'SETTINGS' && (
-        <BillingSettingsTab slug={slug} stores={stores} series={series} taxRates={taxRates} billingPolicy={billingPolicy} onPolicySaved={setBillingPolicy} onRefresh={loadBase} />
+        <BillingSettingsTab
+          slug={slug}
+          stores={stores}
+          series={series}
+          taxRates={taxRates}
+          billingPolicy={billingPolicy}
+          onPolicySaved={setBillingPolicy}
+          onRefresh={() => {
+            void loadCatalog();
+            void loadDocuments();
+          }}
+        />
       )}
 
       {issueOpen && (
@@ -255,6 +379,10 @@ export default function AdminBillingPage() {
           slug={slug}
           document={adjustTarget.doc}
           initialMode={adjustTarget.mode}
+          timeZone={
+            (stores.find((s) => String(s.id) === String(adjustTarget.doc.store_id))?.timezone as string | undefined) ??
+            (stores[0]?.timezone as string | undefined)
+          }
           onClose={() => setAdjustTarget(null)}
           onDone={({ voidedDoc, newDocument }) => {
             setAdjustTarget(null);
@@ -265,12 +393,30 @@ export default function AdminBillingPage() {
         />
       )}
       {whtOpen && (
-        <BillingWithholdingModal slug={slug} documents={docs} concepts={concepts} onClose={() => setWhtOpen(false)} onRecorded={() => { setWhtOpen(false); setTab('WITHHOLDINGS'); loadBase(); }} />
+        <BillingWithholdingModal
+          slug={slug}
+          documents={docs}
+          concepts={concepts}
+          onClose={() => setWhtOpen(false)}
+          onRecorded={() => {
+            setWhtOpen(false);
+            setTab('WITHHOLDINGS');
+            void loadDocuments();
+          }}
+        />
       )}
       {wbOpen && (
         <WaybillIssueModal slug={slug} stores={stores as Array<{ id: string; name: string }>} onClose={() => setWbOpen(false)} onIssued={(wb) => { setWbOpen(false); setWaybills((prev) => [wb, ...prev]); setTab('WAYBILLS'); refreshSummary(); }} />
       )}
       <BillingPrintDrawer slug={slug} target={printTarget} onClose={() => setPrintTarget(null)} />
     </div>
+  );
+}
+
+export default function AdminBillingPage() {
+  return (
+    <Suspense fallback={null}>
+      <AdminBillingPageInner />
+    </Suspense>
   );
 }

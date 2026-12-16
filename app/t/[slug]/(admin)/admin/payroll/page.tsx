@@ -1,5 +1,7 @@
+import { Suspense } from 'react';
 import { requireTenantStaff } from '@/lib/auth/tenant-guard';
-import { withTenantDb } from '@/lib/db';
+import { queryOptionalWithSavepoint, withTenantDb } from '@/lib/db';
+import { getCachedTenantShell } from '@/lib/tenant';
 import { PayrollManager } from './payroll-manager';
 
 export const dynamic = 'force-dynamic';
@@ -10,10 +12,21 @@ export default async function PayrollPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'finance', 'payroll_hr');
+  const { tenant, staff, activePlugins } = await requireTenantStaff(slug, 'finance', 'payroll_hr');
+  const shell = await getCachedTenantShell(slug);
+  const pluginSet = new Set<string>(activePlugins);
+  const isPluginActive = pluginSet.has('payroll_hr') || pluginSet.has('payroll_personal');
+  const defaultSecondary = pluginSet.has('local_venezuela') ? 'VES' : '';
+  const resolvedBusinessName = shell?.settings.business_name?.trim() || tenant.name || 'Comercio';
+  const resolvedPrimaryCurrency = (shell?.settings.primary_currency || 'USD').trim().toUpperCase();
+  const resolvedSecondaryCurrency = (shell?.settings.secondary_currency || defaultSecondary).trim().toUpperCase();
+  const rate =
+    shell?.settings.exchange_rate && Number(shell.settings.exchange_rate) > 0
+      ? Number(shell.settings.exchange_rate)
+      : 0;
 
   const {
-    isPluginActive,
+    businessName,
     employees,
     periods,
     runs,
@@ -25,14 +38,7 @@ export default async function PayrollPage({
     secondaryCurrency,
     exchangeRate,
   } = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-    // 1. Verificar si payroll_hr o payroll_personal está activo
-    const pRes = await client.query(`
-      SELECT is_active, config FROM platform.tenant_plugins 
-      WHERE tenant_id = $1 AND plugin_id IN ('payroll_hr', 'payroll_personal') AND is_active = true
-      LIMIT 1;
-    `, [tenant.id]);
-
-    // 2. Colaboradores activos
+    // 1. Colaboradores activos (acotado)
     const empRes = await client.query(`
       SELECT 
         e.*,
@@ -46,10 +52,11 @@ export default async function PayrollPage({
         ) as active_advances_balance
       FROM ${tenant.db_schema_name}.pay_employees e
       LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp ON sp.id = e.staff_id
-      ORDER BY e.is_active DESC, e.last_name ASC, e.first_name ASC;
+      ORDER BY e.is_active DESC, e.last_name ASC, e.first_name ASC
+      LIMIT 500;
     `);
 
-    // 3. Períodos de nómina
+    // 3. Períodos de nómina (acotado)
     const perRes = await client.query(`
       SELECT 
         p.*,
@@ -65,10 +72,11 @@ export default async function PayrollPage({
         (SELECT COUNT(*) FROM ${tenant.db_schema_name}.pay_run_lines rl WHERE rl.run_id = r.id) as employees_in_run
       FROM ${tenant.db_schema_name}.pay_periods p
       LEFT JOIN ${tenant.db_schema_name}.pay_runs r ON r.period_id = p.id
-      ORDER BY p.start_date DESC;
+      ORDER BY p.start_date DESC
+      LIMIT 100;
     `);
 
-    // 4. Corridas de nómina
+    // 4. Corridas de nómina (acotado)
     const runsRes = await client.query(`
       SELECT 
         r.*,
@@ -83,10 +91,11 @@ export default async function PayrollPage({
       JOIN ${tenant.db_schema_name}.pay_periods p ON p.id = r.period_id
       LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp_app ON sp_app.id = r.approved_by
       LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp_dis ON sp_dis.id = r.disbursed_by
-      ORDER BY r.created_at DESC;
+      ORDER BY r.created_at DESC
+      LIMIT 100;
     `);
 
-    // 5. Adelantos
+    // 5. Adelantos (acotado)
     const advRes = await client.query(`
       SELECT 
         a.*,
@@ -101,7 +110,8 @@ export default async function PayrollPage({
       JOIN ${tenant.db_schema_name}.pay_employees e ON e.id = a.employee_id
       LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp_req ON sp_req.id = a.requested_by
       LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp_app ON sp_app.id = a.approved_by
-      ORDER BY a.created_at DESC;
+      ORDER BY a.created_at DESC
+      LIMIT 200;
     `);
 
     // 6. Catálogo de conceptos
@@ -111,55 +121,39 @@ export default async function PayrollPage({
     `);
 
     // 7. Cuentas de tesorería (Fase 17) para liquidación
-    let accRows: any[] = [];
-    try {
-      const accRes = await client.query(`
-        SELECT id, name, type, details, is_default
-        FROM ${tenant.db_schema_name}.cxp_payment_accounts
-        WHERE is_active = true
-        ORDER BY is_default DESC, sort_order ASC, name ASC;
-      `);
-      accRows = accRes.rows;
-    } catch {
-      accRows = [];
-    }
+    const accRes = await queryOptionalWithSavepoint(
+      client,
+      'sp_payroll_treasury_accs',
+      `SELECT id, name, type, details, is_default
+       FROM ${tenant.db_schema_name}.cxp_payment_accounts
+       WHERE is_active = true
+       ORDER BY is_default DESC, sort_order ASC, name ASC;`
+    );
+    const accRows = accRes?.rows || [];
 
-    // 8. Staff profiles para vincular
+    // 7. Staff profiles para vincular (acotado)
     const spRes = await client.query(`
       SELECT id, full_name, email, role 
       FROM ${tenant.db_schema_name}.staff_profiles
       WHERE is_active = true
-      ORDER BY full_name ASC;
+      ORDER BY full_name ASC
+      LIMIT 500;
     `);
 
-    // 9. Tasa de cambio oficial vigente
-    let rate = 1.0;
-    try {
-      const rateRes = await client.query(`
-        SELECT rate_secondary FROM ${tenant.db_schema_name}.exchange_rates
-        WHERE is_active = true ORDER BY created_at DESC LIMIT 1;
-      `);
-      if (rateRes.rows.length > 0 && parseFloat(rateRes.rows[0].rate_secondary) > 0) {
-        rate = parseFloat(rateRes.rows[0].rate_secondary);
-      }
-    } catch {
-      rate = 1.0;
-    }
-
-    const safeDate = (d: any): string => {
+    const safeDate = (d: unknown): string => {
       if (!d) return '';
       if (d instanceof Date) return d.toISOString().split('T')[0];
       return String(d).split('T')[0];
     };
 
-    const safeDateTime = (d: any): string => {
+    const safeDateTime = (d: unknown): string => {
       if (!d) return '';
       if (d instanceof Date) return d.toISOString();
       return String(d);
     };
 
     const payload = {
-      isPluginActive: pRes.rowCount ? pRes.rowCount > 0 : false,
+      businessName: resolvedBusinessName,
       employees: empRes.rows.map((row) => ({
         ...row,
         hire_date: safeDate(row.hire_date),
@@ -217,17 +211,17 @@ export default async function PayrollPage({
         default_amount_primary: parseFloat(row.default_amount_primary || '0'),
         percentage_rate: parseFloat(row.percentage_rate || '0'),
       })),
-      paymentAccounts: accRows.map((r: any) => ({
+      paymentAccounts: accRows.map((r: Record<string, unknown>) => ({
         ...r,
         created_at: safeDateTime(r.created_at),
         updated_at: safeDateTime(r.updated_at),
       })),
-      staffProfiles: spRes.rows.map((r: any) => ({
+      staffProfiles: spRes.rows.map((r: Record<string, unknown>) => ({
         ...r,
         created_at: safeDateTime(r.created_at),
       })),
-      primaryCurrency: 'USD',
-      secondaryCurrency: 'Bs.',
+      primaryCurrency: resolvedPrimaryCurrency,
+      secondaryCurrency: resolvedSecondaryCurrency,
       exchangeRate: rate,
     };
 
@@ -235,20 +229,23 @@ export default async function PayrollPage({
   });
 
   return (
-    <PayrollManager
-      slug={slug}
-      staffRole={staff.role}
-      isPluginActive={isPluginActive}
-      initialEmployees={employees}
-      initialPeriods={periods}
-      initialRuns={runs}
-      initialAdvances={advances}
-      initialConcepts={concepts}
-      paymentAccounts={paymentAccounts}
-      staffProfiles={staffProfiles}
-      primaryCurrency={primaryCurrency}
-      secondaryCurrency={secondaryCurrency}
-      currentExchangeRate={exchangeRate}
-    />
+    <Suspense fallback={null}>
+      <PayrollManager
+        slug={slug}
+        businessName={businessName}
+        staffRole={staff.role}
+        isPluginActive={isPluginActive}
+        initialEmployees={employees}
+        initialPeriods={periods}
+        initialRuns={runs}
+        initialAdvances={advances}
+        initialConcepts={concepts}
+        paymentAccounts={paymentAccounts}
+        staffProfiles={staffProfiles}
+        primaryCurrency={primaryCurrency}
+        secondaryCurrency={secondaryCurrency}
+        currentExchangeRate={exchangeRate}
+      />
+    </Suspense>
   );
 }

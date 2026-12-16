@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi } from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -15,12 +16,14 @@ export async function POST(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant, staffProfileId } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant, staffProfileId } = ctx;
 
     const body = await request.json();
     const { exchange_rate } = approveSchema.parse(body);
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const res = await client.query(
         'SELECT platform.rpc_pay_approve_run($1, $2, $3, $4) as result',
         [tenant.db_schema_name, id, exchange_rate, staffProfileId]
@@ -29,14 +32,10 @@ export async function POST(
       const result = res.rows[0]?.result;
       return NextResponse.json(result);
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.issues[0]?.message || 'Datos inválidos' }, { status: 400 });
-    }
-    console.error('Error in POST /payroll/runs/[id]/approve:', error);
-    return NextResponse.json({ error: error.message || 'Error al aprobar corrida' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al aprobar corrida', {
+      defaultStatus: 500,
+      logLabel: '[payroll/runs/approve POST]',
+    });
   }
 }

@@ -48,30 +48,37 @@ export function InventoryStockOpsModal({
 
   useEffect(() => {
     if (!product) return;
-    setVariantId('');
-    setBatchId('');
-    setBatches([]);
-    setQuantity('1');
-    setNotes('');
-    setFromQuarantine(false);
-    setEvidenceUrl('');
-    fetch(`/api/tenant/${slug}/inventory/shrinkages?status=POSTED`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d?.reasons?.length) {
-          setReasons(d.reasons);
-          setReasonCode(d.reasons[0].code);
-        }
-      })
-      .catch(() => {});
-    if (isInventoryBatchesActive) {
-      fetch(`/api/tenant/${slug}/inventory/batches?product_id=${product.id}${storeId ? `&store_id=${storeId}` : ''}`)
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setVariantId('');
+      setBatchId('');
+      setBatches([]);
+      setQuantity('1');
+      setNotes('');
+      setFromQuarantine(false);
+      setEvidenceUrl('');
+      fetch(`/api/tenant/${slug}/inventory/shrinkages?status=POSTED`)
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
-          if (d?.batches) setBatches(d.batches.filter((b: { status: string }) => b.status !== 'EXHAUSTED'));
+          if (active && d?.reasons?.length) {
+            setReasons(d.reasons);
+            setReasonCode(d.reasons[0].code);
+          }
         })
         .catch(() => {});
-    }
+      if (isInventoryBatchesActive) {
+        fetch(`/api/tenant/${slug}/inventory/batches?product_id=${product.id}${storeId ? `&store_id=${storeId}` : ''}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (active && d?.batches) setBatches(d.batches.filter((b: { status: string }) => b.status !== 'EXHAUSTED'));
+          })
+          .catch(() => {});
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [product, slug, storeId, isInventoryBatchesActive]);
 
   if (!product) return null;
@@ -182,7 +189,7 @@ export function InventoryStockOpsModal({
             <select
               value={variantId}
               onChange={(e) => setVariantId(e.target.value)}
-              className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-xs font-medium"
+              className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-base sm:text-xs font-medium"
             >
               <option value="">Producto base / sin variante</option>
               {product.variants!.map((v) => (
@@ -197,7 +204,7 @@ export function InventoryStockOpsModal({
             <select
               value={batchId}
               onChange={(e) => setBatchId(e.target.value)}
-              className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-xs font-mono"
+              className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-base sm:text-xs font-mono"
             >
               <option value="">Asignación automática FIFO/FEFO (lote opcional)</option>
               {batches
@@ -214,7 +221,7 @@ export function InventoryStockOpsModal({
             <select
               value={direction}
               onChange={(e) => setDirection(e.target.value as 'TO_QUARANTINE' | 'RELEASE_TO_SELLABLE')}
-              className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-xs font-semibold"
+              className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-base sm:text-xs font-semibold"
             >
               <option value="TO_QUARANTINE">Apartar a Cuarentena (Vendible → Cuarentena)</option>
               <option value="RELEASE_TO_SELLABLE">Liberar a Venta (Cuarentena → Vendible)</option>
@@ -224,7 +231,7 @@ export function InventoryStockOpsModal({
               <select
                 value={reasonCode}
                 onChange={(e) => setReasonCode(e.target.value)}
-                className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-xs font-semibold"
+                className="w-full h-9 rounded-lg border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-2.5 text-base sm:text-xs font-semibold"
               >
                 {reasons.map((r) => (
                   <option key={r.code} value={r.code}>
@@ -249,8 +256,8 @@ export function InventoryStockOpsModal({
           )}
 
           <div className="grid grid-cols-3 gap-2">
-            <Input type="number" min={0.001} step="any" required value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="Cant." className="h-9 text-xs font-mono" />
-            <Input required value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Motivo detallado *" className="col-span-2 h-9 text-xs" />
+            <Input type="number" min={0.001} step="any" required value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="Cant." className="h-9 sm:text-xs font-mono" />
+            <Input required value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Motivo detallado *" className="col-span-2 h-9 sm:text-xs" />
           </div>
 
           <div className="flex justify-end gap-2 pt-2">

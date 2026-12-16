@@ -1,114 +1,28 @@
 import {
   getStaffAllowedStoreIds,
   isGlobalStoreAccess,
+  readPersistedAdminStoreId,
   requireTenantStaff,
   resolveAccessibleStoreScope,
 } from '@/lib/auth/tenant-guard';
-import { withTenantDb } from '@/lib/db';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  getAdminDashboardSnapshot,
+  type RecentOrderSnapshotRow,
+} from '@/lib/admin/dashboard-snapshot';
+import { Card, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { IconBadge } from '@/components/ui/icon-badge';
 import { ActionableAlert } from '@/components/ui/actionable-alert';
-import { 
-  DollarSign, ShoppingCart, Package, AlertTriangle, ArrowUpRight,
-  Monitor, Users, ArrowRight, Eye, CheckCircle2, Clock
+import {
+  DollarSign, ShoppingCart, Package, AlertTriangle,
+  Monitor, ArrowRight, ChevronRight, Users,
 } from 'lucide-react';
-import { SalesChart, TrendItem } from './components/sales-chart';
+import { SalesChart } from './components/sales-chart';
 import Link from 'next/link';
-import { cn } from '@/lib/utils';
+import { hasPermission } from '@/lib/auth/rbac';
+import { cn, formatPrimaryAmount, formatSecondaryAmount, getCurrencySymbol } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
-
-async function getDashboardData(schema: string, storeIds: string[] | null, allowedIds: string[], isGlobal: boolean) {
-  return withTenantDb(schema, null, async (client) => {
-    const storeParams = storeIds !== null ? [storeIds] : [];
-    const storeFilter = storeIds !== null ? ` AND store_id = ANY($1::uuid[])` : '';
-    const storesListSql =
-      !isGlobal && allowedIds.length > 0
-        ? client.query(`SELECT id, name FROM stores WHERE is_active = true AND id = ANY($1::uuid[]) ORDER BY is_default DESC, name ASC`, [allowedIds])
-        : client.query(`SELECT id, name FROM stores WHERE is_active = true ORDER BY is_default DESC, name ASC`);
-
-    const [todaySales, pendingOrders, lowStock, totalProducts, totalCustomers, settingsRes, trendRes, storesRes] =
-      await Promise.all([
-        client.query(
-          `SELECT 
-             COALESCE(SUM(total_primary), 0) as total,
-             COALESCE(SUM(total_secondary), 0) as total_sec,
-             COUNT(*) as count
-           FROM orders 
-           WHERE status != 'CANCELLED' 
-             AND created_at >= CURRENT_DATE${storeFilter}`,
-          storeParams
-        ),
-        client.query(
-          `SELECT COUNT(*) as count 
-           FROM orders 
-           WHERE status IN ('CREATED', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'EN_ROUTE')${storeFilter}`,
-          storeParams
-        ),
-        client.query(
-          `SELECT COUNT(*) as count
-           FROM inventory inv
-           JOIN products p ON p.id = inv.product_id
-           JOIN stores s ON s.id = inv.store_id
-           WHERE s.is_active = true
-             AND p.is_active = true
-             AND p.deleted_at IS NULL
-             AND p.track_inventory = true
-             ${storeIds !== null ? 'AND inv.store_id = ANY($1::uuid[])' : ''}
-             AND (inv.quantity + inv.in_transit_quantity) <= inv.min_quantity`,
-          storeParams
-        ),
-        client.query(`SELECT COUNT(*) as count FROM products WHERE is_active = true AND deleted_at IS NULL`),
-        client.query(`SELECT COUNT(*) as count FROM customers`),
-        client.query(`SELECT primary_currency, secondary_currency, exchange_rate FROM settings WHERE key = 'general' LIMIT 1`),
-        client.query(
-          `SELECT 
-             DATE_TRUNC('day', created_at)::date as day,
-             SUM(total_primary) as revenue,
-             COUNT(*) as orders
-           FROM orders
-           WHERE status != 'CANCELLED'
-             AND created_at >= now() - interval '7 days'${storeFilter}
-           GROUP BY 1
-           ORDER BY 1`,
-          storeParams
-        ),
-        storesListSql,
-      ]);
-
-    const primaryCurrency = settingsRes.rows[0]?.primary_currency || 'USD';
-    const secondaryCurrency = settingsRes.rows[0]?.secondary_currency || 'VES';
-    const exchangeRate = parseFloat(settingsRes.rows[0]?.exchange_rate || '1.0');
-
-    const todayPrimary = parseFloat(todaySales.rows[0]?.total || '0');
-    let todaySec = parseFloat(todaySales.rows[0]?.total_sec || '0');
-    if (todaySec <= 0 && todayPrimary > 0 && exchangeRate > 1) {
-      todaySec = todayPrimary * exchangeRate;
-    }
-
-    const metrics = {
-      todaySales: todayPrimary,
-      todaySecondary: todaySec,
-      primaryCurrency,
-      secondaryCurrency,
-      exchangeRate,
-      todayOrders: parseInt(todaySales.rows[0]?.count || '0', 10),
-      pendingOrders: parseInt(pendingOrders.rows[0]?.count || '0', 10),
-      lowStock: parseInt(lowStock.rows[0]?.count || '0', 10),
-      totalProducts: parseInt(totalProducts.rows[0]?.count || '0', 10),
-      totalCustomers: parseInt(totalCustomers.rows[0]?.count || '0', 10),
-    };
-
-    const trend: TrendItem[] = trendRes.rows.map((r) => ({
-      day: new Date(r.day).toLocaleDateString('es', { weekday: 'short' }),
-      revenue: parseFloat(r.revenue || 0),
-      orders: parseInt(r.orders || 0, 10),
-    }));
-
-    return { metrics, trend, stores: storesRes.rows as Array<{ id: string; name: string }> };
-  });
-}
 
 function getGreeting(name: string) {
   return `Bienvenido, ${name}`;
@@ -125,14 +39,26 @@ export default async function TenantAdminDashboard({
   const sp = searchParams ? await searchParams : {};
   const ctx = await requireTenantStaff(slug, 'dashboard');
   const { tenant, staff } = ctx;
-  const scope = await resolveAccessibleStoreScope(ctx, sp.store_id, { allowConsolidated: true });
+  const effectiveStoreParam = await readPersistedAdminStoreId(ctx, sp.store_id);
+  const scope = await resolveAccessibleStoreScope(ctx, effectiveStoreParam, { allowConsolidated: true });
   const allowedIds = getStaffAllowedStoreIds(ctx);
   const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
-  const { metrics, trend, stores } = await getDashboardData(tenant.db_schema_name, scope.storeIds, allowedIds, isGlobal);
-  const canSelectStore = (isGlobal && stores.length > 1) || allowedIds.length > 1;
-  const activeStoreId = scope.mode === 'SINGLE' && scope.storeIds ? scope.storeIds[0] : 'ALL';
+  const { metrics, trend, stores, recentOrders, timeZone } = await getAdminDashboardSnapshot(
+    tenant.db_schema_name,
+    scope.storeIds,
+    allowedIds,
+    isGlobal
+  );
 
   const greeting = getGreeting(staff.full_name?.split(' ')[0] || 'Administrador');
+  const hasSecondaryCurrency = Boolean(
+    metrics.secondaryCurrency && metrics.secondaryCurrency !== metrics.primaryCurrency
+  );
+  const secondarySymbol = hasSecondaryCurrency ? getCurrencySymbol(metrics.secondaryCurrency) : '';
+  const canViewReports = hasPermission(staff.role, 'reports', staff.custom_permissions);
+  const canAccessPos =
+    !tenant.hidden_modules?.includes('pos') &&
+    hasPermission(staff.role, 'pos', staff.custom_permissions);
   
   return (
     <div className="space-y-6">
@@ -145,46 +71,52 @@ export default async function TenantAdminDashboard({
             </span>
             <span className="text-stone-300 dark:text-zinc-700">·</span>
             <span className="text-xs text-stone-500 dark:text-zinc-400 font-mono">
-              {new Date().toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' })}
+              {new Date().toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long', timeZone })}
             </span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-black text-stone-950 dark:text-white tracking-tight">
             {greeting}
           </h1>
           <p className="text-xs sm:text-sm text-stone-600 dark:text-zinc-400 font-medium mt-1">
-            Hay <strong className="text-stone-900 dark:text-zinc-200">{metrics.pendingOrders} pedidos en curso</strong> y <strong className="text-stone-900 dark:text-zinc-200">{metrics.lowStock} productos</strong> con alerta de inventario.
+            {metrics.lowStock > 0
+              ? `Hay ${metrics.pendingOrders} pedidos en curso y ${metrics.todayOrders} cobros registrados hoy.`
+              : <>Hay <strong className="text-stone-900 dark:text-zinc-200">{metrics.pendingOrders} pedidos en curso</strong> y <strong className="text-stone-900 dark:text-zinc-200">todo el inventario al día</strong>.</>}
           </p>
         </div>
+      </div>
 
-        {canSelectStore && stores.length > 1 && (
-          <div className="flex flex-wrap items-center gap-1.5 bg-white dark:bg-[#141416] p-1 rounded-xl border border-stone-200 dark:border-zinc-800 self-start">
-            <Link
-              href={`/t/${slug}/admin`}
-              className={cn(
-                'px-2.5 py-1.5 rounded-lg text-xs font-bold',
-                activeStoreId === 'ALL'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-stone-700 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800'
-              )}
-            >
-              Todas las sedes
-            </Link>
-            {stores.map((st) => (
-              <Link
-                key={st.id}
-                href={`/t/${slug}/admin?store_id=${st.id}`}
-                className={cn(
-                  'px-2.5 py-1.5 rounded-lg text-xs font-bold',
-                  activeStoreId === st.id
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-stone-700 dark:text-zinc-300 hover:bg-stone-100 dark:hover:bg-zinc-800'
-                )}
-              >
-                {st.name}
-              </Link>
-            ))}
-          </div>
+      {/* Accesos rápidos móvil 375px */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1 md:hidden no-scrollbar">
+        {canAccessPos && (
+          <Link
+            href={`/t/${slug}/pos`}
+            className="min-h-11 px-3.5 rounded-xl bg-emerald-600 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 shadow-xs"
+          >
+            <Monitor className="w-4 h-4" />
+            <span>Caja POS</span>
+          </Link>
         )}
+        <Link
+          href={`/t/${slug}/admin/orders`}
+          className="min-h-11 px-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+        >
+          <ShoppingCart className="w-4 h-4 text-sky-600" />
+          <span>Pedidos</span>
+        </Link>
+        <Link
+          href={`/t/${slug}/admin/inventory`}
+          className="min-h-11 px-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+        >
+          <Package className="w-4 h-4 text-amber-600" />
+          <span>Inventario</span>
+        </Link>
+        <Link
+          href={`/t/${slug}/admin/customers`}
+          className="min-h-11 px-3.5 rounded-xl bg-white dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+        >
+          <Users className="w-4 h-4 text-purple-600" />
+          <span>Clientes</span>
+        </Link>
       </div>
 
       {/* Banner de Notificación de Stock Mínimo en Dashboard (Impeccable Ultra) */}
@@ -210,8 +142,8 @@ export default async function TenantAdminDashboard({
           </div>
 
           <Link
-            href={`/t/${slug}/admin/inventory`}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-black transition shadow-xs shrink-0 cursor-pointer self-start sm:self-center"
+            href={`/t/${slug}/admin/inventory?filter=low_stock`}
+            className="inline-flex items-center justify-center gap-2 min-h-11 sm:min-h-0 px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-black transition shadow-xs shrink-0 cursor-pointer self-start sm:self-center"
           >
             <span>Ver Inventario Crítico</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -219,14 +151,19 @@ export default async function TenantAdminDashboard({
         </div>
       )}
       
-      {/* 4 KPIs con Icon Badges suaves (Imagen 2) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* 4 KPIs 2x2 en móvil, clicables hacia su módulo */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <KpiCard 
           label="Ventas Hoy" 
-          value={`$${metrics.todaySales.toFixed(2)}`} 
-          sublabel={metrics.todaySecondary > 0 ? `Bs. ${metrics.todaySecondary.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : `${metrics.todayOrders} cobros hoy`}
+          value={formatPrimaryAmount(metrics.todaySales, metrics.primaryCurrency)} 
+          sublabel={
+            hasSecondaryCurrency && metrics.todaySecondary > 0
+              ? formatSecondaryAmount(metrics.todaySecondary, metrics.secondaryCurrency)
+              : `${metrics.todayOrders} cobros hoy`
+          }
           icon={<DollarSign className="w-5 h-5" />}
           badgeColor="emerald"
+          href={canViewReports ? `/t/${slug}/admin/reports` : undefined}
         />
         <KpiCard 
           label="Pedidos en Curso" 
@@ -234,6 +171,7 @@ export default async function TenantAdminDashboard({
           sublabel="Por despachar o retirar"
           icon={<ShoppingCart className="w-5 h-5" />}
           badgeColor="blue"
+          href={`/t/${slug}/admin/orders`}
         />
         <KpiCard 
           label="Alertas de Stock" 
@@ -242,6 +180,7 @@ export default async function TenantAdminDashboard({
           icon={<AlertTriangle className="w-5 h-5" />}
           badgeColor="amber"
           alert={metrics.lowStock > 0}
+          href={`/t/${slug}/admin/inventory?filter=low_stock`}
         />
         <KpiCard 
           label="Catálogo Activo" 
@@ -249,6 +188,7 @@ export default async function TenantAdminDashboard({
           sublabel={`${metrics.totalCustomers} clientes registrados`}
           icon={<Package className="w-5 h-5" />}
           badgeColor="purple"
+          href={`/t/${slug}/admin/inventory`}
         />
       </div>
 
@@ -283,16 +223,18 @@ export default async function TenantAdminDashboard({
                 actionHref={`/t/${slug}/admin/orders`}
               />
 
-              <ActionableAlert
-                indicatorColor={metrics.lowStock > 0 ? 'amber' : 'emerald'}
-                badgeColor={metrics.lowStock > 0 ? 'amber' : 'emerald'}
-                icon={<Package className="w-4 h-4" />}
-                title={metrics.lowStock > 0 ? `${metrics.lowStock} productos en stock crítico` : 'Inventario en orden'}
-                description={metrics.lowStock > 0 ? 'Existencias por debajo del umbral mínimo configurado' : 'Todos los productos cuentan con existencias'}
-                meta="Almacén"
-                actionLabel="Reponer →"
-                actionHref={`/t/${slug}/admin/inventory`}
-              />
+              {metrics.lowStock === 0 && (
+                <ActionableAlert
+                  indicatorColor="emerald"
+                  badgeColor="emerald"
+                  icon={<Package className="w-4 h-4" />}
+                  title="Inventario en orden"
+                  description="Todos los productos cuentan con existencias suficientes"
+                  meta="Almacén"
+                  actionLabel="Inventario →"
+                  actionHref={`/t/${slug}/admin/inventory`}
+                />
+              )}
 
               {!tenant.hidden_modules?.includes('pos') && (
                 <ActionableAlert
@@ -323,7 +265,9 @@ export default async function TenantAdminDashboard({
                 </CardTitle>
               </div>
               <span className="text-xs font-mono text-stone-500 dark:text-zinc-400 bg-stone-100 dark:bg-zinc-800 px-2.5 py-1 rounded-lg">
-                {metrics.exchangeRate > 1 ? `Tasa: Bs. ${metrics.exchangeRate.toFixed(2)}` : 'Moneda: USD'}
+                {hasSecondaryCurrency && metrics.exchangeRate > 0
+                  ? `Tasa: ${secondarySymbol} ${metrics.exchangeRate.toFixed(2)}`
+                  : `Moneda: ${metrics.primaryCurrency}`}
               </span>
             </div>
 
@@ -331,15 +275,23 @@ export default async function TenantAdminDashboard({
               <SalesChart 
                 data={trend} 
                 exchangeRate={metrics.exchangeRate} 
-                secondaryCurrency={metrics.secondaryCurrency} 
+                primaryCurrency={metrics.primaryCurrency}
+                secondaryCurrency={hasSecondaryCurrency ? metrics.secondaryCurrency : ''} 
               />
             </div>
           </Card>
         </div>
       </div>
       
-      {/* Actividad Reciente: Pedidos con Status Pills y Icon Badges (Imagen 3) */}
-      <RecentOrdersCard schema={tenant.db_schema_name} slug={slug} storeIds={scope.storeIds} />
+      {/* Actividad Reciente: Pedidos con Status Pills y Icon Badges */}
+      <RecentOrdersCard
+        slug={slug}
+        orders={recentOrders}
+        exchangeRate={metrics.exchangeRate}
+        primaryCurrency={metrics.primaryCurrency}
+        secondaryCurrency={hasSecondaryCurrency ? metrics.secondaryCurrency : ''}
+        timeZone={timeZone}
+      />
     </div>
   );
 }
@@ -351,6 +303,7 @@ function KpiCard({
   icon,
   badgeColor = 'emerald',
   alert,
+  href,
 }: {
   label: string;
   value: string;
@@ -358,47 +311,59 @@ function KpiCard({
   icon: React.ReactNode;
   badgeColor?: 'emerald' | 'blue' | 'amber' | 'purple';
   alert?: boolean;
+  href?: string;
 }) {
-  return (
+  const card = (
     <Card className={cn(
-      'p-5 transition-all duration-200',
+      'p-4 sm:p-5 transition-all duration-200 h-full',
+      href && 'hover:border-emerald-500/40 hover:shadow-md cursor-pointer',
       alert && 'border-amber-400/60 ring-2 ring-amber-400/20'
     )}>
-      <div className="flex items-center justify-between mb-3">
+      <div className="flex items-center justify-between gap-2 mb-2.5 sm:mb-3">
         <IconBadge color={badgeColor} size="md">
           {icon}
         </IconBadge>
-        <span className="text-[10px] uppercase font-bold tracking-wider text-stone-600 dark:text-zinc-400">
+        <span className="text-[10px] uppercase font-bold tracking-wider text-stone-600 dark:text-zinc-400 text-right leading-tight">
           {label}
         </span>
       </div>
-      <p className="text-2xl sm:text-3xl font-black text-stone-950 dark:text-white tracking-tight font-sans">
+      <p className="text-xl sm:text-3xl font-black text-stone-950 dark:text-white tracking-tight font-sans truncate">
         {value}
       </p>
-      <p className="text-xs font-medium text-stone-700 dark:text-zinc-300 mt-1 line-clamp-1">
+      <p className="text-[11px] sm:text-xs font-medium text-stone-700 dark:text-zinc-300 mt-1 line-clamp-1">
         {sublabel}
       </p>
     </Card>
   );
+
+  if (!href) return card;
+
+  return (
+    <Link
+      href={href}
+      className="block rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+    >
+      {card}
+    </Link>
+  );
 }
 
-async function RecentOrdersCard({ schema, slug, storeIds }: { schema: string; slug: string; storeIds: string[] | null }) {
-  const { orders, exchangeRate } = await withTenantDb(schema, null, async (client) => {
-    const ordersRes = await client.query(
-      `SELECT order_number, customer_name, total_primary, total_primary as total_usd, total_secondary, exchange_rate_applied, status, created_at, id
-       FROM orders
-       ${storeIds !== null ? 'WHERE store_id = ANY($1::uuid[])' : ''}
-       ORDER BY created_at DESC
-       LIMIT 6`,
-      storeIds !== null ? [storeIds] : []
-    );
-    const settingsRes = await client.query(`
-      SELECT primary_currency, secondary_currency, exchange_rate FROM settings WHERE key = 'general' LIMIT 1
-    `);
-    const settingsRow = settingsRes.rows[0];
-    const rate = settingsRow ? parseFloat(settingsRow.exchange_rate || '0') : 0;
-    return { orders: ordersRes.rows, exchangeRate: rate };
-  });
+function RecentOrdersCard({
+  slug,
+  orders,
+  exchangeRate,
+  primaryCurrency,
+  secondaryCurrency,
+  timeZone,
+}: {
+  slug: string;
+  orders: RecentOrderSnapshotRow[];
+  exchangeRate: number;
+  primaryCurrency: string;
+  secondaryCurrency: string;
+  timeZone: string;
+}) {
+  const hasSecondary = Boolean(secondaryCurrency && secondaryCurrency !== primaryCurrency);
 
   const getStatusBadge = (status: string) => {
     switch (status) {
@@ -434,7 +399,7 @@ async function RecentOrdersCard({ schema, slug, storeIds }: { schema: string; sl
         </div>
         <Link
           href={`/t/${slug}/admin/orders`}
-          className="text-xs font-bold text-stone-700 dark:text-zinc-300 hover:text-stone-950 dark:hover:text-white transition-colors"
+          className="min-h-11 sm:min-h-0 inline-flex items-center text-xs font-bold text-stone-700 dark:text-zinc-300 hover:text-stone-950 dark:hover:text-white transition-colors"
         >
           Ver todos los pedidos →
         </Link>
@@ -457,59 +422,52 @@ async function RecentOrdersCard({ schema, slug, storeIds }: { schema: string; sl
                 month: 'short',
                 hour: '2-digit',
                 minute: '2-digit',
+                timeZone,
               });
 
               return (
-                <div
+                <Link
                   key={order.order_number}
-                  className="flex items-center justify-between p-3 rounded-xl bg-stone-50/60 dark:bg-zinc-900/30 border border-stone-200/60 dark:border-zinc-800/60 hover:bg-stone-100/60 dark:hover:bg-zinc-900/60 transition-colors gap-3"
+                  href={`/t/${slug}/admin/orders/${order.id}`}
+                  className="block p-3 sm:p-3.5 rounded-xl bg-stone-50/70 dark:bg-zinc-900/35 border border-stone-200/70 dark:border-zinc-800/70 hover:border-emerald-500/40 hover:bg-stone-100/70 dark:hover:bg-zinc-900/60 transition-colors space-y-2"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <IconBadge color="blue" size="sm">
-                      <ShoppingCart className="w-3.5 h-3.5" />
-                    </IconBadge>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-stone-950 dark:text-white font-mono truncate">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span className="text-xs sm:text-sm font-black text-stone-950 dark:text-white font-mono">
                         {order.order_number}
-                      </p>
-                      <p className="text-[11px] text-stone-600 dark:text-zinc-400 truncate">
-                        {order.customer_name || 'Cliente mostrador'} · {displayDate}
-                      </p>
+                      </span>
+                      {getStatusBadge(order.status)}
                     </div>
-                  </div>
 
-                  <div className="flex items-center gap-4 shrink-0">
-                    <div className="text-right">
-                      <span className="text-xs sm:text-sm font-bold text-stone-900 dark:text-white font-mono block">
-                        ${parseFloat(order.total_usd).toFixed(2)}
+                    <div className="text-right shrink-0">
+                      <span className="text-xs sm:text-sm font-black text-stone-900 dark:text-white font-mono block">
+                        {formatPrimaryAmount(parseFloat(order.total_usd), primaryCurrency)}
                       </span>
                       {(() => {
+                        if (!hasSecondary) return null;
                         const sec = parseFloat(order.total_secondary || '0');
                         const rawRate = parseFloat(order.exchange_rate_applied || '0');
                         const rate = rawRate > 1.01 ? rawRate : exchangeRate;
-                        const displayBs = sec > 0 ? sec : (rate > 1.01 ? parseFloat(order.total_usd) * rate : 0);
-                        if (displayBs > 0) {
+                        const displaySec = sec > 0 ? sec : (rate > 1.01 ? parseFloat(order.total_usd) * rate : 0);
+                        if (displaySec > 0) {
                           return (
                             <span className="text-[10px] font-mono font-bold text-stone-500 dark:text-zinc-400 block">
-                              Bs. {displayBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              {formatSecondaryAmount(displaySec, secondaryCurrency)}
                             </span>
                           );
                         }
                         return null;
                       })()}
                     </div>
-
-                    <div>{getStatusBadge(order.status)}</div>
-
-                    <Link
-                      href={`/t/${slug}/admin/orders/${order.id}`}
-                      className="p-1.5 rounded-lg text-stone-400 hover:text-stone-900 dark:hover:text-white hover:bg-stone-200/50 dark:hover:bg-zinc-800/50 transition-colors"
-                      title="Ver detalle del pedido"
-                    >
-                      <Eye className="w-4 h-4" />
-                    </Link>
                   </div>
-                </div>
+
+                  <div className="flex items-center justify-between gap-2 text-xs text-stone-600 dark:text-zinc-400">
+                    <p className="truncate min-w-0 font-medium">
+                      {order.customer_name || 'Cliente mostrador'} · {displayDate}
+                    </p>
+                    <ChevronRight className="w-4 h-4 text-stone-400 shrink-0" />
+                  </div>
+                </Link>
               );
             })}
           </div>

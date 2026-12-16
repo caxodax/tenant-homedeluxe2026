@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
+import { createOrderAccessToken } from '@/lib/auth/session';
+import { checkRateLimit, getTrustedClientIp, rateLimitExceededResponse } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,6 +29,16 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
+    const cleanSlug = slug.toLowerCase().trim();
+    const rl = await checkRateLimit(
+      `track:${cleanSlug}:${getTrustedClientIp(request.headers)}`,
+      20,
+      5 * 60_000
+    );
+    if (!rl.allowed) {
+      return rateLimitExceededResponse(rl.resetAt, 'Demasiadas consultas seguidas. Intenta en unos minutos.');
+    }
+
     const url = new URL(request.url);
     const orderNumber = (url.searchParams.get('order') || '').trim().toUpperCase();
     const phone4 = (url.searchParams.get('phone4') || '').replace(/\D/g, '');
@@ -83,6 +95,7 @@ export async function GET(
 
       return res.rows.map((row) => ({
         ...row,
+        access_token: createOrderAccessToken(slug, String(row.id), 60 * 60 * 2),
         customer_name: maskCustomerName(String(row.customer_name || '')),
         delivery_address: maskAddress(row.delivery_address, String(row.delivery_type || 'PICKUP')),
       }));

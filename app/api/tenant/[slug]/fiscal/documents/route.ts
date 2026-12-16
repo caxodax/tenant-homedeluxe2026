@@ -3,6 +3,7 @@ import { withTenantDb } from '@/lib/db';
 import { hasPermission } from '@/lib/auth/rbac';
 import {
   assertValidUuid,
+  isGlobalStoreAccess,
   requireTenantStaffApi,
   resolveAccessibleStoreScope,
   resolveOperationalStoreId,
@@ -10,6 +11,10 @@ import {
 } from '@/lib/auth/tenant-guard';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
 import { tryAutoDispatchEntity } from '@/lib/fiscal/edi-dispatcher';
+import { scheduleAfterResponse } from '@/lib/realtime/server-broadcast';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { invalidateTenantCache } from '@/lib/tenant';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -152,11 +157,21 @@ export async function GET(
           return NextResponse.json({ error: 'No autorizado para esta sucursal' }, { status: 403 });
         }
 
-        const [linesRes, settingsRes, dispatchRes] = await Promise.all([
-          client.query(`SELECT * FROM commercial_document_lines WHERE document_id = $1 ORDER BY line_no ASC`, [detailId]),
-          client.query(`SELECT business_name, primary_currency, secondary_currency FROM settings WHERE key = 'general' LIMIT 1`),
-          client.query(`SELECT * FROM edi_dispatches WHERE entity_type = 'DOCUMENT' AND entity_id = $1 ORDER BY created_at DESC LIMIT 1`, [detailId]),
-        ]);
+        const linesRes = await client.query(
+          `SELECT * FROM commercial_document_lines WHERE document_id = $1 ORDER BY line_no ASC`,
+          [detailId]
+        );
+        const settingsRes = await client.query(
+          `SELECT business_name, primary_currency, secondary_currency FROM settings WHERE key = 'general' LIMIT 1`
+        );
+        const dispatchRes = await client.query(
+          `SELECT id, entity_type, entity_id, action, status, attempt_count, next_retry_at,
+                  external_id, qr_verification_url, cufe, error_code, last_error, created_at, updated_at
+           FROM edi_dispatches
+           WHERE entity_type = 'DOCUMENT' AND entity_id = $1
+           ORDER BY created_at DESC LIMIT 1`,
+          [detailId]
+        );
 
         return NextResponse.json({
           success: true,
@@ -168,14 +183,30 @@ export async function GET(
       });
     }
 
-    // Keyset pagination (< 12 KB scalar headers only, zero lines/payloads)
+    // Server-side sorted page pagination (con compatibilidad keyset si se pasa cursorCreatedAt/cursorId)
     const direction = sp.get('direction');
     const docType = sp.get('documentType');
     const status = sp.get('status');
     const search = (sp.get('search') || '').trim();
     const cursorTs = sp.get('cursorCreatedAt');
     const cursorId = sp.get('cursorId');
-    const limit = Math.min(50, Math.max(1, parseInt(sp.get('limit') || '25', 10)));
+    const hasCursor = Boolean(cursorTs && cursorId);
+    const page = Math.max(1, parseInt(sp.get('page') || '1', 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(sp.get('limit') || '25', 10) || 25));
+    const offset = (page - 1) * limit;
+    const FISCAL_SORT_ALLOWLIST: Record<string, string> = {
+      document: 'd.document_number',
+      party: 'd.party_name',
+      date: 'd.issue_date',
+      total: 'd.total_primary',
+      status: 'd.status',
+    };
+    const sortByKey = (sp.get('sort_by') || '').trim().toLowerCase();
+    const sortDir = (sp.get('sort_dir') || '').trim().toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+    const orderByClause =
+      !hasCursor && FISCAL_SORT_ALLOWLIST[sortByKey]
+        ? `${FISCAL_SORT_ALLOWLIST[sortByKey]} ${sortDir}, d.created_at DESC, d.id DESC`
+        : 'd.created_at DESC, d.id DESC';
 
     return await withTenantDb(schema, null, async (client) => {
       const conds: string[] = ['1=1'];
@@ -199,7 +230,7 @@ export async function GET(
         vals.push(status);
       }
       if (search) {
-        conds.push(`(d.document_number ILIKE $${i} OR d.party_name ILIKE $${i} OR d.party_tax_id_number ILIKE $${i} OR COALESCE(d.control_code, '') ILIKE $${i})`);
+        conds.push(`(d.document_number ILIKE $${i} OR d.party_name ILIKE $${i} OR d.party_tax_id_number ILIKE $${i} OR d.control_code ILIKE $${i})`);
         vals.push(`%${search}%`);
         i++;
       }
@@ -208,40 +239,96 @@ export async function GET(
         vals.push(cursorTs, cursorId);
       }
 
-      vals.push(limit + 1);
-      const q = await client.query(
-        `SELECT d.id, d.direction, d.document_type, d.store_id, s.name AS store_name,
-                d.series_code, d.sequence_number, d.document_number, d.control_code,
-                d.source_order_id, d.origin_document_id, d.converted_to_invoice_id,
-                d.party_name, d.party_tax_id_type, d.party_tax_id_number,
-                d.currency, d.exchange_rate_applied,
-                d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
-                d.payment_surcharge_tax_primary, d.withheld_total_primary,
-                d.total_primary, d.total_secondary, d.balance_due_primary,
-                d.status, d.edi_status, d.issue_date, d.created_at
-         FROM commercial_documents d
-         JOIN stores s ON s.id = d.store_id
-         WHERE ${conds.join(' AND ')}
-         ORDER BY d.created_at DESC, d.id DESC
-         LIMIT $${i}`,
-        vals
-      );
+      if (hasCursor) {
+        vals.push(limit + 1);
+        const q = await client.query(
+          `SELECT d.id, d.direction, d.document_type, d.store_id, s.name AS store_name,
+                  d.series_code, d.sequence_number, d.document_number, d.control_code,
+                  d.source_order_id, d.origin_document_id, d.converted_to_invoice_id,
+                  d.party_name, d.party_tax_id_type, d.party_tax_id_number,
+                  d.currency, d.exchange_rate_applied,
+                  d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
+                  d.payment_surcharge_tax_primary, d.withheld_total_primary,
+                  d.total_primary, d.total_secondary, d.balance_due_primary,
+                  d.status, d.edi_status, d.issue_date, d.created_at
+           FROM commercial_documents d
+           JOIN stores s ON s.id = d.store_id
+           WHERE ${conds.join(' AND ')}
+           ORDER BY ${orderByClause}
+           LIMIT $${i}`,
+          vals
+        );
 
-      const hasMore = q.rows.length > limit;
-      const rows = hasMore ? q.rows.slice(0, limit) : q.rows;
+        const hasMore = q.rows.length > limit;
+        const rows = hasMore ? q.rows.slice(0, limit) : q.rows;
+        const last = rows[rows.length - 1];
+
+        return NextResponse.json({
+          success: true,
+          documents: rows,
+          nextCursor: hasMore && last ? { createdAt: last.created_at, id: last.id } : null,
+        });
+      }
+
+      const limitIdx = i++;
+      const offsetIdx = i++;
+      const pagedSql = `
+        WITH paged_docs AS (
+          SELECT d.id, d.direction, d.document_type, d.store_id,
+                 d.series_code, d.sequence_number, d.document_number, d.control_code,
+                 d.source_order_id, d.origin_document_id, d.converted_to_invoice_id,
+                 d.party_name, d.party_tax_id_type, d.party_tax_id_number,
+                 d.currency, d.exchange_rate_applied,
+                 d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
+                 d.payment_surcharge_tax_primary, d.withheld_total_primary,
+                 d.total_primary, d.total_secondary, d.balance_due_primary,
+                 d.status, d.edi_status, d.issue_date, d.created_at,
+                 COUNT(*) OVER()::int AS _total_count
+          FROM commercial_documents d
+          WHERE ${conds.join(' AND ')}
+          ORDER BY ${orderByClause}
+          LIMIT $${limitIdx} OFFSET $${offsetIdx}
+        )
+        SELECT d.*, s.name AS store_name
+        FROM paged_docs d
+        JOIN stores s ON s.id = d.store_id
+        ORDER BY ${orderByClause}
+      `;
+      const q = await client.query(pagedSql, [...vals, limit, offset]);
+      let total = Number(q.rows[0]?._total_count ?? 0);
+      if (page > 1 && q.rows.length === 0) {
+        const cntRes = await client.query<{ total: number }>(
+          `SELECT COUNT(*)::int AS total FROM commercial_documents d WHERE ${conds.join(' AND ')}`,
+          vals
+        );
+        total = Number(cntRes.rows[0]?.total ?? 0);
+      }
+      const rows = q.rows.map((r: Record<string, unknown>) => {
+        const rest = { ...r };
+        delete rest._total_count;
+        return rest;
+      });
+      const totalPages = Math.max(1, Math.ceil(total / limit));
       const last = rows[rows.length - 1];
 
       return NextResponse.json({
         success: true,
         documents: rows,
-        nextCursor: hasMore && last ? { createdAt: last.created_at, id: last.id } : null,
+        nextCursor:
+          page < totalPages && last ? { createdAt: last.created_at, id: last.id } : null,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages,
+        },
       });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error consultando documentos' }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error consultando documentos', {
+      defaultStatus: 500,
+      logLabel: '[fiscal/documents GET]',
+    });
   }
 }
 
@@ -252,15 +339,6 @@ export async function POST(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug);
-    if (
-      !ctx.isSuperAdmin &&
-      !hasPermission(ctx.staff.role, 'orders', ctx.staff.custom_permissions) &&
-      !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) &&
-      !hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions)
-    ) {
-      throw new TenantAuthError('Sin permisos para emitir o modificar documentos fiscales.', 403);
-    }
-
     const parsed = postDocSchema.safeParse(await request.json());
     if (!parsed.success) {
       return NextResponse.json({ error: 'Datos inválidos', details: parsed.error.flatten() }, { status: 400 });
@@ -268,22 +346,86 @@ export async function POST(
     const payload = parsed.data;
     const schema = ctx.tenant.db_schema_name;
     const staffId = ctx.staffProfileId;
+    const hasFinance = ctx.isSuperAdmin || hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions);
+    const hasPosBilling =
+      hasFinance || (hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions) && ctx.staff.role !== 'WAITER');
 
-    if (payload.action === 'VOID' || payload.action === 'CREDIT_NOTE' || payload.action === 'DEBIT_NOTE') {
-      const canFiscalAdjust =
-        ctx.isSuperAdmin ||
-        hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) ||
-        hasPermission(ctx.staff.role, 'orders', ctx.staff.custom_permissions);
-      if (!canFiscalAdjust) {
-        throw new TenantAuthError('No tienes permisos para anular o ajustar documentos fiscales.', 403);
-      }
+    const requiresFinance =
+      payload.action === 'VOID' ||
+      payload.action === 'CREDIT_NOTE' ||
+      payload.action === 'DEBIT_NOTE' ||
+      payload.action === 'FIX_REJECTED_PARTY' ||
+      (payload.action === 'ISSUE' && (payload.direction === 'PURCHASE' || Boolean(payload.source_cxp_bill_id)));
+
+    if (requiresFinance && !hasFinance) {
+      throw new TenantAuthError('Solo Finanzas, Gerencia o Propietario puede ejecutar esta operación fiscal.', 403);
     }
+    if (!requiresFinance && !hasPosBilling) {
+      throw new TenantAuthError('Sin permisos para emitir documentos fiscales.', 403);
+    }
+
+    const scope = await resolveAccessibleStoreScope(ctx);
+    const isGlobal = isGlobalStoreAccess(ctx);
 
     const rpcResult = await withTenantDb(schema, staffId, async (client) => {
       if (payload.action === 'ISSUE') {
+        assertStoreInScope(scope, payload.store_id, 'sucursal');
+        if (payload.source_order_id) {
+          const ordRes = await client.query<{ store_id: string }>(`SELECT store_id FROM orders WHERE id = $1 LIMIT 1`, [
+            payload.source_order_id,
+          ]);
+          if ((ordRes.rowCount || 0) === 0) throw new TenantAuthError('Pedido origen no encontrado.', 404);
+          assertStoreInScope(scope, ordRes.rows[0].store_id, 'pedido origen');
+        }
+        if (payload.offline_ticket_ref) {
+          const offRes = await client.query<{ store_id: string }>(
+            `SELECT store_id FROM orders WHERE offline_ticket_ref = $1 LIMIT 1`,
+            [payload.offline_ticket_ref]
+          );
+          if ((offRes.rowCount || 0) > 0) {
+            assertStoreInScope(scope, offRes.rows[0].store_id, 'ticket offline');
+          }
+        }
+        if (payload.delivery_note_ids && payload.delivery_note_ids.length > 0) {
+          const dnRes = await client.query<{ id: string; store_id: string }>(
+            `SELECT id, store_id FROM commercial_documents WHERE id = ANY($1::uuid[])`,
+            [payload.delivery_note_ids]
+          );
+          if ((dnRes.rowCount || 0) !== payload.delivery_note_ids.length) {
+            throw new TenantAuthError('Una o más notas de entrega indicadas no existen.', 404);
+          }
+          for (const dn of dnRes.rows) {
+            assertStoreInScope(scope, dn.store_id, 'nota de entrega');
+          }
+        }
+        if (payload.source_cxp_bill_id) {
+          const cxpRes = await client.query<{ store_id: string | null }>(
+            `SELECT gr.store_id
+             FROM cxp_bills b
+             LEFT JOIN cxp_goods_receipts gr ON gr.id = b.goods_receipt_id
+             WHERE b.id = $1 LIMIT 1`,
+            [payload.source_cxp_bill_id]
+          );
+          if ((cxpRes.rowCount || 0) === 0) throw new TenantAuthError('Factura CxP origen no encontrada.', 404);
+          const billStore = cxpRes.rows[0].store_id;
+          if (billStore) {
+            assertStoreInScope(scope, billStore, 'factura CxP');
+          } else if (!isGlobal) {
+            throw new TenantAuthError('Solo acceso global puede vincular facturas CxP corporativas.', 403);
+          }
+        }
+        if (payload.series_id) {
+          const serRes = await client.query<{ store_id: string | null }>(
+            `SELECT store_id FROM document_series WHERE id = $1 LIMIT 1`,
+            [payload.series_id]
+          );
+          if ((serRes.rowCount || 0) === 0) throw new TenantAuthError('Serie fiscal no encontrada.', 404);
+          assertStoreInScope(scope, serRes.rows[0].store_id, 'serie fiscal');
+        }
+
         const scopedStoreId = payload.store_id
-          ? await resolveOperationalStoreId(ctx, payload.store_id)
-          : await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
+          ? await resolveOperationalStoreId(ctx, payload.store_id, { client })
+          : await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true, client });
         const rpcIn = { ...payload, store_id: payload.store_id || scopedStoreId || undefined };
         const res = await client.query(`SELECT platform.rpc_core_issue_document($1, $2::jsonb, $3) AS res`, [
           schema,
@@ -300,10 +442,17 @@ export async function POST(
           entityId: out.document.id,
           newData: { document_number: out.document.document_number, total_primary: out.document.total_primary },
         });
-        return { kind: 'DOCUMENT' as const, data: out };
+        return { kind: 'DOCUMENT' as const, data: out, storeId: rpcIn.store_id ?? out?.document?.store_id ?? null };
       }
 
       if (payload.action === 'CREDIT_NOTE') {
+        const origRes = await client.query<{ store_id: string }>(
+          `SELECT store_id FROM commercial_documents WHERE id = $1 LIMIT 1`,
+          [payload.origin_document_id]
+        );
+        if ((origRes.rowCount || 0) === 0) throw new TenantAuthError('Documento origen no encontrado.', 404);
+        assertStoreInScope(scope, origRes.rows[0].store_id, 'documento origen');
+
         const res = await client.query(`SELECT platform.rpc_core_issue_credit_note($1, $2::jsonb, $3) AS res`, [
           schema,
           JSON.stringify(payload),
@@ -319,10 +468,17 @@ export async function POST(
           entityId: out.document.id,
           newData: { origin_document_id: payload.origin_document_id, total_primary: out.document.total_primary },
         });
-        return { kind: 'DOCUMENT' as const, data: out };
+        return { kind: 'DOCUMENT' as const, data: out, storeId: origRes.rows[0].store_id };
       }
 
       if (payload.action === 'DEBIT_NOTE') {
+        const origRes = await client.query<{ store_id: string }>(
+          `SELECT store_id FROM commercial_documents WHERE id = $1 LIMIT 1`,
+          [payload.origin_document_id]
+        );
+        if ((origRes.rowCount || 0) === 0) throw new TenantAuthError('Documento origen no encontrado.', 404);
+        assertStoreInScope(scope, origRes.rows[0].store_id, 'documento origen');
+
         const res = await client.query(`SELECT platform.rpc_core_issue_debit_note($1, $2::jsonb, $3) AS res`, [
           schema,
           JSON.stringify(payload),
@@ -338,10 +494,17 @@ export async function POST(
           entityId: out.document.id,
           newData: { origin_document_id: payload.origin_document_id, total_primary: out.document.total_primary },
         });
-        return { kind: 'DOCUMENT' as const, data: out };
+        return { kind: 'DOCUMENT' as const, data: out, storeId: origRes.rows[0].store_id };
       }
 
       if (payload.action === 'VOID') {
+        const docRes = await client.query<{ store_id: string }>(
+          `SELECT store_id FROM commercial_documents WHERE id = $1 LIMIT 1`,
+          [payload.document_id]
+        );
+        if ((docRes.rowCount || 0) === 0) throw new TenantAuthError('Documento fiscal no encontrado.', 404);
+        assertStoreInScope(scope, docRes.rows[0].store_id, 'documento fiscal');
+
         const res = await client.query(`SELECT platform.rpc_core_void_document($1, $2, $3, $4) AS res`, [
           schema,
           payload.document_id,
@@ -358,10 +521,17 @@ export async function POST(
           entityId: payload.document_id,
           newData: { reason: payload.reason },
         });
-        return { kind: 'DOCUMENT' as const, data: out };
+        return { kind: 'DOCUMENT' as const, data: out, storeId: docRes.rows[0].store_id };
       }
 
       // FIX_REJECTED_PARTY: corregir datos de receptor tras rechazo EDI 400/422 conservando sequence_number
+      const targetRes = await client.query<{ store_id: string }>(
+        `SELECT store_id FROM commercial_documents WHERE id = $1 LIMIT 1`,
+        [payload.document_id]
+      );
+      if ((targetRes.rowCount || 0) === 0) throw new TenantAuthError('Documento fiscal no encontrado.', 404);
+      assertStoreInScope(scope, targetRes.rows[0].store_id, 'documento fiscal');
+
       const up = await client.query(
         `UPDATE commercial_documents
          SET party_name = $1,
@@ -391,13 +561,41 @@ export async function POST(
          WHERE entity_type = 'DOCUMENT' AND entity_id = $1 AND action = 'ISSUE'`,
         [payload.document_id]
       );
-      return { kind: 'DOCUMENT' as const, data: { success: true, document: up.rows[0] } };
+      await writeTenantAuditLog(client, {
+        actorId: ctx.staff.id,
+        actorName: ctx.staff.full_name,
+        actorRole: ctx.staff.role,
+        action: 'FISCAL_DOCUMENT_PARTY_FIXED',
+        entity: 'commercial_document',
+        entityId: payload.document_id,
+        newData: { party_name: payload.party_name, party_tax_id_number: payload.party_tax_id_number },
+      });
+      return {
+        kind: 'DOCUMENT' as const,
+        data: { success: true, document: up.rows[0] },
+        storeId: targetRes.rows[0].store_id,
+      };
     });
 
+    if (
+      payload.action === 'ISSUE' ||
+      payload.action === 'CREDIT_NOTE' ||
+      payload.action === 'VOID'
+    ) {
+      invalidateTenantCache(slug, 'overlay', 'immediate', rpcResult.storeId);
+    }
+
     const doc = rpcResult.data?.document;
-    let ediDispatchResult = null;
+    let ediDispatchResult: { queued: boolean } | null = null;
     if (doc?.id && doc.edi_status === 'PENDING_SEND') {
-      ediDispatchResult = await tryAutoDispatchEntity(schema, slug, 'DOCUMENT', doc.id);
+      const docId = doc.id;
+      scheduleAfterResponse(() =>
+        tryAutoDispatchEntity(schema, slug, 'DOCUMENT', docId).catch((err) => {
+          console.error('[fiscal/documents after EDI dispatch]', err);
+          return null;
+        })
+      );
+      ediDispatchResult = { queued: true };
     }
 
     return NextResponse.json(
@@ -405,9 +603,9 @@ export async function POST(
       { status: payload.action === 'VOID' || payload.action === 'FIX_REJECTED_PARTY' ? 200 : 201 }
     );
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error procesando documento fiscal' }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error procesando documento fiscal', {
+      defaultStatus: 400,
+      logLabel: '[fiscal/documents POST]',
+    });
   }
 }

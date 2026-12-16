@@ -1,4 +1,4 @@
-import { posDb } from './offline-db';
+import { countPendingPosOfflineRecords } from './offline-db';
 import { processSyncQueue } from './sync-queue';
 
 const HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000; // 15 minutos
@@ -12,6 +12,7 @@ export interface PosConnectivityState {
 }
 
 let heartbeatTimer: NodeJS.Timeout | null = null;
+let activeTenantSlug: string | null = null;
 let currentState: PosConnectivityState = {
   isOnline: false,
   lastHeartbeatAt: null,
@@ -25,15 +26,10 @@ let currentState: PosConnectivityState = {
  * Si detecta reconexión exitosa y existen ventas offline pendientes en IndexedDB,
  * dispara automáticamente el vaciado de la cola (processSyncQueue).
  */
-async function countPendingQueue(): Promise<number> {
-  const [salesCnt, movCnt] = await Promise.all([
-    posDb.sales.where('sync_status').anyOf(['pending', 'failed', 'syncing']).count(),
-    posDb.shift_movements.where('sync_status').anyOf(['pending', 'failed', 'syncing']).count(),
-  ]);
-  return salesCnt + movCnt;
-}
 export function startPosHeartbeat(tenantSlug: string, registerId: string): void {
+  activeTenantSlug = tenantSlug;
   if (heartbeatTimer) return;
+  const countPendingQueue = async () => (await countPendingPosOfflineRecords(tenantSlug)).total;
   
   const beat = async () => {
     try {
@@ -50,7 +46,7 @@ export function startPosHeartbeat(tenantSlug: string, registerId: string): void 
           inContingency: false,
           pendingSalesCount: await countPendingQueue(),
         };
-        
+
         // Si hay ventas o movimientos pendientes y volvimos online, sincronizar
         if (currentState.pendingSalesCount > 0) {
           await processSyncQueue(tenantSlug);
@@ -65,17 +61,17 @@ export function startPosHeartbeat(tenantSlug: string, registerId: string): void 
     } catch {
       const lastBeat = currentState.lastHeartbeatAt;
       const timeSinceLastBeat = lastBeat ? Date.now() - lastBeat : Infinity;
-      
+
       currentState = {
         ...currentState,
         isOnline: false,
         inContingency: timeSinceLastBeat >= CONTINGENCY_THRESHOLD_MS,
       };
     }
-    
+
     dispatchStateUpdate();
   };
-  
+
   beat(); // Ejecutar inmediatamente al abrir la caja
   heartbeatTimer = setInterval(beat, HEARTBEAT_INTERVAL_MS);
 }
@@ -85,14 +81,16 @@ export function stopPosHeartbeat(): void {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  activeTenantSlug = null;
 }
 
 export function getPosConnectivityState(): PosConnectivityState {
   return currentState;
 }
 
-export async function refreshPosPendingCount(): Promise<void> {
-  const pendingSalesCount = await countPendingQueue();
+export async function refreshPosPendingCount(tenantSlug?: string): Promise<void> {
+  const scopeSlug = tenantSlug ?? activeTenantSlug ?? undefined;
+  const pendingSalesCount = (await countPendingPosOfflineRecords(scopeSlug)).total;
   currentState = {
     ...currentState,
     pendingSalesCount,

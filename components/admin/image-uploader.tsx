@@ -49,7 +49,7 @@ export function ImageUploader({
         const quality = path === 'banners' ? 0.92 : 0.82;
         const file = await toWebpFile(rawFile, maxDim, quality);
 
-        // 1. Intentar presigned upload directo a Cloudflare R2
+        // 1. Intentar presigned upload directo al almacenamiento de medios
         let uploadedUrl = '';
         try {
           const presignRes = await fetch('/api/media/presign-upload', {
@@ -59,6 +59,7 @@ export function ImageUploader({
               tenant_slug: tenantSlug,
               filename: file.name,
               content_type: file.type || 'image/webp',
+              content_length: file.size,
               path,
             }),
           });
@@ -86,7 +87,7 @@ export function ImageUploader({
 
         setPreview(uploadedUrl);
         onChange(uploadedUrl);
-        toast.success('Imagen subida exitosamente a Cloudflare R2');
+        toast.success('Imagen subida exitosamente');
       } catch (error) {
         toast.error('Error al subir imagen');
         console.error('Error en ImageUploader:', error);
@@ -166,6 +167,7 @@ export function ImageUploader({
               }}
               className="absolute top-2 right-2 p-1.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white shadow-md transition cursor-pointer"
               title="Quitar imagen"
+              aria-label="Quitar imagen"
             >
               <X className="w-4 h-4" />
             </button>

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowRight,
@@ -49,14 +49,15 @@ export function PluginsManager({
   activePlugins: initialActive,
   onPluginToggled,
 }: PluginsManagerProps) {
-  const [activePlugins, setActivePlugins] = useState<PluginId[]>(() =>
-    normalizePluginList(initialActive)
-  );
+  const initialList = normalizePluginList(initialActive);
+  const propKey = initialList.join(',');
+  const [pluginOverride, setPluginOverride] = useState<{
+    propKey: string;
+    plugins: PluginId[];
+  } | null>(null);
+  const activePlugins =
+    pluginOverride && pluginOverride.propKey === propKey ? pluginOverride.plugins : initialList;
   const [loadingPlugin, setLoadingPlugin] = useState<PluginId | null>(null);
-
-  useEffect(() => {
-    setActivePlugins(normalizePluginList(initialActive));
-  }, [initialActive]);
 
   const handleToggle = async (plugin: PluginDefinition) => {
     const isCurrentlyActive = activePlugins.includes(plugin.id);
@@ -75,9 +76,15 @@ export function PluginsManager({
         throw new Error(data.error || 'No se pudo actualizar el estado del módulo');
       }
 
-      setActivePlugins((prev) =>
-        nextState ? [...prev.filter((p) => p !== plugin.id), plugin.id] : prev.filter((p) => p !== plugin.id)
-      );
+      setPluginOverride((prev) => {
+        const current = prev && prev.propKey === propKey ? prev.plugins : initialList;
+        return {
+          propKey,
+          plugins: nextState
+            ? [...current.filter((p) => p !== plugin.id), plugin.id]
+            : current.filter((p) => p !== plugin.id),
+        };
+      });
 
       if (nextState) {
         toast.success(`${plugin.name} activado`);
@@ -153,23 +160,28 @@ export function PluginsManager({
                     type="button"
                     role="switch"
                     aria-checked={isActive}
+                    aria-label={`Activar o desactivar módulo ${plugin.name}`}
                     disabled={isBusy}
                     onClick={() => handleToggle(plugin)}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:ring-offset-2 disabled:opacity-50 ${
-                      isActive ? 'bg-emerald-500' : 'bg-stone-300 dark:bg-zinc-700'
-                    }`}
+                    className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center shrink-0 cursor-pointer focus:outline-none disabled:opacity-50"
                   >
-                    {isBusy ? (
-                      <span className="absolute inset-0 flex items-center justify-center text-white">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      </span>
-                    ) : (
-                      <span
-                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                          isActive ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
-                    )}
+                    <span
+                      className={`relative inline-flex h-6 w-11 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                        isActive ? 'bg-emerald-500' : 'bg-stone-300 dark:bg-zinc-700'
+                      }`}
+                    >
+                      {isBusy ? (
+                        <span className="absolute inset-0 flex items-center justify-center text-white">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        </span>
+                      ) : (
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                            isActive ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      )}
+                    </span>
                   </button>
                 </div>
 
@@ -203,7 +215,7 @@ export function PluginsManager({
                     {plugin.id === 'food_service' && (
                       <Link
                         href={`/t/${slug}/admin/kds`}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-500 text-white font-extrabold text-xs transition-all shadow-xs active:scale-95"
+                        className="min-h-11 sm:min-h-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-500 text-white font-extrabold text-xs transition-all shadow-xs active:scale-95"
                       >
                         <ChefHat className="w-3.5 h-3.5" />
                         <span>KDS</span>
@@ -211,7 +223,7 @@ export function PluginsManager({
                     )}
                     <Link
                       href={`/t/${slug}${plugin.adminPath}`}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-stone-900 hover:bg-stone-800 dark:bg-white dark:hover:bg-stone-100 text-white dark:text-black font-extrabold text-xs transition-all shadow-xs active:scale-95"
+                      className="min-h-11 sm:min-h-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-stone-900 hover:bg-stone-800 dark:bg-white dark:hover:bg-stone-100 text-white dark:text-black font-extrabold text-xs transition-all shadow-xs active:scale-95"
                     >
                       <span>{plugin.adminLabel || 'Abrir'}</span>
                       <ArrowRight className="w-3.5 h-3.5" />
