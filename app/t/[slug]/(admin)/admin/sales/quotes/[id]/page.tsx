@@ -11,7 +11,8 @@ export default async function QuoteDetailPage({
   params: Promise<{ slug: string; id: string }>;
 }) {
   const { slug, id } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'quotes', 'sales_team');
+  const { tenant, staff, activePlugins } = await requireTenantStaff(slug, 'quotes', 'sales_team');
+  const defaultSecondary = activePlugins.includes('local_venezuela') ? 'VES' : '';
 
   const { quote, items, settings, forbidden } = await withTenantDb(
     tenant.db_schema_name,
@@ -82,7 +83,11 @@ export default async function QuoteDetailPage({
         currentUser={staff}
         quote={quote}
         items={items}
-        settings={settings}
+        settings={
+          settings
+            ? { ...settings, secondary_currency: settings.secondary_currency || defaultSecondary }
+            : { primary_currency: 'USD', secondary_currency: defaultSecondary, exchange_rate: 0 }
+        }
       />
     </div>
   );

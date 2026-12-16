@@ -255,26 +255,27 @@ export async function fetchOfficialBcvRate(): Promise<BcvRateInfo> {
 
     if (res.ok) {
       const json = await res.json();
-      const rates = json.data?.getCountryConversions?.conversionRates || [];
+      type ConvRateRow = { official?: boolean; rateCurrency?: { code?: string }; type?: string; baseValue?: number | string };
+      const rates: ConvRateRow[] = json.data?.getCountryConversions?.conversionRates || [];
       const binance = json.data?.getBinanceP2PAverages;
 
       const officialUsd =
         rates.find(
-          (r: any) =>
+          (r) =>
             r.official === true &&
             r.rateCurrency?.code === 'USD' &&
             (r.type === 'SECONDARY' || r.type === 'OTHER')
         ) ||
-        rates.find((r: any) => r.official === true && r.rateCurrency?.code === 'USD');
+        rates.find((r) => r.official === true && r.rateCurrency?.code === 'USD');
 
       const officialEur =
         rates.find(
-          (r: any) =>
+          (r) =>
             r.official === true &&
             r.rateCurrency?.code === 'EUR' &&
             (r.type === 'SECONDARY' || r.type === 'OTHER')
         ) ||
-        rates.find((r: any) => r.rateCurrency?.code === 'EUR');
+        rates.find((r) => r.rateCurrency?.code === 'EUR');
 
       let usdtRate: number | undefined;
       if (binance?.buyAverage && binance?.sellAverage) {
@@ -385,209 +386,7 @@ export function calculateEffectiveRate(
 }
 
 // ============================================================================
-// 5. EXPORTACIÓN DE LIBRO DE VENTAS SENIAT (CSV)
-// Art. 56 Ley del IVA & Providencia Administrativa SNAT/2011/00071
-// ============================================================================
-
-export interface OrderForSalesBook {
-  id: string;
-  order_number: string;
-  created_at: string | Date;
-  status: string;
-  customer_name?: string | null;
-  customer_id_number?: string | null;
-  total_usd: number;
-  total_ves?: number | null;
-  exchange_rate_applied?: number | null;
-  subtotal_exempt_usd?: number | null;
-  subtotal_taxable_usd?: number | null;
-  iva_amount_usd?: number | null;
-  igtf_amount_usd?: number | null;
-  fiscal_invoice_number?: string | null;
-  fiscal_control_number?: string | null;
-}
-
-export interface SeniatSalesBookEntry {
-  operationNumber: number;
-  date: string;
-  customerRif: string;
-  customerName: string;
-  documentType: 'FACTURA' | 'NOTA_CREDITO' | 'NOTA_DEBITO';
-  invoiceNumber: string;
-  controlNumber: string;
-  affectedInvoiceNumber: string;
-  totalVes: number;
-  exemptVes: number;
-  taxableBaseVes: number;
-  ivaVes: number;
-  igtfBaseVes: number;
-  igtfVes: number;
-  totalUsd: number;
-  exchangeRate: number;
-}
-
-export function buildSeniatSalesBookEntries(orders: OrderForSalesBook[]): SeniatSalesBookEntry[] {
-  const validOrders = orders
-    .filter((o) =>
-      ['PAYMENT_APPROVED', 'PREPARING', 'READY', 'DELIVERING', 'COMPLETED', 'delivered', 'confirmed'].includes(
-        o.status
-      )
-    )
-    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-
-  return validOrders.map((order, idx) => {
-    const rate = Number(order.exchange_rate_applied || 0) > 0 ? Number(order.exchange_rate_applied) : 1;
-    const isExemptUsd = Number(order.subtotal_exempt_usd || 0);
-    const isTaxableUsd =
-      Number(order.subtotal_taxable_usd || 0) || Number((order.total_usd / 1.16).toFixed(2));
-    const ivaUsd =
-      Number(order.iva_amount_usd || 0) || Number((order.total_usd - isTaxableUsd).toFixed(2));
-    const igtfUsd = Number(order.igtf_amount_usd || 0);
-
-    const exemptVes = Number((isExemptUsd * rate).toFixed(2));
-    const taxableBaseVes = Number((isTaxableUsd * rate).toFixed(2));
-    const ivaVes = Number((ivaUsd * rate).toFixed(2));
-    const igtfVes = Number((igtfUsd * rate).toFixed(2));
-    const igtfBaseVes = igtfUsd > 0 ? Number((order.total_usd * rate).toFixed(2)) : 0;
-    const totalVes =
-      Number(order.total_ves || 0) > 0
-        ? Number(order.total_ves)
-        : Number((order.total_usd * rate).toFixed(2));
-
-    const invoiceNum = order.fiscal_invoice_number || `ORD-${order.order_number.replace(/^ORD-/, '')}`;
-    const controlNum = order.fiscal_control_number || `00-${order.order_number.replace(/^ORD-/, '000')}`;
-
-    const d = new Date(order.created_at);
-    const day = d.getDate().toString().padStart(2, '0');
-    const month = (d.getMonth() + 1).toString().padStart(2, '0');
-    const year = d.getFullYear();
-    const formattedDate = `${day}/${month}/${year}`;
-
-    return {
-      operationNumber: idx + 1,
-      date: formattedDate,
-      customerRif: order.customer_id_number || 'V-999999999',
-      customerName: order.customer_name || 'CONSUMIDOR FINAL',
-      documentType: 'FACTURA',
-      invoiceNumber: invoiceNum,
-      controlNumber: controlNum,
-      affectedInvoiceNumber: '',
-      totalVes,
-      exemptVes,
-      taxableBaseVes,
-      ivaVes,
-      igtfBaseVes,
-      igtfVes,
-      totalUsd: Number(order.total_usd),
-      exchangeRate: rate,
-    };
-  });
-}
-
-export function generateSeniatSalesBookCsv(options: {
-  orders: OrderForSalesBook[];
-  businessName: string;
-  rif: string;
-  periodLabel?: string;
-}): string {
-  const { orders, businessName, rif, periodLabel = 'MES EN CURSO' } = options;
-  const entries = buildSeniatSalesBookEntries(orders);
-
-  const lines: string[] = [];
-
-  // Cabecera fiscal obligatoria
-  lines.push('"LIBRO DE VENTAS E INGRESOS (Art. 56 Ley del IVA / Providencia SNAT/2011/00071)"');
-  lines.push(`"CONTRIBUYENTE:","${businessName}"`);
-  lines.push(`"RIF:","${rif}"`);
-  lines.push(`"PERIODO:","${periodLabel}"`);
-  lines.push(`"GENERADO:","${new Date().toLocaleString('es-VE')} (America/Caracas)"`);
-  lines.push('');
-
-  // Columnas legales
-  const headers = [
-    'N° Operación',
-    'Fecha de Emisión',
-    'RIF / C.I. Adquirente',
-    'Nombre o Razón Social',
-    'Tipo Doc.',
-    'N° Factura',
-    'N° Control / Serial MF',
-    'Factura Afectada',
-    'Total Ventas con IVA (Bs.)',
-    'Ventas Exentas (Bs.)',
-    'Base Imponible 16% (Bs.)',
-    'Débito Fiscal IVA 16% (Bs.)',
-    'Base Sujeta IGTF 3% (Bs.)',
-    'IGTF Percibido 3% (Bs.)',
-    'Total Ventas ($ USD)',
-    'Tasa Oficial BCV',
-  ];
-  lines.push(headers.map((h) => `"${h}"`).join(','));
-
-  let sumTotalVes = 0;
-  let sumExemptVes = 0;
-  let sumTaxableVes = 0;
-  let sumIvaVes = 0;
-  let sumIgtfVes = 0;
-  let sumTotalUsd = 0;
-
-  for (const row of entries) {
-    sumTotalVes += row.totalVes;
-    sumExemptVes += row.exemptVes;
-    sumTaxableVes += row.taxableBaseVes;
-    sumIvaVes += row.ivaVes;
-    sumIgtfVes += row.igtfVes;
-    sumTotalUsd += row.totalUsd;
-
-    const line = [
-      row.operationNumber,
-      `"${row.date}"`,
-      `"${row.customerRif}"`,
-      `"${row.customerName.replace(/"/g, '""')}"`,
-      `"${row.documentType}"`,
-      `"${row.invoiceNumber}"`,
-      `"${row.controlNumber}"`,
-      `"${row.affectedInvoiceNumber}"`,
-      row.totalVes.toFixed(2),
-      row.exemptVes.toFixed(2),
-      row.taxableBaseVes.toFixed(2),
-      row.ivaVes.toFixed(2),
-      row.igtfBaseVes.toFixed(2),
-      row.igtfVes.toFixed(2),
-      row.totalUsd.toFixed(2),
-      row.exchangeRate.toFixed(4),
-    ];
-    lines.push(line.join(','));
-  }
-
-  // Fila de resumen de totales
-  lines.push('');
-  const totalRow = [
-    '"TOTALES"',
-    '""',
-    '""',
-    '""',
-    '""',
-    '""',
-    '""',
-    '""',
-    sumTotalVes.toFixed(2),
-    sumExemptVes.toFixed(2),
-    sumTaxableVes.toFixed(2),
-    sumIvaVes.toFixed(2),
-    '""',
-    sumIgtfVes.toFixed(2),
-    sumTotalUsd.toFixed(2),
-    '""',
-  ];
-  lines.push(totalRow.join(','));
-
-  return lines.join('\r\n');
-}
-
-
-// ============================================================================
-// 6. PRESET FISCAL INTERNACIONAL Y EXPORTADORES SENIAT (FASE 22)
+// 5. PRESET FISCAL INTERNACIONAL Y EXPORTADORES SENIAT (FASE 22)
 // ============================================================================
 
 export const VENEZUELA_FISCAL_PRESET: LocalizationFiscalPreset = {
@@ -651,6 +450,27 @@ function toIsoDate(val: unknown): string {
   return String(val || '').slice(0, 10);
 }
 
+/**
+ * PERF-04: Devuelve la fecha YYYY-MM-DD en zona horaria Venezuela (`America/Caracas`, UTC-4).
+ */
+export function getCaracasIsoDate(date: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Caracas',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+/**
+ * SEC-09: Neutraliza CSV Formula Injection (CWE-1236) en celdas con prefijo =, +, -, @, \t o \r.
+ */
+export function sanitizeCsvCell(value: unknown): string {
+  const flat = String(value ?? '').replace(/[\r\n]+/g, ' ');
+  const safe = /^[\t\r]|^\s*[=+\-@]/.test(flat) ? `'${flat}` : flat;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 export function generateLedgerCsvFromCommercialDocs(options: {
   direction: 'SALE' | 'PURCHASE';
   docs: CommercialDocForLedger[];
@@ -664,20 +484,20 @@ export function generateLedgerCsvFromCommercialDocs(options: {
     : 'LIBRO DE COMPRAS FISCAL (Providencia SNAT/2011/00071)';
 
   const out: string[] = [
-    `"${title}"`,
-    `"CONTRIBUYENTE:","${businessName.replace(/"/g, '""')}"`,
-    `"RIF:","${rif}"`,
-    `"PERIODO:","${periodLabel}"`,
+    sanitizeCsvCell(title),
+    `"CONTRIBUYENTE:",${sanitizeCsvCell(businessName)}`,
+    `"RIF:",${sanitizeCsvCell(rif)}`,
+    `"PERIODO:",${sanitizeCsvCell(periodLabel)}`,
     '',
     [
       'Nro Operación', 'Fecha', 'RIF Tercero', 'Nombre / Razón Social', 'Tipo Doc.',
       'Nro Documento', 'Nro Control', 'Doc. Afectado', 'Estado',
       'Exento (Bs.)', 'Base Imponible (Bs.)', 'IVA (Bs.)', 'IGTF (Bs.)', 'Total (Bs.)', 'Total Divisa', 'Tasa',
-    ].map((h) => `"${h}"`).join(','),
+    ].map((h) => sanitizeCsvCell(h)).join(','),
   ];
 
   docs.forEach((d, idx) => {
-    const rate = Math.max(Number(d.exchange_rate_applied || 1), 1);
+    const rate = Math.max(Number(d.exchange_rate_applied || 1), 0.0001);
     const sign = d.status === 'VOIDED' ? 0 : d.document_type === 'CREDIT_NOTE' ? -1 : 1;
     const exemptSec = Number(d.subtotal_exempt_primary || 0) * rate * sign;
     const taxableSec = Number(d.subtotal_taxable_primary || 0) * rate * sign;
@@ -694,14 +514,14 @@ export function generateLedgerCsvFromCommercialDocs(options: {
 
     out.push([
       idx + 1,
-      `"${toIsoDate(d.issue_date)}"`,
-      `"${partyDoc}"`,
-      `"${String(d.party_name || '').replace(/"/g, '""')}"`,
-      `"${docTag}"`,
-      `"${d.document_number}"`,
-      `"${d.control_code || ''}"`,
-      `"${d.origin_document_number || ''}"`,
-      `"${d.status}"`,
+      sanitizeCsvCell(toIsoDate(d.issue_date)),
+      sanitizeCsvCell(partyDoc),
+      sanitizeCsvCell(d.party_name || ''),
+      sanitizeCsvCell(docTag),
+      sanitizeCsvCell(d.document_number),
+      sanitizeCsvCell(d.control_code || ''),
+      sanitizeCsvCell(d.origin_document_number || ''),
+      sanitizeCsvCell(d.status),
       exemptSec.toFixed(2),
       taxableSec.toFixed(2),
       taxSec.toFixed(2),
@@ -743,7 +563,7 @@ export function generateSeniatIvaWithholdingTxt(options: {
   const cleanAgent = options.agentRif.toUpperCase().replace(/[^VEJG0-9]/g, '');
   return options.lines
     .map((l) => {
-      const rate = Math.max(Number(l.exchange_rate_applied || 1), 1);
+      const rate = Math.max(Number(l.exchange_rate_applied || 1), 0.0001);
       const supplierRif = `${l.party_tax_id_type || 'J'}${l.party_tax_id_number}`.replace(/[^VEJG0-9]/g, '');
       const docType = l.referenced_doc_type === 'CREDIT_NOTE' ? '03' : l.referenced_doc_type === 'DEBIT_NOTE' ? '02' : '01';
       return [
@@ -784,7 +604,7 @@ export function generateSeniatIslrWithholdingXml(options: {
   const cleanAgent = escapeXml(options.agentRif.toUpperCase().replace(/[^VEJG0-9]/g, ''));
   const details = options.lines
     .map((l) => {
-      const rate = Math.max(Number(l.exchange_rate_applied || 1), 1);
+      const rate = Math.max(Number(l.exchange_rate_applied || 1), 0.0001);
       const rifRetenido = escapeXml(`${l.party_tax_id_type || 'J'}${l.party_tax_id_number}`.replace(/[^VEJG0-9]/g, ''));
       const fechaIso = toIsoDate(l.referenced_doc_date);
       const fechaFmt = `${fechaIso.slice(8, 10)}/${fechaIso.slice(5, 7)}/${fechaIso.slice(0, 4)}`;

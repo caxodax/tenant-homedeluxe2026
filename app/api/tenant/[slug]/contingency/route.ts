@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getCachedTenantShell } from '@/lib/tenant';
+import { getCachedTenantHeartbeat, isTenantInContingency } from '@/lib/tenant';
+import { checkRateLimit, getTrustedClientIp, rateLimitExceededResponse } from '@/lib/rate-limit';
 
 const CONTINGENCY_CACHE_HEADERS = {
   'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=120',
@@ -7,22 +8,30 @@ const CONTINGENCY_CACHE_HEADERS = {
 };
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ slug: string }> }
 ) {
   try {
     const { slug } = await params;
-    const shell = await getCachedTenantShell(slug);
+    const rl = await checkRateLimit(
+      `pub-contingency:${slug.toLowerCase()}:${getTrustedClientIp(request.headers)}`,
+      120,
+      60_000
+    );
+    if (!rl.allowed) {
+      return rateLimitExceededResponse(rl.resetAt);
+    }
+    const heartbeat = await getCachedTenantHeartbeat(slug);
 
-    if (!shell) {
+    if (!heartbeat) {
       return NextResponse.json({ inContingency: false }, { headers: CONTINGENCY_CACHE_HEADERS });
     }
 
     return NextResponse.json(
       {
-        inContingency: shell.inContingency,
-        lastHeartbeatAt: shell.tenant.last_pos_heartbeat_at,
-        mode: shell.tenant.contingency_offline_mode,
+        inContingency: isTenantInContingency(heartbeat),
+        lastHeartbeatAt: heartbeat.last_pos_heartbeat_at,
+        mode: heartbeat.contingency_offline_mode,
       },
       { headers: CONTINGENCY_CACHE_HEADERS }
     );

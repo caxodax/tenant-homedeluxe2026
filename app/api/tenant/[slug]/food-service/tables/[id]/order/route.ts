@@ -1,8 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
-import { openTable, sendToKitchen } from '@/lib/plugins/food-service';
+import {
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveOperationalStoreId,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { resolveServerCatalogPrices } from '@/lib/orders/authoritative-pricing';
 import { withTenantDb } from '@/lib/db';
+import { extractIdempotencyKey } from '@/lib/idempotency';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { scheduleTenantKdsBroadcast } from '@/lib/realtime/server-broadcast';
+import { invalidateTenantCache } from '@/lib/tenant';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,13 +19,13 @@ const TableOrderItemSchema = z.object({
   product_id: z.string().uuid(),
   variant_id: z.string().uuid().optional().nullable(),
   product_name: z.string().min(1),
-  quantity: z.number().int().min(1),
-  unit_price_primary: z.number().min(0),
+  quantity: z.number().int().min(1).max(999),
+  unit_price_primary: z.number().min(0).optional(),
   modifiers: z
     .array(
       z.object({
-        id: z.string().optional(),
-        name: z.string(),
+        id: z.string().uuid(),
+        name: z.string().optional(),
         price: z.number().optional(),
       })
     )
@@ -30,6 +39,7 @@ const TableOrderInputSchema = z.object({
   covers: z.number().int().min(1).optional().default(2),
   customer_name: z.string().max(120).optional().nullable(),
   notes: z.string().max(300).optional().nullable(),
+  idempotency_key: z.string().trim().uuid().optional().nullable(),
 });
 
 export async function POST(
@@ -38,10 +48,16 @@ export async function POST(
 ) {
   try {
     const { slug, id: tableId } = await params;
-    const { tenant, staff, staffProfileId } = await requireTenantStaffApi(slug, 'pos', 'food_service');
+    assertValidUuid(tableId, 'table_id');
+    const ctx = await requireTenantStaffApi(slug, 'pos', 'food_service');
+    const { tenant, staff, staffProfileId } = ctx;
     const body = await request.json();
 
-    const parsed = TableOrderInputSchema.safeParse(body);
+    const headerKey = extractIdempotencyKey(body?.idempotency_key, request.headers);
+    const parsed = TableOrderInputSchema.safeParse({
+      ...body,
+      idempotency_key: headerKey ?? body?.idempotency_key,
+    });
     if (!parsed.success) {
       return NextResponse.json(
         { error: 'Datos de comanda inválidos', details: parsed.error.flatten() },
@@ -49,61 +65,96 @@ export async function POST(
       );
     }
 
-    const { items, covers, customer_name, notes } = parsed.data;
+    const { items, covers, customer_name, notes, idempotency_key } = parsed.data;
+    const idempKey = idempotency_key ?? headerKey ?? null;
 
-    // 1. Abrir mesa o recuperar ticket abierto
-    const openResult = await openTable(
-      tenant.db_schema_name,
-      tableId,
-      staffProfileId,
-      covers,
-      notes || null
-    );
-    const ticketId = openResult?.ticket_id as string;
-    if (!ticketId) {
-      return NextResponse.json({ error: 'No se pudo abrir o recuperar el ticket de la mesa.' }, { status: 500 });
-    }
-
-    // 2. Crear orden atómica en la sede real de la mesa vía rpc_core_create_order (descuento de stock + recetas)
+    // Transacción única atómica: bloqueo FOR UPDATE OF t -> apertura de mesa -> orden -> KDS (rollback completo si falla KDS)
     const created = await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
       const tableRes = await client.query(
-        `SELECT t.label, COALESCE(t.store_id, z.store_id) AS store_id
+        `SELECT t.id, t.label, COALESCE(t.store_id, z.store_id) AS store_id
          FROM fs_tables t
          LEFT JOIN fs_zones z ON z.id = t.zone_id
-         WHERE t.id = $1`,
+         WHERE t.id = $1
+         FOR UPDATE OF t`,
         [tableId]
       );
       if ((tableRes.rowCount || 0) === 0) {
         throw new TenantAuthError('La mesa indicada no existe.', 404);
       }
-      const tableLabel = tableRes.rows[0]?.label || 'Sala';
-      let storeId = tableRes.rows[0]?.store_id as string | null;
-
-      if (!storeId) {
+      const tableLabel = String(tableRes.rows[0]?.label || 'Sala');
+      let rawStoreId = tableRes.rows[0]?.store_id as string | null;
+      if (!rawStoreId) {
         const storeRes = await client.query(
           `SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
         );
-        storeId = storeRes.rows[0]?.id || null;
+        rawStoreId = storeRes.rows[0]?.id || null;
       }
+      const storeId = await resolveOperationalStoreId(ctx, rawStoreId, { client });
       if (!storeId) {
         throw new TenantAuthError('No existe una sucursal activa configurada.', 400);
+      }
+
+      const storeTzRes = await client.query<{ timezone: string | null }>(
+        `SELECT timezone FROM stores WHERE id = $1 LIMIT 1`,
+        [storeId]
+      );
+      const productIds = Array.from(new Set(items.map((it) => it.product_id)));
+      const out86Res = await client.query<{ product_id: string; name: string }>(
+        `SELECT d.product_id, COALESCE(p.name, d.product_id::text) AS name
+         FROM fs_daily_86 d
+         LEFT JOIN products p ON p.id = d.product_id
+         WHERE d.store_id = $1
+           AND d.service_date = platform.fn_store_local_date($2)
+           AND d.is_86 = true
+           AND d.product_id = ANY($3::uuid[])`,
+        [storeId, storeTzRes.rows[0]?.timezone || null, productIds]
+      );
+      if ((out86Res.rowCount || 0) > 0) {
+        const names86 = out86Res.rows.map((r) => r.name).join(', ');
+        throw new TenantAuthError(`Productos agotados hoy (86): ${names86}`, 409);
+      }
+
+      const openRes = await client.query<{ res: { ticket_id?: string } }>(
+        `SELECT platform.rpc_fs_open_table($1, $2, $3, $4, $5, $6) AS res`,
+        [tenant.db_schema_name, tableId, staffProfileId, covers, notes || null, idempKey]
+      );
+      const ticketId = openRes.rows[0]?.res?.ticket_id;
+      if (!ticketId) {
+        throw new TenantAuthError('No se pudo abrir o recuperar el ticket de la mesa.', 400);
       }
 
       const settingsRes = await client.query(
         `SELECT exchange_rate, value FROM settings WHERE key = 'general' LIMIT 1`
       );
-      const exchangeRate = Math.max(Number(settingsRes.rows[0]?.exchange_rate || 1), 1);
-      const recipesEnabled = settingsRes.rows[0]?.value?.features?.recipes_enabled !== false;
+      const exchangeRate = Math.max(Number(settingsRes.rows[0]?.exchange_rate || 1), 0.0001);
+      const settingsVal = (settingsRes.rows[0]?.value || {}) as Record<string, unknown>;
+      const recipesEnabled = (settingsVal?.features as Record<string, unknown> | undefined)?.recipes_enabled !== false;
       if (!recipesEnabled) {
         await client.query(`SELECT set_config('app.skip_recipe_consumption', 'true', true)`);
       }
 
-      const subtotal = items.reduce(
-        (acc, it) => acc + Math.round(it.unit_price_primary * it.quantity * 100) / 100,
+      const pricedLines = await resolveServerCatalogPrices(client, storeId, items);
+      const subtotal = pricedLines.reduce((acc, line) => acc + line.total_price_primary, 0);
+      const taxableSubtotal = pricedLines.reduce(
+        (acc, line) => (line.is_tax_exempt ? acc : acc + line.total_price_primary),
         0
       );
-      const totalPrimary = Math.round(subtotal * 100) / 100;
-      const totalSecondary = Math.round(totalPrimary * exchangeRate * 100) / 100;
+      const nestedTaxes =
+        settingsVal.taxes && typeof settingsVal.taxes === 'object'
+          ? (settingsVal.taxes as Record<string, unknown>)
+          : null;
+      const taxEnabled = Boolean(nestedTaxes?.tax_enabled ?? settingsVal.tax_enabled ?? true);
+      const taxRate = Math.max(0, Number(nestedTaxes?.tax_rate ?? settingsVal.tax_rate ?? 16)) / 100;
+      const pricesIncludeTax = Boolean(
+        nestedTaxes?.prices_include_tax ?? settingsVal.prices_include_tax ?? false
+      );
+      const taxPrimary =
+        taxEnabled && taxRate > 0 && !pricesIncludeTax
+          ? Number((taxableSubtotal * taxRate).toFixed(2))
+          : 0;
+      const subtotalPrimary = Number(subtotal.toFixed(2));
+      const totalPrimary = Number((subtotalPrimary + taxPrimary).toFixed(2));
+      const totalSecondary = Number((totalPrimary * exchangeRate).toFixed(2));
 
       const orderNote = [
         `Mesa ${tableLabel}`,
@@ -119,9 +170,10 @@ export async function POST(
         customer_name: customer_name?.trim() || `Mesa ${tableLabel}`,
         customer_phone: '0000000000',
         delivery_type: 'DINE_IN',
-        subtotal_primary: totalPrimary,
+        idempotency_key: idempKey || undefined,
+        subtotal_primary: subtotalPrimary,
         discount_primary: 0.0,
-        tax_primary: 0.0,
+        tax_primary: taxPrimary,
         shipping_primary: 0.0,
         total_primary: totalPrimary,
         total_secondary: totalSecondary,
@@ -129,22 +181,18 @@ export async function POST(
         sales_rep_id: staffProfileId,
         seller_id: staffProfileId,
         notes: orderNote,
-        items: items.map((it) => {
-          const lineTotal = Math.round(it.unit_price_primary * it.quantity * 100) / 100;
-          return {
-            product_id: it.product_id,
-            product_name: it.product_name,
-            quantity: it.quantity,
-            unit_price_primary: it.unit_price_primary,
-            total_price_primary: lineTotal,
-            metadata: {
-              variant_id: it.variant_id || null,
-              modifiers: it.modifiers || [],
-              prep_notes: it.prep_notes?.trim() || null,
-              is_custom_quote: true,
-            },
-          };
-        }),
+        items: items.map((it, idx) => ({
+          product_id: it.product_id,
+          product_name: pricedLines[idx].product_name,
+          quantity: it.quantity,
+          unit_price_primary: pricedLines[idx].unit_price_primary,
+          total_price_primary: pricedLines[idx].total_price_primary,
+          metadata: {
+            variant_id: it.variant_id || null,
+            modifiers: it.modifiers || [],
+            prep_notes: it.prep_notes?.trim() || null,
+          },
+        })),
       };
 
       const rpcRes = await client.query(
@@ -153,10 +201,26 @@ export async function POST(
       );
       const ordOut = rpcRes.rows[0]?.res;
       if (!ordOut?.success || !ordOut?.order_id) {
-        throw new Error('No se pudo registrar la comanda de mesa.');
+        throw new TenantAuthError('No se pudo registrar la comanda de mesa.', 400);
       }
-      const orderId = ordOut.order_id as string;
-      const orderNumber = ordOut.order_number as string;
+      const orderId = String(ordOut.order_id);
+      const orderNumber = String(ordOut.order_number);
+
+      if (ordOut.idempotent === true) {
+        const existingRoundRes = await client.query<{ ticket_id: string; round: number }>(
+          `SELECT ticket_id, round FROM fs_ticket_orders WHERE order_id = $1 LIMIT 1`,
+          [orderId]
+        );
+        return {
+          idempotent: true,
+          ticketId: existingRoundRes.rows[0]?.ticket_id || ticketId,
+          orderId,
+          orderNumber,
+          tableLabel,
+          round: Number(existingRoundRes.rows[0]?.round || 1),
+          totalPrimary: Number(ordOut.total_primary ?? totalPrimary),
+        };
+      }
 
       await client.query(`UPDATE orders SET status = 'PREPARING', updated_at = now() WHERE id = $1`, [orderId]);
 
@@ -188,22 +252,37 @@ export async function POST(
         [tableId]
       );
 
+      await client.query(
+        `SELECT platform.rpc_fs_send_to_kitchen($1, $2, $3, $4::jsonb) AS res`,
+        [tenant.db_schema_name, orderId, ticketId, JSON.stringify(prepNotesMap)]
+      );
+
       return {
+        idempotent: false,
+        storeId,
+        ticketId,
         orderId,
         orderNumber,
         tableLabel,
         round: nextRound,
         totalPrimary,
-        prepNotesMap,
       };
     });
 
-    // 3. Disparar comanda al KDS (Cocina)
-    await sendToKitchen(tenant.db_schema_name, created.orderId, ticketId, created.prepNotesMap);
+    if (!created.idempotent) {
+      invalidateTenantCache(slug, 'overlay', 'immediate', created.storeId);
+      scheduleTenantKdsBroadcast(slug, {
+        type: 'TICKET_CREATED',
+        ticketId: created.ticketId,
+        orderId: created.orderId,
+        storeId: created.storeId,
+      });
+    }
 
     return NextResponse.json({
       success: true,
-      ticket_id: ticketId,
+      idempotent: created.idempotent,
+      ticket_id: created.ticketId,
       order_id: created.orderId,
       order_number: created.orderNumber,
       table_label: created.tableLabel,
@@ -211,13 +290,9 @@ export async function POST(
       total_primary: created.totalPrimary,
     });
   } catch (error) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error sending table order to kitchen:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error interno del servidor' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(error, 'Error interno del servidor', {
+      defaultStatus: 500,
+      logLabel: '[food-service/tables order POST]',
+    });
   }
 }

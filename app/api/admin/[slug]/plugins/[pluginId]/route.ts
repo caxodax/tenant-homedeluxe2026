@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { pool } from '@/lib/db';
 import {
   assertCanManageTenantPlugin,
+  assertGlobalStoreAccess,
   requireTenantStaffApi,
   TenantAuthError,
 } from '@/lib/auth/tenant-guard';
@@ -60,6 +61,7 @@ export async function PATCH(
     }
 
     const ctx = await requireTenantStaffApi(slug, 'settings');
+    assertGlobalStoreAccess(ctx, 'configuración global de módulos y plugins');
     const body = await request.json();
     const def = PLUGIN_REGISTRY[pluginId];
 

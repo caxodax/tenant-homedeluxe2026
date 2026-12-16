@@ -85,3 +85,18 @@
     will-change: transform, opacity;
   }
 }
+
+/* UX-06 / R2-19: Anti-zoom iOS Safari (<640px) para inputs/selects/textareas y combobox sin afectar tamaños grandes ni desktop */
+@media (max-width: 639px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="hidden"]):not([class*="text-lg"]):not([class*="text-xl"]):not([class*="text-2xl"]):not([class*="text-3xl"]),
+  select:not([class*="text-lg"]):not([class*="text-xl"]):not([class*="text-2xl"]):not([class*="text-3xl"]),
+  textarea:not([class*="text-lg"]):not([class*="text-xl"]):not([class*="text-2xl"]):not([class*="text-3xl"]),
+  button[role="combobox"]:not([class*="text-lg"]):not([class*="text-xl"]):not([class*="text-2xl"]):not([class*="text-3xl"]) {
+    font-size: 1rem;
+  }
+}
+
+.dark select option {
+  background-color: #18181b;
+  color: #f4f4f5;
+}

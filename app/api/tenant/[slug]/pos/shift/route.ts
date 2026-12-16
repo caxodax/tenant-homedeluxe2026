@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type { PoolClient } from 'pg';
-import { pool, withTenantDb } from '@/lib/db';
+import { withTenantDb } from '@/lib/db';
 import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { fetchTenantPaymentMethods, writeTenantAuditLog } from '@/lib/payment-methods';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import {
+  convertCurrencyAmount,
+  fetchLatestCrossRates,
+  resolveCashMethodCurrency,
+  resolveTenantSecondaryCurrency,
+} from '@/lib/currency';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -23,42 +30,43 @@ const closeShiftSchema = z.object({
   cashier_notes: z.string().max(500).optional(),
 });
 
-async function getActivePlugins(tenantId: string): Promise<string[]> {
-  const res = await pool.query(
-    `SELECT plugin_id FROM platform.tenant_plugins WHERE tenant_id = $1 AND is_active = true`,
-    [tenantId]
-  );
-  return res.rows.map((r: { plugin_id: string }) => r.plugin_id);
-}
-
 async function loadShiftSummary(
   client: PoolClient,
   schemaName: string,
   shiftId: string,
   activePlugins: string[]
 ) {
-  const [rpcRes, rawMethods] = await Promise.all([
-    client.query(
-      `SELECT platform.rpc_core_compute_shift_expected($1::text, $2::uuid) AS res`,
-      [schemaName, shiftId]
-    ),
-    fetchTenantPaymentMethods(client, { activePlugins, onlyActive: true, channel: 'pos' }),
-  ]);
+  const rpcRes = await client.query(
+    `SELECT platform.rpc_core_compute_shift_expected($1::text, $2::uuid) AS res`,
+    [schemaName, shiftId]
+  );
+  const rawMethods = await fetchTenantPaymentMethods(client, {
+    activePlugins,
+    onlyActive: true,
+    channel: 'pos',
+  });
 
   const summary = rpcRes.rows[0]?.res || {};
   const expectedByMethod: Record<string, number> = summary.expectedByMethod || {};
   const primaryCurrency = String(summary.primaryCurrency || 'USD').toUpperCase();
-  const secondaryCurrency = String(summary.secondaryCurrency || 'VES').toUpperCase();
+  const secondaryCurrency = resolveTenantSecondaryCurrency(
+    summary.secondaryCurrency,
+    primaryCurrency,
+    activePlugins.includes('local_venezuela')
+  );
 
-  const methods = rawMethods.map((m) => ({ code: m.code, name: m.name, currency: m.currency }));
+  const methods = rawMethods.map((m) => ({
+    code: m.code,
+    name: m.name,
+    currency: resolveCashMethodCurrency(m.code, primaryCurrency, secondaryCurrency, m.currency),
+  }));
   const seen = new Set(methods.map((m) => m.code));
   for (const k of Object.keys(expectedByMethod)) {
     if (!seen.has(k)) {
-      const isLocal = k === 'CASH_LOCAL' || k === 'PAGO_MOVIL';
       methods.push({
         code: k,
-        name: k === 'CASH_LOCAL' ? `Efectivo ${secondaryCurrency}` : k,
-        currency: isLocal ? secondaryCurrency : primaryCurrency,
+        name: k === 'CASH_LOCAL' ? `Efectivo ${secondaryCurrency}` : k === 'CASH_EUR' ? 'Efectivo Euros (€)' : k,
+        currency: resolveCashMethodCurrency(k, primaryCurrency, secondaryCurrency),
       });
     }
   }
@@ -79,11 +87,17 @@ function handleError(err: unknown) {
   if (err instanceof TenantAuthError) {
     return NextResponse.json({ error: err.message }, { status: err.statusCode });
   }
-  console.error('POS Shift API error:', err);
-  return NextResponse.json(
-    { error: err instanceof Error ? err.message : 'Error en operación de caja' },
-    { status: 400 }
-  );
+  const pgCode = (err as { code?: string } | null)?.code;
+  if (pgCode === '23505') {
+    return NextResponse.json(
+      { error: 'La caja ya tiene un turno abierto.' },
+      { status: 409 }
+    );
+  }
+  return safeApiErrorResponse(err, 'Error en operación de caja', {
+    defaultStatus: 400,
+    logLabel: '[pos/shift]',
+  });
 }
 
 export async function GET(
@@ -95,52 +109,47 @@ export async function GET(
     const ctx = await requireTenantStaffApi(slug, 'pos');
     const { tenant } = ctx;
     const storeId = await resolveOperationalStoreId(ctx, request.nextUrl.searchParams.get('store_id'));
-    const activePlugins = await getActivePlugins(tenant.id);
+    const activePlugins = [...ctx.activePlugins];
 
     const payload = await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const [regRes, openRes, historyRes, posSettingsRes] = await Promise.all([
-        client.query(
-          `SELECT id, name, code, store_id FROM cash_registers WHERE is_active = true ${storeId ? 'AND store_id = $1' : ''} ORDER BY code ASC`,
-          storeId ? [storeId] : []
-        ),
-        client.query(
-          `SELECT cs.*, cr.name AS register_name, cr.code AS register_code, cr.store_id
-           FROM cash_shifts cs
-           JOIN cash_registers cr ON cr.id = cs.register_id
-           WHERE cs.status = 'OPEN' ${storeId ? 'AND cr.store_id = $1' : ''}
-           ORDER BY cs.opened_at DESC
-           LIMIT 1`,
-          storeId ? [storeId] : []
-        ),
-        client.query(
-          `SELECT cs.*, cr.name AS register_name, cr.code AS register_code, cr.store_id
-           FROM cash_shifts cs
-           JOIN cash_registers cr ON cr.id = cs.register_id
-           ${storeId ? 'WHERE cr.store_id = $1' : ''}
-           ORDER BY cs.opened_at DESC
-           LIMIT 12`,
-          storeId ? [storeId] : []
-        ),
-        client.query(
-          `SELECT
-             (value->'pos'->>'max_drawer_cash_alert_primary')::numeric AS max_drawer_cash_alert_primary,
-             (value->'pos'->>'max_cash_out_no_approval_primary')::numeric AS max_cash_out_no_approval_primary
-           FROM settings WHERE key = 'general' LIMIT 1`
-        ),
-      ]);
+      const regRes = await client.query(
+        `SELECT id, name, code, store_id FROM cash_registers WHERE is_active = true ${storeId ? 'AND store_id = $1' : ''} ORDER BY code ASC`,
+        storeId ? [storeId] : []
+      );
+      const openRes = await client.query(
+        `SELECT cs.*, cr.name AS register_name, cr.code AS register_code, cr.store_id
+         FROM cash_shifts cs
+         JOIN cash_registers cr ON cr.id = cs.register_id
+         WHERE cs.status = 'OPEN' ${storeId ? 'AND cr.store_id = $1' : ''}
+         ORDER BY cs.opened_at DESC
+         LIMIT 1`,
+        storeId ? [storeId] : []
+      );
+      const historyRes = await client.query(
+        `SELECT cs.*, cr.name AS register_name, cr.code AS register_code, cr.store_id
+         FROM cash_shifts cs
+         JOIN cash_registers cr ON cr.id = cs.register_id
+         ${storeId ? 'WHERE cr.store_id = $1' : ''}
+         ORDER BY cs.opened_at DESC
+         LIMIT 12`,
+        storeId ? [storeId] : []
+      );
+      const posSettingsRes = await client.query(
+        `SELECT
+           (value->'pos'->>'max_drawer_cash_alert_primary')::numeric AS max_drawer_cash_alert_primary,
+           (value->'pos'->>'max_cash_out_no_approval_primary')::numeric AS max_cash_out_no_approval_primary
+         FROM settings WHERE key = 'general' LIMIT 1`
+      );
 
       const activeShift = openRes.rows[0] || null;
       let shiftSummary = null;
       let shiftMovements: unknown[] = [];
       if (activeShift) {
-        const [summaryData, movRes] = await Promise.all([
-          loadShiftSummary(client, tenant.db_schema_name, activeShift.id, activePlugins),
-          client.query(
-            `SELECT * FROM cash_shift_movements WHERE shift_id = $1 ORDER BY created_at DESC LIMIT 50`,
-            [activeShift.id]
-          ),
-        ]);
-        shiftSummary = summaryData;
+        shiftSummary = await loadShiftSummary(client, tenant.db_schema_name, activeShift.id, activePlugins);
+        const movRes = await client.query(
+          `SELECT * FROM cash_shift_movements WHERE shift_id = $1 ORDER BY created_at DESC LIMIT 50`,
+          [activeShift.id]
+        );
         shiftMovements = movRes.rows;
       }
 
@@ -156,10 +165,16 @@ export async function GET(
         max_cash_out_no_approval_primary:
           rawMaxNoApp !== null && rawMaxNoApp !== undefined ? Number(rawMaxNoApp) : 50,
         recent_shifts: historyRes.rows,
+        operator: {
+          full_name: ctx.staff.full_name,
+          role: ctx.staff.role,
+        },
       };
     });
 
-    return NextResponse.json(payload);
+    return NextResponse.json(payload, {
+      headers: { 'Cache-Control': 'private, no-store, max-age=0' },
+    });
   } catch (err) {
     return handleError(err);
   }
@@ -184,7 +199,7 @@ export async function POST(
       );
     }
 
-    const activePlugins = await getActivePlugins(tenant.id);
+    const activePlugins = [...ctx.activePlugins];
 
     const opened = await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
       const regRes = await client.query(
@@ -200,7 +215,7 @@ export async function POST(
         register = fallbackReg.rows[0];
       }
       if (!register) {
-        throw new Error('No hay cajas registradoras activas configuradas');
+        throw new TenantAuthError('No hay cajas registradoras activas configuradas', 400);
       }
 
       const existingOpen = await client.query(
@@ -208,7 +223,7 @@ export async function POST(
         [register.id]
       );
       if ((existingOpen.rowCount || 0) > 0) {
-        throw new Error(`La caja ${register.code} ya tiene un turno abierto.`);
+        throw new TenantAuthError(`La caja ${register.code} ya tiene un turno abierto.`, 409);
       }
 
       // Resolver UUID válido en staff_profiles (cash_shifts.cashier_id NOT NULL FK)
@@ -225,7 +240,7 @@ export async function POST(
         cashierUuid = ownerRes.rows[0]?.id || null;
       }
       if (!cashierUuid) {
-        throw new Error('No se encontró un perfil de staff válido para abrir el turno');
+        throw new TenantAuthError('No se encontró un perfil de staff válido para abrir el turno', 400);
       }
 
       const ins = await client.query(
@@ -286,7 +301,7 @@ export async function PATCH(
       );
     }
 
-    const activePlugins = await getActivePlugins(tenant.id);
+    const activePlugins = [...ctx.activePlugins];
 
     const closeResult = await withTenantDb(tenant.db_schema_name, staff.id, async (client) => {
       const shiftRes = await client.query(
@@ -294,14 +309,15 @@ export async function PATCH(
          FROM cash_shifts cs
          JOIN cash_registers cr ON cr.id = cs.register_id
          WHERE cs.id = $1 AND cs.status = 'OPEN'
-         LIMIT 1`,
+         LIMIT 1
+         FOR UPDATE OF cs`,
         [parsed.data.shift_id]
       );
       if ((shiftRes.rowCount || 0) === 0) {
-        throw new Error('Turno de caja no encontrado o ya fue cerrado.');
+        throw new TenantAuthError('Turno de caja no encontrado o ya fue cerrado.', 404);
       }
       const shift = shiftRes.rows[0];
-      await resolveOperationalStoreId(ctx, shift.store_id);
+      await resolveOperationalStoreId(ctx, shift.store_id, { client });
       const computed = await loadShiftSummary(client, tenant.db_schema_name, shift.id, activePlugins);
 
       // Asegurar simetría exacta de claves entre expected_by_method y actual_by_method
@@ -333,31 +349,39 @@ export async function PATCH(
       );
       const vaultTransfers: unknown[] = [];
       if (cashEntries.length > 0) {
-        const [rateRes, storeRes] = await Promise.all([
-          client.query(
-            `SELECT COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate FROM settings WHERE key = 'general' LIMIT 1`
-          ),
-          client.query(`SELECT name FROM stores WHERE id = $1 LIMIT 1`, [shift.store_id]),
-        ]);
+        const rateRes = await client.query(
+          `SELECT COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate FROM settings WHERE key = 'general' LIMIT 1`
+        );
+        const storeRes = await client.query(`SELECT name FROM stores WHERE id = $1 LIMIT 1`, [shift.store_id]);
         const rate = Math.max(Number(rateRes.rows[0]?.exchange_rate || 1), 0.0001);
+        const crossRates = activePlugins.includes('local_venezuela') ? await fetchLatestCrossRates(client) : null;
+        const methodCurByCode = new Map(computed.methods.map((m) => [m.code, m.currency]));
         const storeName = String(storeRes.rows[0]?.name || 'Sede');
 
         for (const [method, amount] of cashEntries) {
-          const isSecondary = method === 'CASH_LOCAL';
-          const cur = isSecondary ? computed.secondaryCurrency : computed.primaryCurrency;
+          const cur = resolveCashMethodCurrency(
+            method,
+            computed.primaryCurrency,
+            computed.secondaryCurrency,
+            methodCurByCode.get(method)
+          );
           const amtOrig = Number(amount.toFixed(2));
-          const amtPri =
-            isSecondary && cur !== computed.primaryCurrency && rate > 0
-              ? Number((amtOrig / rate).toFixed(2))
-              : amtOrig;
+          const amtPri = convertCurrencyAmount({
+            amount: amtOrig,
+            fromCurrency: cur,
+            toCurrency: computed.primaryCurrency,
+            primaryCurrency: computed.primaryCurrency,
+            secondaryCurrency: computed.secondaryCurrency,
+            exchangeRate: rate,
+            rateVesUsd: crossRates?.rateVesUsd,
+            rateEurUsd: crossRates?.rateEurUsd,
+          });
 
-          const existingVault = await client.query(
-            `SELECT id FROM cxp_payment_accounts
+          const findVaultSql = `SELECT id FROM cxp_payment_accounts
              WHERE store_id = $1 AND account_scope = 'STORE_SAFE_VAULT' AND is_active = true
                AND upper(COALESCE(currency, $2)) = $2
-             ORDER BY is_default DESC, created_at ASC LIMIT 1`,
-            [shift.store_id, cur]
-          );
+             ORDER BY is_default DESC, created_at ASC LIMIT 1`;
+          const existingVault = await client.query(findVaultSql, [shift.store_id, cur]);
           let vaultId = existingVault.rows[0]?.id;
           if (!vaultId) {
             const hasDefRes = await client.query(
@@ -369,10 +393,25 @@ export async function PATCH(
               `INSERT INTO cxp_payment_accounts (
                  name, type, store_id, account_scope, currency, track_running_balance, is_default
                ) VALUES ($1, 'CASH', $2, 'STORE_SAFE_VAULT', $3, true, $4)
+               ON CONFLICT DO NOTHING
                RETURNING id`,
               [`Bóveda Efectivo ${cur} — ${storeName}`, shift.store_id, cur, hasDefRes.rowCount === 0]
             );
-            vaultId = insVault.rows[0].id;
+            vaultId = insVault.rows[0]?.id;
+            if (!vaultId) {
+              const retryVault = await client.query(findVaultSql, [shift.store_id, cur]);
+              vaultId = retryVault.rows[0]?.id;
+            }
+            if (!vaultId) {
+              const nonDefVault = await client.query(
+                `INSERT INTO cxp_payment_accounts (
+                   name, type, store_id, account_scope, currency, track_running_balance, is_default
+                 ) VALUES ($1, 'CASH', $2, 'STORE_SAFE_VAULT', $3, true, false)
+                 RETURNING id`,
+                [`Bóveda Efectivo ${cur} — ${storeName}`, shift.store_id, cur]
+              );
+              vaultId = nonDefVault.rows[0].id;
+            }
           }
 
           const txRes = await client.query(

@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { pool, withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { withTenantDb } from '@/lib/db';
+import {
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  resolveOperationalStoreId,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,7 +24,16 @@ export async function GET(
     const storeId = await resolveOperationalStoreId(ctx, url.searchParams.get('store_id'), {
       allowConsolidatedForManagers: true,
     });
-    const limit = parseInt(url.searchParams.get('limit') || '100', 10);
+    const rawLimit = url.searchParams.get('limit');
+    if (rawLimit !== null && (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1)) {
+      return NextResponse.json(
+        { error: 'El parámetro limit debe ser un entero positivo.' },
+        { status: 400 }
+      );
+    }
+    const limit = Math.min(rawLimit ? Number(rawLimit) : 100, 200);
+    const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
+    const offset = (page - 1) * limit;
 
     const dispatches = await withTenantDb(schema, null, async (client) => {
       let query = `
@@ -31,7 +47,7 @@ export async function GET(
           o.total_primary AS order_total_primary,
           o.total_secondary AS order_total_secondary,
           COALESCE((SELECT primary_currency FROM settings WHERE key = 'general' LIMIT 1), 'USD') AS order_currency,
-          COALESCE((SELECT secondary_currency FROM settings WHERE key = 'general' LIMIT 1), 'VES') AS order_secondary_currency,
+          (SELECT NULLIF(trim(secondary_currency), '') FROM settings WHERE key = 'general' LIMIT 1) AS order_secondary_currency,
           d.full_name AS driver_name,
           d.phone AS driver_phone,
           d.license_plate AS driver_plate,
@@ -56,26 +72,29 @@ export async function GET(
         LEFT JOIN df_drivers d ON r.driver_id = d.id
       `;
 
-      const values: (string | number)[] = [];
+      const baseValues: (string | number)[] = [];
       const conditions: string[] = [];
       if (status) {
-        values.push(status);
-        conditions.push(`r.status = $${values.length}`);
+        baseValues.push(status);
+        conditions.push(`r.status = $${baseValues.length}`);
       }
       if (storeId) {
-        values.push(storeId);
-        conditions.push(`o.store_id = $${values.length}`);
+        baseValues.push(storeId);
+        conditions.push(`o.store_id = $${baseValues.length}`);
       }
 
-      if (conditions.length > 0) {
-        query += ` WHERE ${conditions.join(' AND ')}`;
+      const whereSql = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+      query += `${whereSql} ORDER BY r.created_at DESC LIMIT $${baseValues.length + 1} OFFSET $${baseValues.length + 2}`;
+
+      const res = await client.query(query, [...baseValues, limit, offset]);
+      let total = Number(res.rows[0]?._total_count ?? 0);
+      if (page > 1 && res.rows.length === 0) {
+        const cntRes = await client.query<{ total: number }>(
+          `SELECT COUNT(*)::int AS total FROM df_dispatch_routes r LEFT JOIN orders o ON r.order_id = o.id${whereSql}`,
+          baseValues
+        );
+        total = Number(cntRes.rows[0]?.total ?? 0);
       }
-
-      query += ` ORDER BY r.created_at DESC LIMIT $${values.length + 1}`;
-      values.push(limit);
-
-      const res = await client.query(query, values);
-      const total = Number(res.rows[0]?._total_count ?? 0);
       const rows = res.rows.map(({ _total_count: _ignored, ...rest }) => rest);
       return { rows, total };
     });
@@ -83,7 +102,12 @@ export async function GET(
     return NextResponse.json({
       success: true,
       dispatches: dispatches.rows,
-      pagination: { total: dispatches.total, limit },
+      pagination: {
+        page,
+        limit,
+        total: dispatches.total,
+        totalPages: Math.max(1, Math.ceil(dispatches.total / limit)),
+      },
     });
   } catch (error) {
     if (error instanceof TenantAuthError) {
@@ -102,34 +126,38 @@ export async function POST(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'orders', 'delivery_fleet');
     const schema = ctx.tenant.db_schema_name;
-    const scopedStoreId = await resolveOperationalStoreId(ctx, null, {
-      allowConsolidatedForManagers: true,
-    });
 
     const body = await request.json();
     const { order_id, ...dispatchData } = body;
 
-    if (!order_id) {
+    if (!order_id || typeof order_id !== 'string') {
       return NextResponse.json({ error: 'Se requiere order_id' }, { status: 400 });
     }
+    assertValidUuid(order_id, 'order_id');
 
-    if (scopedStoreId) {
-      const ordCheck = await withTenantDb(schema, null, async (client) =>
-        client.query(`SELECT store_id FROM orders WHERE id = $1 LIMIT 1`, [order_id])
+    const dispatch = await withTenantDb(schema, ctx.staffProfileId, async (client) => {
+      const scope = await resolveAccessibleStoreScope(ctx, undefined, { client });
+      const ordCheck = await client.query<{ store_id: string | null }>(
+        `SELECT store_id FROM orders WHERE id = $1 LIMIT 1`,
+        [order_id]
       );
-      if (!ordCheck.rows[0] || ordCheck.rows[0].store_id !== scopedStoreId) {
-        return NextResponse.json({ error: 'Pedido fuera del alcance de tu sucursal' }, { status: 403 });
+      if ((ordCheck.rowCount || 0) === 0) {
+        throw new TenantAuthError('Pedido no encontrado.', 404);
       }
-    }
+      assertStoreInScope(scope, ordCheck.rows[0].store_id, 'pedido', {
+        allowNullForGlobalOnly: true,
+      });
 
-    const res = await pool.query(
-      `SELECT platform.rpc_df_create_dispatch($1, $2, $3::jsonb) AS result`,
-      [schema, order_id, JSON.stringify(dispatchData)]
-    );
+      const res = await client.query(
+        `SELECT platform.rpc_df_create_dispatch($1, $2, $3::jsonb) AS result`,
+        [schema, order_id, JSON.stringify(dispatchData)]
+      );
+      return res.rows[0]?.result;
+    });
 
     return NextResponse.json({
       success: true,
-      dispatch: res.rows[0]?.result,
+      dispatch,
     });
   } catch (error: unknown) {
     if (error instanceof TenantAuthError) {

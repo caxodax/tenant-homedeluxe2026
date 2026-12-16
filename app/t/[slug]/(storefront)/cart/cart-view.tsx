@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import Image from 'next/image';
 import { useCart } from '@/lib/cart/cart-store';
 import { useHasMounted } from '@/lib/cart/use-cart-hydrated';
 import Link from 'next/link';
@@ -8,15 +9,26 @@ import {
   ShoppingCart, ArrowLeft, Plus, Minus, Trash2, 
   Store, ShieldCheck, ArrowRight, Package, ChevronDown, ChevronUp, AlertTriangle
 } from 'lucide-react';
+import { ModalPortal } from '@/components/ui/modal-portal';
+import { getCurrencySymbol } from '@/lib/utils';
 
 interface CartViewProps {
   slug: string;
   pickupAddress: string;
   exchangeRate?: number | null;
   primaryCurrency?: string;
+  secondaryCurrency?: string | null;
+  isLocalVenezuela?: boolean;
 }
 
-export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 'USD' }: CartViewProps) {
+export function CartView({
+  slug,
+  pickupAddress,
+  exchangeRate,
+  primaryCurrency = 'USD',
+  secondaryCurrency = null,
+  isLocalVenezuela = false,
+}: CartViewProps) {
   const hasMounted = useHasMounted();
   const items = useCart((state) => state.items);
   const totalItems = useCart((state) => state.getTotalItems());
@@ -33,8 +45,10 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
   };
 
   const effectiveRate = Number(exchangeRate || 0);
-  const totalVes = effectiveRate > 0 ? (totalPrice * effectiveRate).toFixed(2) : null;
-  const currencySymbol = primaryCurrency === 'EUR' ? '€' : '$';
+  const hasSecondary = Boolean(secondaryCurrency && secondaryCurrency !== primaryCurrency && effectiveRate > 0);
+  const totalSecondary = hasSecondary ? (totalPrice * effectiveRate).toFixed(2) : null;
+  const currencySymbol = getCurrencySymbol(primaryCurrency);
+  const secondarySymbol = secondaryCurrency ? getCurrencySymbol(secondaryCurrency) : '';
 
   if (!hasMounted) {
     return (
@@ -78,8 +92,9 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
         <div className="flex items-center gap-3">
           <Link
             href={`/t/${slug}`}
-            className="w-10 h-10 rounded-2xl bg-white dark:bg-zinc-900 border border-stone-300 dark:border-zinc-700 flex items-center justify-center text-stone-800 dark:text-zinc-200 hover:text-stone-950 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-zinc-800 transition shadow-xs"
+            className="min-w-11 min-h-11 sm:w-10 sm:h-10 rounded-2xl bg-white dark:bg-zinc-900 border border-stone-300 dark:border-zinc-700 flex items-center justify-center text-stone-800 dark:text-zinc-200 hover:text-stone-950 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-zinc-800 transition shadow-xs shrink-0"
             title="Volver a la tienda"
+            aria-label="Volver a la tienda"
           >
             <ArrowLeft className="w-5 h-5" />
           </Link>
@@ -97,7 +112,7 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
         <button
           type="button"
           onClick={() => setShowClearConfirm(true)}
-          className="text-xs font-bold text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 flex items-center gap-1.5 self-start sm:self-center cursor-pointer transition-colors px-2.5 py-1.5 rounded-xl hover:bg-red-50 dark:hover:bg-red-950/30"
+          className="min-h-11 sm:min-h-9 text-xs font-bold text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 flex items-center gap-1.5 self-start sm:self-center cursor-pointer transition-colors px-3 py-1.5 rounded-xl hover:bg-red-50 dark:hover:bg-red-950/30"
         >
           <Trash2 className="w-4 h-4" />
           <span>Vaciar Carrito</span>
@@ -123,8 +138,14 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
                   <div className="flex items-start gap-3.5 min-w-0 flex-1">
                     <div className="w-14 h-14 rounded-xl bg-stone-100 dark:bg-zinc-800 overflow-hidden flex items-center justify-center shrink-0 border border-stone-200 dark:border-zinc-700">
                       {item.image_url ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={item.image_url} alt={item.product_name} className="w-full h-full object-cover" />
+                        <Image
+                          src={item.image_url}
+                          alt={item.product_name}
+                          width={56}
+                          height={56}
+                          sizes="56px"
+                          className="w-full h-full object-cover"
+                        />
                       ) : (
                         <Package className="w-6 h-6 text-stone-500 dark:text-zinc-400" />
                       )}
@@ -151,7 +172,7 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
                                 <button
                                   type="button"
                                   onClick={() => toggleItemExpand(itemKey)}
-                                  className="inline-flex items-center gap-0.5 text-[11px] font-bold text-amber-800 dark:text-amber-400 hover:underline cursor-pointer bg-amber-500/10 px-1.5 py-0.5 rounded-md"
+                                  className="min-h-11 sm:min-h-0 inline-flex items-center gap-0.5 text-[11px] font-bold text-amber-800 dark:text-amber-400 hover:underline cursor-pointer bg-amber-500/10 px-2.5 sm:px-1.5 py-0.5 rounded-md"
                                 >
                                   <span>Ver {item.selected_modifiers!.length} extras</span>
                                   <ChevronDown className="w-3 h-3" />
@@ -167,7 +188,7 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
                                 <button
                                   type="button"
                                   onClick={() => toggleItemExpand(itemKey)}
-                                  className="inline-flex items-center gap-0.5 text-[11px] font-bold text-amber-800 dark:text-amber-400 hover:underline cursor-pointer"
+                                  className="min-h-11 sm:min-h-0 inline-flex items-center gap-0.5 text-[11px] font-bold text-amber-800 dark:text-amber-400 hover:underline cursor-pointer"
                                 >
                                   <span>Ocultar detalle</span>
                                   <ChevronUp className="w-3 h-3" />
@@ -205,7 +226,7 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
                       <button
                         type="button"
                         onClick={() => updateQuantity(itemKey, item.quantity - 1)}
-                        className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-700 text-stone-900 dark:text-white flex items-center justify-center hover:bg-stone-200 dark:hover:bg-zinc-600 transition cursor-pointer shadow-2xs"
+                        className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 sm:w-7 sm:h-7 rounded-lg bg-white dark:bg-zinc-700 text-stone-900 dark:text-white flex items-center justify-center hover:bg-stone-200 dark:hover:bg-zinc-600 transition cursor-pointer shadow-2xs"
                         aria-label="Restar 1 unidad"
                       >
                         <Minus className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -218,7 +239,7 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
                         onClick={() => updateQuantity(itemKey, item.quantity + 1)}
                         disabled={item.max_stock <= 0 || item.quantity >= item.max_stock}
                         title={item.quantity >= item.max_stock ? `Tope de stock alcanzado (${item.max_stock} uds)` : 'Sumar 1 unidad'}
-                        className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-700 text-stone-900 dark:text-white flex items-center justify-center hover:bg-stone-200 dark:hover:bg-zinc-600 transition cursor-pointer shadow-2xs disabled:opacity-30 disabled:cursor-not-allowed"
+                        className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 sm:w-7 sm:h-7 rounded-lg bg-white dark:bg-zinc-700 text-stone-900 dark:text-white flex items-center justify-center hover:bg-stone-200 dark:hover:bg-zinc-600 transition cursor-pointer shadow-2xs disabled:opacity-30 disabled:cursor-not-allowed"
                         aria-label="Sumar 1 unidad"
                       >
                         <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -229,15 +250,15 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
                       <p className="text-base font-black font-mono text-stone-950 dark:text-white">
                         {currencySymbol}{subtotal.toFixed(2)}
                       </p>
-                      {effectiveRate > 0 && (
+                      {hasSecondary && (
                         <p className="text-xs font-mono font-bold text-amber-700 dark:text-amber-400">
-                          Bs. {(subtotal * effectiveRate).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          {secondarySymbol} {(subtotal * effectiveRate).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </p>
                       )}
                       <button
                         type="button"
                         onClick={() => removeItem(itemKey)}
-                        className="text-xs font-bold text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 mt-1 cursor-pointer hover:underline"
+                        className="min-h-11 sm:min-h-0 px-2 sm:px-0 inline-flex items-center text-xs font-bold text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 mt-1 cursor-pointer hover:underline"
                       >
                         Eliminar
                       </button>
@@ -276,11 +297,13 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
                 </span>
               </div>
 
-              {totalVes && (
+              {totalSecondary && (
                 <div className="flex justify-between items-baseline pt-1">
-                  <span className="text-xs font-extrabold text-stone-800 dark:text-zinc-200">Total Bolívares (BCV)</span>
+                  <span className="text-xs font-extrabold text-stone-800 dark:text-zinc-200">
+                    {isLocalVenezuela ? 'Total Bolívares (BCV)' : `Total en ${secondaryCurrency}`}
+                  </span>
                   <span className="text-base font-black font-mono text-stone-950 dark:text-white">
-                    Bs. {Number(totalVes).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    {secondarySymbol} {Number(totalSecondary).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
                 </div>
               )}
@@ -316,7 +339,7 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
 
       {/* Modal Defensivo de Confirmación para Vaciar Carrito (Img 6b) */}
       {showClearConfirm && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-200">
+        <ModalPortal isOpen={showClearConfirm} onClose={() => setShowClearConfirm(false)}>
           <div className="bg-white dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 rounded-3xl max-w-sm w-full p-6 shadow-2xl space-y-4">
             <div className="w-12 h-12 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
               <AlertTriangle className="w-6 h-6" />
@@ -335,7 +358,7 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
               <button
                 type="button"
                 onClick={() => setShowClearConfirm(false)}
-                className="flex-1 py-2.5 px-4 rounded-xl border border-stone-300 dark:border-zinc-700 text-stone-800 dark:text-zinc-200 font-bold text-xs hover:bg-stone-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+                className="flex-1 min-h-11 sm:min-h-10 py-2.5 px-4 rounded-xl border border-stone-300 dark:border-zinc-700 text-stone-800 dark:text-zinc-200 font-bold text-xs hover:bg-stone-100 dark:hover:bg-zinc-800 transition cursor-pointer"
               >
                 Cancelar
               </button>
@@ -345,13 +368,13 @@ export function CartView({ slug, pickupAddress, exchangeRate, primaryCurrency = 
                   clearCart();
                   setShowClearConfirm(false);
                 }}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs shadow-md transition cursor-pointer"
+                className="flex-1 min-h-11 sm:min-h-10 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs shadow-md transition cursor-pointer"
               >
                 Sí, Vaciar
               </button>
             </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
     </div>
   );

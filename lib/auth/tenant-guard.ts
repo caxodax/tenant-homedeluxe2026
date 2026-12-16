@@ -1,9 +1,14 @@
-import { cookies } from 'next/headers';
+import { cache } from 'react';
+import { createHash } from 'crypto';
+import { cookies, headers } from 'next/headers';
 import { redirect } from 'next/navigation';
+import { sanitizeNextPath } from './safe-redirect';
 import { createClient } from '@/lib/supabase/server';
 import { assertValidTenantSchema, pool } from '@/lib/db';
+import { getTenantRecordRaw } from '@/lib/tenant';
 import type { PoolClient } from 'pg';
 import {
+  isSuperAdminMfaEnforced,
   LOGOUT_FLAG_COOKIE,
   STAFF_SESSION_COOKIE,
   verifySignedSessionToken,
@@ -19,6 +24,10 @@ import {
   PLUGIN_REGISTRY,
   type PluginId,
 } from '@/lib/plugins/registry';
+import {
+  ADMIN_STORE_COOKIE,
+  parseAdminStoreCookie,
+} from '@/lib/admin/admin-shell-logic';
 
 export interface TenantStaffContext {
   user: { id: string; email?: string | null };
@@ -29,8 +38,10 @@ export interface TenantStaffContext {
     db_schema_name: string;
     status: string;
     plan_id: string;
+    max_stores?: number;
     storefront_enabled: boolean;
     hidden_modules: string[];
+    local_venezuela_config?: Record<string, unknown> | null;
   };
   staff: {
     id: string;
@@ -46,7 +57,24 @@ export interface TenantStaffContext {
   /** Lista normalizada de plugins contratados y activos en `platform.tenant_plugins` */
   activePlugins: PluginId[];
   isSuperAdmin?: boolean;
+  impersonatedBy?: { adminId: string; adminEmail: string } | null;
   isDevFallback?: boolean;
+}
+
+export function isAllowedSuperAdminEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  const allowRaw = process.env.ALLOWED_ADMIN_EMAILS?.trim();
+  if (!allowRaw) {
+    return process.env.NODE_ENV !== 'production';
+  }
+  const allowed = allowRaw
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowed.length === 0) {
+    return process.env.NODE_ENV !== 'production';
+  }
+  return allowed.includes(email.trim().toLowerCase());
 }
 
 export class TenantAuthError extends Error {
@@ -60,38 +88,32 @@ export class TenantAuthError extends Error {
   }
 }
 
-async function resolveTenantContext(
+export const resolveTenantContext = cache(async (
   slug: string
 ): Promise<
   | { ok: true; ctx: TenantStaffContext }
   | { ok: false; reason: 'not_found' | 'maintenance' | 'unauthenticated'; tenant?: TenantStaffContext['tenant'] }
-> {
+> => {
   const normalizedSlug = slug.toLowerCase().trim();
+  const rawTenant = await getTenantRecordRaw(normalizedSlug);
 
-  const tenantRes = await pool.query(
-    `SELECT t.id, t.slug, t.name, t.db_schema_name, t.status, t.plan_id,
-            COALESCE(t.storefront_enabled, true) AS storefront_enabled,
-            COALESCE(t.hidden_modules, '{}'::text[]) AS hidden_modules,
-            COALESCE(
-              ARRAY(
-                SELECT tp.plugin_id
-                FROM platform.tenant_plugins tp
-                WHERE tp.tenant_id = t.id AND tp.is_active = true
-              ),
-              '{}'::text[]
-            ) AS active_plugins
-     FROM platform.tenants t
-     WHERE t.slug = $1`,
-    [normalizedSlug]
-  );
-
-  if (tenantRes.rowCount === 0) {
+  if (!rawTenant) {
     return { ok: false, reason: 'not_found' };
   }
 
-  const { active_plugins: rawActivePlugins, ...tenant } = tenantRes.rows[0];
-  tenant.db_schema_name = assertValidTenantSchema(tenant.db_schema_name);
-  const activePlugins = normalizePluginList(rawActivePlugins);
+  const tenant: TenantStaffContext['tenant'] = {
+    id: rawTenant.id,
+    slug: rawTenant.slug,
+    name: rawTenant.name,
+    db_schema_name: assertValidTenantSchema(rawTenant.db_schema_name),
+    status: rawTenant.status,
+    plan_id: rawTenant.plan_id,
+    max_stores: Number(rawTenant.max_stores ?? 1),
+    storefront_enabled: rawTenant.storefront_enabled,
+    hidden_modules: Array.isArray(rawTenant.hidden_modules) ? rawTenant.hidden_modules : [],
+    local_venezuela_config: rawTenant.local_venezuela_config ?? null,
+  };
+  const activePlugins = normalizePluginList(rawTenant.active_plugins ?? []);
 
   if (tenant.status !== 'active' && tenant.status !== 'trial') {
     return { ok: false, reason: 'maintenance', tenant };
@@ -105,104 +127,142 @@ async function resolveTenantContext(
     return { ok: false, reason: 'unauthenticated', tenant };
   }
 
-  // 1. Verificar sesión nativa de Supabase Auth
-  try {
-    const supabase = await createClient();
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (user && user.email) {
-      let staffRes = await pool.query(
-        `SELECT id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids FROM "${tenant.db_schema_name}".staff_profiles
-         WHERE auth_user_id = $1 AND is_active = true
-         LIMIT 1`,
-        [user.id]
-      );
-
-      // Auto-vincular por email si el staff fue invitado previamente sin auth_user_id
-      if ((staffRes.rowCount || 0) === 0) {
-        staffRes = await pool.query(
-          `UPDATE "${tenant.db_schema_name}".staff_profiles
-           SET auth_user_id = $1, updated_at = now()
-           WHERE lower(email) = lower($2) AND auth_user_id IS NULL AND is_active = true
-           RETURNING id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids`,
-          [user.id, user.email]
-        );
-      }
-
-      if ((staffRes.rowCount || 0) > 0) {
-        return {
-          ok: true,
-          ctx: { user, tenant, staff: staffRes.rows[0], staffProfileId: staffRes.rows[0].id, activePlugins },
-        };
-      }
-
-      // Acceso supervisor de Super Admin
-      const adminRes = await pool.query(
-        `SELECT id, full_name, email FROM platform.super_admins WHERE lower(email) = lower($1) AND is_active = true LIMIT 1`,
-        [user.email]
-      );
-      if ((adminRes.rowCount || 0) > 0) {
-        return {
-          ok: true,
-          ctx: {
-            user,
-            tenant,
-            isSuperAdmin: true,
-            staffProfileId: null,
-            activePlugins,
-            staff: {
-              id: adminRes.rows[0].id,
-              role: 'OWNER',
-              full_name: adminRes.rows[0].full_name || 'Super Admin',
-              email: adminRes.rows[0].email,
-            },
-          },
-        };
-      }
-
+  // PERF-02 / R3-11: Verificar PRIMERO cookie HMAC local; si está presente e inválida/revocada, fallar cerrado sin fallback
+  const sessionToken = cookieStore.get(STAFF_SESSION_COOKIE)?.value;
+  if (sessionToken !== undefined) {
+    const sessionPayload = verifySignedSessionToken(sessionToken);
+    if (!sessionPayload) {
       return { ok: false, reason: 'unauthenticated', tenant };
     }
-  } catch {
-    // Continuar con cookie de sesión firmada
-  }
 
-  // 2. Verificar cookie de sesión firmada (Staff / POS / Super Admin)
-  const sessionToken = cookieStore.get(STAFF_SESSION_COOKIE)?.value;
-  const sessionPayload = verifySignedSessionToken(sessionToken);
-
-  if (sessionPayload) {
     if (
       sessionPayload.kind === 'tenant_staff' &&
       sessionPayload.schemaName === tenant.db_schema_name
     ) {
       const staffRes = await pool.query(
-        `SELECT id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids FROM "${tenant.db_schema_name}".staff_profiles
+        `SELECT id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids, token_version
+         FROM "${tenant.db_schema_name}".staff_profiles
          WHERE id = $1 AND is_active = true
          LIMIT 1`,
         [sessionPayload.staffId]
       );
       if ((staffRes.rowCount || 0) > 0) {
         const s = staffRes.rows[0];
-        return {
-          ok: true,
-          ctx: {
-            user: { id: s.id, email: s.email },
-            tenant,
-            staff: s,
-            staffProfileId: s.id,
-            activePlugins,
-          },
-        };
+        if (typeof sessionPayload.ver === 'number' && sessionPayload.ver === Number(s.token_version ?? 1)) {
+          if (sessionPayload.impersonatedBy?.adminId) {
+            let admValid = false;
+            try {
+              const admCheck = await pool.query<{ ok: boolean }>(
+                `SELECT platform.rpc_verify_super_admin_active($1::uuid, $2::integer) AS ok`,
+                [
+                  sessionPayload.impersonatedBy.adminId,
+                  typeof sessionPayload.impersonatedBy.adminVer === 'number'
+                    ? sessionPayload.impersonatedBy.adminVer
+                    : null,
+                ]
+              );
+              admValid = admCheck.rows[0]?.ok === true;
+            } catch {
+              admValid = false;
+            }
+            if (!admValid) {
+              return { ok: false, reason: 'unauthenticated', tenant };
+            }
+            const impId =
+              sessionPayload.jti ||
+              createHash('sha256').update(sessionToken).digest('hex').slice(0, 32);
+            let isRevoked = true;
+            try {
+              const revCheck = await pool.query<{ revoked: boolean }>(
+                `SELECT platform.rpc_is_impersonation_revoked($1) AS revoked`,
+                [impId]
+              );
+              isRevoked = revCheck.rows[0]?.revoked !== false;
+            } catch {
+              isRevoked = true;
+            }
+            if (isRevoked) {
+              return { ok: false, reason: 'unauthenticated', tenant };
+            }
+          }
+          return {
+            ok: true,
+            ctx: {
+              user: { id: s.id, email: s.email },
+              tenant,
+              staff: s,
+              staffProfileId: s.id,
+              activePlugins,
+              impersonatedBy: sessionPayload.impersonatedBy ?? null,
+            },
+          };
+        }
       }
-    } else if (sessionPayload.kind === 'super_admin') {
-      const adminRes = await pool.query(
-        `SELECT id, full_name, email FROM platform.super_admins WHERE id = $1 AND is_active = true LIMIT 1`,
-        [sessionPayload.staffId]
-      );
-      if ((adminRes.rowCount || 0) > 0) {
-        const adm = adminRes.rows[0];
+      return { ok: false, reason: 'unauthenticated', tenant };
+    }
+
+    if (
+      sessionPayload.kind === 'super_admin' &&
+      isAllowedSuperAdminEmail(sessionPayload.email)
+    ) {
+      let rpcValid = false;
+      try {
+        const vRes = await pool.query<{ ok: boolean }>(
+          `SELECT platform.rpc_verify_super_admin_active($1::uuid, $2::integer) AS ok`,
+          [
+            sessionPayload.staffId,
+            typeof sessionPayload.ver === 'number' ? sessionPayload.ver : -1,
+          ]
+        );
+        rpcValid = vRes.rows[0]?.ok === true;
+      } catch {
+        rpcValid = false;
+      }
+      if (!rpcValid) {
+        return { ok: false, reason: 'unauthenticated', tenant };
+      }
+
+      if (typeof sessionPayload.ver !== 'number') {
+        return { ok: false, reason: 'unauthenticated', tenant };
+      }
+
+      let adm: {
+        id: string;
+        full_name: string | null;
+        email: string;
+        mfa_enabled: boolean;
+      } | null = null;
+      try {
+        const adminRes = await pool.query<{
+          res?: {
+            ok?: boolean;
+            id?: string;
+            email?: string;
+            full_name?: string | null;
+            mfa_enabled?: boolean;
+          } | null;
+        }>(
+          `SELECT platform.rpc_verify_super_admin_session($1::uuid, $2::integer) AS res`,
+          [sessionPayload.staffId, sessionPayload.ver]
+        );
+        const r = adminRes.rows[0]?.res;
+        if (r?.ok && r.id && r.email) {
+          adm = {
+            id: r.id,
+            email: r.email,
+            full_name: r.full_name ?? null,
+            mfa_enabled: Boolean(r.mfa_enabled),
+          };
+        }
+      } catch {
+        adm = null;
+      }
+
+      if (adm) {
+        const mfaRequired = isSuperAdminMfaEnforced() || Boolean(adm.mfa_enabled);
+        if (mfaRequired && sessionPayload.aal !== 'aal2') {
+          return { ok: false, reason: 'unauthenticated', tenant };
+        }
         return {
           ok: true,
           ctx: {
@@ -220,12 +280,100 @@ async function resolveTenantContext(
           },
         };
       }
+      return { ok: false, reason: 'unauthenticated', tenant };
     }
+
+    return { ok: false, reason: 'unauthenticated', tenant };
+  }
+
+  // 2. Fallback a sesión nativa de Supabase Auth solo si NO existe cookie HMAC local
+  try {
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (user && user.email) {
+      let staffRes = await pool.query(
+        `SELECT id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids, token_version FROM "${tenant.db_schema_name}".staff_profiles
+         WHERE auth_user_id = $1 AND is_active = true
+         LIMIT 1`,
+        [user.id]
+      );
+
+      // Auto-vincular por email SOLO si el correo en Supabase Auth está confirmado
+      if ((staffRes.rowCount || 0) === 0 && Boolean(user.email_confirmed_at)) {
+        staffRes = await pool.query(
+          `UPDATE "${tenant.db_schema_name}".staff_profiles
+           SET auth_user_id = $1, updated_at = now()
+           WHERE lower(email) = lower($2) AND auth_user_id IS NULL AND is_active = true
+           RETURNING id, role, full_name, email, custom_permissions, assigned_store_id, accessible_store_ids, token_version`,
+          [user.id, user.email]
+        );
+      }
+
+      if ((staffRes.rowCount || 0) > 0) {
+        const sRow = staffRes.rows[0];
+        if (Number(sRow.token_version ?? 1) > 1) {
+          return { ok: false, reason: 'unauthenticated', tenant };
+        }
+        return {
+          ok: true,
+          ctx: { user, tenant, staff: sRow, staffProfileId: sRow.id, activePlugins },
+        };
+      }
+
+      // Acceso supervisor de Super Admin vía RPC SECURITY DEFINER (allowlist, clave rotada, token_version y AAL2)
+      if (Boolean(user.email_confirmed_at) && isAllowedSuperAdminEmail(user.email)) {
+        const adminRes = await pool.query<{
+          res?: {
+            ok?: boolean;
+            id?: string;
+            email?: string;
+            full_name?: string | null;
+            mfa_enabled?: boolean;
+          } | null;
+        }>(
+          `SELECT platform.rpc_verify_super_admin_session(NULL, 1, $1) AS res`,
+          [user.email]
+        );
+        const adm = adminRes.rows[0]?.res;
+        if (adm?.ok && adm.id && adm.email) {
+          const mfaRequired = isSuperAdminMfaEnforced() || Boolean(adm.mfa_enabled);
+          if (mfaRequired) {
+            const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+            if (aalData?.currentLevel !== 'aal2') {
+              return { ok: false, reason: 'unauthenticated', tenant };
+            }
+          }
+          return {
+            ok: true,
+            ctx: {
+              user,
+              tenant,
+              isSuperAdmin: true,
+              staffProfileId: null,
+              activePlugins,
+              staff: {
+                id: adm.id,
+                role: 'OWNER',
+                full_name: adm.full_name || 'Super Admin',
+                email: adm.email,
+              },
+            },
+          };
+        }
+      }
+
+      return { ok: false, reason: 'unauthenticated', tenant };
+    }
+  } catch {
+    // Sin sesión Supabase
   }
 
   // 3. Blindaje Ponytail Ultra: Sin sesión válida, denegar acceso sin excepciones en todo entorno
   return { ok: false, reason: 'unauthenticated', tenant };
-}
+});
 
 export type PluginGuardOption = PluginId | { requiredPlugin?: PluginId };
 
@@ -248,8 +396,17 @@ export async function requireTenantStaff(
 
   if (!res.ok) {
     if (res.reason === 'not_found') redirect('/');
-    if (res.reason === 'maintenance') redirect(`/t/${normalizedSlug}/login?reason=maintenance`);
-    redirect(`/t/${normalizedSlug}/login`);
+    const reqHeaders = await headers();
+    const safeNext = sanitizeNextPath(
+      reqHeaders.get('x-pathname'),
+      '',
+      `/t/${normalizedSlug}/`
+    );
+    const loginParams = new URLSearchParams();
+    if (res.reason === 'maintenance') loginParams.set('reason', 'maintenance');
+    if (safeNext) loginParams.set('next', safeNext);
+    const qs = loginParams.toString();
+    redirect(`/t/${normalizedSlug}/login${qs ? `?${qs}` : ''}`);
   }
 
   if (requiredPermission && !hasPermission(res.ctx.staff.role, requiredPermission, res.ctx.staff.custom_permissions)) {
@@ -353,10 +510,11 @@ export function isGlobalStoreAccess(
   );
 }
 
-async function fetchDefaultStoreId(schema: string): Promise<string | null> {
-  const res = await pool.query(
-    `SELECT id FROM "${schema}".stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
-  );
+async function fetchDefaultStoreId(schema: string, client?: PoolClient): Promise<string | null> {
+  const sql = client
+    ? `SELECT id FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+    : `SELECT id FROM "${schema}".stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`;
+  const res = client ? await client.query(sql) : await pool.query(sql);
   return res.rows[0]?.id || null;
 }
 
@@ -370,7 +528,7 @@ async function fetchDefaultStoreId(schema: string): Promise<string | null> {
 export async function resolveOperationalStoreId(
   ctx: TenantStaffContext,
   requestedStoreId?: string | null,
-  options: { allowConsolidatedForManagers?: boolean } = {}
+  options: { allowConsolidatedForManagers?: boolean; client?: PoolClient } = {}
 ): Promise<string | null> {
   const normalizedRequested = requestedStoreId?.trim() || null;
   if (normalizedRequested && normalizedRequested !== 'ALL' && !UUID_REGEX.test(normalizedRequested)) {
@@ -391,7 +549,7 @@ export async function resolveOperationalStoreId(
   }
 
   if (!isGlobal && OPERATIONAL_SCOPED_ROLES.has(ctx.staff.role)) {
-    const fallbackId = await fetchDefaultStoreId(ctx.tenant.db_schema_name);
+    const fallbackId = await fetchDefaultStoreId(ctx.tenant.db_schema_name, options.client);
     if (!fallbackId) {
       throw new TenantAuthError('Personal operativo sin sucursal asignada', 403);
     }
@@ -407,7 +565,7 @@ export async function resolveOperationalStoreId(
   if (ctx.staff.assigned_store_id) {
     return ctx.staff.assigned_store_id;
   }
-  return fetchDefaultStoreId(ctx.tenant.db_schema_name);
+  return fetchDefaultStoreId(ctx.tenant.db_schema_name, options.client);
 }
 
 export interface AccessibleStoreScope {
@@ -423,7 +581,7 @@ export interface AccessibleStoreScope {
 export async function resolveAccessibleStoreScope(
   ctx: TenantStaffContext,
   requestedStoreId?: string | null,
-  options: { allowConsolidated?: boolean } = { allowConsolidated: true }
+  options: { allowConsolidated?: boolean; client?: PoolClient } = { allowConsolidated: true }
 ): Promise<AccessibleStoreScope> {
   const normalizedRequested = requestedStoreId?.trim() || null;
   if (normalizedRequested && normalizedRequested !== 'ALL' && !UUID_REGEX.test(normalizedRequested)) {
@@ -441,7 +599,8 @@ export async function resolveAccessibleStoreScope(
     if (allowConsolidated) {
       return { mode: 'GLOBAL', storeIds: null };
     }
-    const defId = ctx.staff.assigned_store_id || (await fetchDefaultStoreId(ctx.tenant.db_schema_name));
+    const defId =
+      ctx.staff.assigned_store_id || (await fetchDefaultStoreId(ctx.tenant.db_schema_name, options.client));
     return { mode: 'SINGLE', storeIds: defId ? [defId] : [] };
   }
 
@@ -458,11 +617,42 @@ export async function resolveAccessibleStoreScope(
     return { mode: 'SINGLE', storeIds: [ctx.staff.assigned_store_id || allowedIds[0]] };
   }
 
-  const fallbackId = await fetchDefaultStoreId(ctx.tenant.db_schema_name);
+  const fallbackId = await fetchDefaultStoreId(ctx.tenant.db_schema_name, options.client);
   if (!fallbackId) {
     throw new TenantAuthError('Personal operativo sin sucursal asignada', 403);
   }
   return { mode: 'SINGLE', storeIds: [fallbackId] };
+}
+
+/**
+ * Resuelve el `store_id` efectivo dando prioridad al parámetro explícito de la petición y
+ * usando como respaldo la cookie global `marketos_admin_store` aislada por tenant y alcance RBAC.
+ */
+export async function readPersistedAdminStoreId(
+  ctx: TenantStaffContext,
+  explicitStoreId?: string | null
+): Promise<string | null> {
+  if (explicitStoreId !== undefined && explicitStoreId !== null && explicitStoreId.trim() !== '') {
+    return explicitStoreId.trim();
+  }
+
+  let parsed: string | null = null;
+  try {
+    const cookieStore = await cookies();
+    parsed = parseAdminStoreCookie(cookieStore.get(ADMIN_STORE_COOKIE)?.value, ctx.tenant.slug);
+  } catch {
+    return null;
+  }
+
+  if (!parsed) return null;
+  if (parsed === 'ALL') return 'ALL';
+
+  const allowedIds = getStaffAllowedStoreIds(ctx);
+  if (!isGlobalStoreAccess(ctx, allowedIds) && !allowedIds.includes(parsed)) {
+    return null;
+  }
+
+  return parsed;
 }
 
 /**
@@ -528,18 +718,18 @@ export async function assertCanManageTenantPlugin(
 }
 
 /**
- * S-09: Valida límites de cuota del plan SaaS (`max_staff` / `max_products`) antes de crear o reactivar registros.
+ * S-09 / SEC-07: Valida límites de cuota del plan SaaS (`max_staff` / `max_products` / `max_stores`) antes de crear o reactivar registros.
  */
 export async function assertTenantPlanQuota(
   client: PoolClient,
   tenantId: string,
-  resource: 'staff' | 'products',
+  resource: 'staff' | 'products' | 'stores',
   incomingCount = 1
 ): Promise<void> {
   if (incomingCount <= 0) return;
 
   const planRes = await client.query(
-    `SELECT sp.name AS plan_name, sp.max_staff, sp.max_products
+    `SELECT sp.name AS plan_name, sp.max_staff, sp.max_products, sp.max_stores
      FROM platform.tenants t
      LEFT JOIN platform.subscription_plans sp ON sp.id = t.plan_id
      WHERE t.id = $1
@@ -548,6 +738,24 @@ export async function assertTenantPlanQuota(
   );
   const plan = planRes.rows[0];
   if (!plan) return;
+
+  if (resource === 'stores') {
+    const maxStores = Number(plan.max_stores ?? 1);
+    if (maxStores > 0) {
+      const cntRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt FROM stores WHERE is_active = true`
+      );
+      const current = Number(cntRes.rows[0]?.cnt ?? 0);
+      if (current + incomingCount > maxStores) {
+        throw new TenantAuthError(
+          `Límite de sucursales activas alcanzado para tu plan ${plan.plan_name || ''} (${current}/${maxStores}). Actualiza tu suscripción para activar otra sede.`,
+          403,
+          'QUOTA_EXCEEDED'
+        );
+      }
+    }
+    return;
+  }
 
   if (resource === 'staff') {
     const maxStaff = Number(plan.max_staff ?? 0);
@@ -610,5 +818,66 @@ export async function assertCanAccessSalesQuote(
 
   if (!allowed) {
     throw new TenantAuthError('No tienes permiso para acceder a cotizaciones de otro vendedor.', 403);
+  }
+}
+
+/**
+ * R2-11: Exige alcance global (OWNER, SuperAdmin o MANAGER sin restricción de sucursal).
+ */
+export function assertGlobalStoreAccess(
+  ctx: TenantStaffContext,
+  label = 'esta operación'
+): void {
+  if (!isGlobalStoreAccess(ctx)) {
+    throw new TenantAuthError(
+      `Tu acceso restringido por sucursal no permite ejecutar ${label}.`,
+      403
+    );
+  }
+}
+
+/**
+ * R2-11: Valida que una cotización o perfil de vendedor pertenezca al scope de sucursales del actor.
+ */
+export async function assertQuoteStoreScope(
+  client: PoolClient,
+  scope: AccessibleStoreScope,
+  quote: { sales_rep_id?: string | null; converted_order_id?: string | null }
+): Promise<void> {
+  if (scope.storeIds === null) return;
+  if (quote.converted_order_id) {
+    const ordRes = await client.query<{ store_id: string | null }>(
+      `SELECT store_id FROM orders WHERE id = $1 LIMIT 1`,
+      [quote.converted_order_id]
+    );
+    const ordStoreId = ordRes.rows[0]?.store_id ?? null;
+    if (!ordStoreId || !scope.storeIds.includes(ordStoreId)) {
+      throw new TenantAuthError('No tienes acceso a la sucursal de esta cotización.', 403);
+    }
+    return;
+  }
+  if (!quote.sales_rep_id) {
+    throw new TenantAuthError('No tienes acceso a cotizaciones globales sin vendedor asignado.', 403);
+  }
+  const repRes = await client.query<{
+    assigned_store_id: string | null;
+    accessible_store_ids: string[] | null;
+  }>(
+    `SELECT assigned_store_id, accessible_store_ids FROM staff_profiles WHERE id = $1 LIMIT 1`,
+    [quote.sales_rep_id]
+  );
+  const rep = repRes.rows[0];
+  const repStores = new Set<string>();
+  if (rep?.assigned_store_id && UUID_REGEX.test(rep.assigned_store_id)) {
+    repStores.add(rep.assigned_store_id);
+  }
+  if (Array.isArray(rep?.accessible_store_ids)) {
+    for (const s of rep.accessible_store_ids) {
+      if (typeof s === 'string' && UUID_REGEX.test(s)) repStores.add(s);
+    }
+  }
+  const intersects = scope.storeIds.some((id) => repStores.has(id));
+  if (!intersects) {
+    throw new TenantAuthError('No tienes acceso a cotizaciones de otra sucursal.', 403);
   }
 }

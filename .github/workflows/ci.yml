@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Security audit (production deps)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Verify CacheHandler syntax
+        run: node --check cache-handler.mjs
+
+      - name: Run unit and contract tests
+        run: |
+          node --import ./tests/register-loader.mjs --test --test-concurrency=1 \
+            tests/security/sec01.test.ts \
+            tests/security/sec02.test.ts \
+            tests/security/sec03.test.ts \
+            tests/security/sec04.test.ts \
+            tests/security/sec05.test.ts \
+            tests/ux/ux01.test.ts \
+            tests/ux/ux02.test.ts \
+            tests/ux/ux03.test.ts \
+            tests/ux/ux06_ux07.test.ts \
+            tests/ux/ux08_ux09.test.ts \
+            tests/ux/ux10_ux11.test.ts \
+            tests/ux/ux12.test.ts \
+            tests/ux/ux13.test.ts \
+            tests/ux/r2_18_19_20.test.ts \
+            tests/ux/r2_21_22.test.ts \
+            tests/ux/r3_18_20_fase3a.test.ts \
+            tests/ux/r3_21_22_fase3b.test.ts \
+            tests/ux/r4_15_18_fase3.test.ts
+
+      - name: Build production standalone bundle
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder
+          AUTH_SESSION_SECRET: ci-placeholder-secret-at-least-32-chars-0000
+        run: npm run build
+
+  # Nota: las pruebas cross-repo (`arc01`..`arc04`, `sec09`) y `scripts/verify-schema-parity.mjs`
+  # requieren el workspace completo (`marketos-control-plane/` y `migrations/` juntos en local o workflow de plataforma).
+  verify-db:
+    needs: verify
+    if: ${{ vars.ENABLE_DB_CI == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      AUTH_SESSION_SECRET: ci-placeholder-secret-at-least-32-chars-0000
+      NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Run DB-backed integration tests
+        run: |
+          node --import ./tests/register-loader.mjs --test --test-concurrency=1 \
+            tests/data/dat*.test.ts \
+            tests/perf/*.test.ts \
+            tests/security/arc05.test.ts \
+            tests/security/sec06.test.ts \
+            tests/security/sec07.test.ts \
+            tests/security/sec08.test.ts \
+            tests/ux/ux04_ux05.test.ts

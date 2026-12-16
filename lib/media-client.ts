@@ -48,18 +48,27 @@ export async function uploadTenantMedia(
   folder: string,
   maxDim = 900,
   quality = 0.82,
-  alreadyOptimized = false
-): Promise<{ url: string; filename?: string }> {
+  alreadyOptimized = false,
+  proofToken?: string
+): Promise<{ url: string; filename?: string; file_hash?: string; proof_receipt?: string }> {
   const file = alreadyOptimized ? rawFile : await toWebpFile(rawFile, maxDim, quality);
   const formData = new FormData();
   formData.append('file', file);
   formData.append('folder', folder);
   formData.append('tenantSlug', tenantSlug);
+  if (proofToken) {
+    formData.append('proofToken', proofToken);
+  }
 
   const res = await fetch('/api/media/upload', { method: 'POST', body: formData });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.url) {
     throw new Error(data.error || 'Error al subir la imagen');
   }
-  return { url: data.url as string, filename: data.filename as string | undefined };
+  return {
+    url: data.url as string,
+    filename: data.filename as string | undefined,
+    file_hash: data.file_hash as string | undefined,
+    proof_receipt: data.proof_receipt as string | undefined,
+  };
 }

@@ -1,13 +1,15 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { Lock, Mail, Store, ShieldCheck, ArrowRight, Loader2 } from 'lucide-react';
+import { Lock, Mail, Store, ShieldCheck, ArrowRight, Loader2, Eye, EyeOff, AlertCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ThemeToggle } from '@/components/theme-toggle';
+import { pickContrast } from '@/lib/tenant/defaults';
+import { sanitizeNextPath } from '@/lib/auth/safe-redirect';
 
 interface LoginCardProps {
   slug?: string;
@@ -15,6 +17,7 @@ interface LoginCardProps {
   logoUrl?: string | null;
   primaryColor?: string | null;
   subtitle?: string;
+  nextPath?: string;
 }
 
 export function LoginCard({
@@ -23,23 +26,22 @@ export function LoginCard({
   logoUrl,
   primaryColor,
   subtitle,
+  nextPath,
 }: LoginCardProps) {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [totpCode, setTotpCode] = useState('');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  // Requisito: Pantalla de login siempre inicia en Modo Claro por defecto
-  useEffect(() => {
-    document.documentElement.classList.remove('dark');
-    localStorage.setItem('marketos-theme', 'light');
-    window.dispatchEvent(new Event('theme-change'));
-  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email.trim() || !password) return;
     setSubmitting(true);
+    setErrorMessage(null);
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
@@ -48,35 +50,46 @@ export function LoginCard({
           email: email.trim(),
           password,
           slug: slug || undefined,
+          totpCode: totpCode.trim() || undefined,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (data.code === 'MFA_REQUIRED') {
+          setMfaRequired(true);
+        }
         throw new Error(data.error || 'No se pudo iniciar sesión');
       }
       toast.success('Bienvenido', {
         description: `Sesión iniciada como ${data.staff?.full_name || data.user?.full_name || email}`,
       });
-      router.push(data.redirectTo || (slug ? `/t/${slug}/admin` : '/'));
+      const defaultTarget = data.redirectTo || (slug ? `/t/${slug}/admin` : '/');
+      const target = nextPath
+        ? sanitizeNextPath(nextPath, defaultTarget, slug ? `/t/${slug}/` : undefined)
+        : defaultTarget;
+      router.push(target);
       router.refresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Error de autenticación');
+      const msg = err instanceof Error ? err.message : 'Error de autenticación';
+      setErrorMessage(msg);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-[#FAF8F5] dark:bg-[#0D0D0E] flex flex-col items-center justify-center p-4 relative transition-colors duration-200">
+    <div className="min-h-dvh bg-[#FAF8F5] dark:bg-[#0D0D0E] flex flex-col items-center justify-center p-4 pt-[calc(4.5rem+env(safe-area-inset-top))] pb-[calc(1.25rem+env(safe-area-inset-bottom))] relative transition-colors duration-200">
       {/* Botón minimalista de modo claro/oscuro en esquina superior derecha */}
-      <div className="absolute top-5 right-5 z-10 flex items-center gap-2">
+      <div className="fixed sm:absolute top-[calc(0.75rem+env(safe-area-inset-top))] right-4 z-10 flex items-center gap-2">
         {slug && (
           <Link
             href={`/t/${slug}`}
-            className="text-xs font-bold text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white px-3 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200/70 dark:bg-zinc-800/80 dark:hover:bg-zinc-700/80 border border-stone-200/80 dark:border-zinc-700/80 transition-colors hidden sm:inline-flex items-center gap-1.5"
+            className="min-h-11 sm:min-h-9 text-xs font-bold text-stone-700 dark:text-zinc-300 hover:text-stone-950 dark:hover:text-white px-3 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200/70 dark:bg-zinc-800/80 dark:hover:bg-zinc-700/80 border border-stone-200/80 dark:border-zinc-700/80 transition-colors inline-flex items-center gap-1.5"
           >
             <Store className="w-3.5 h-3.5" />
-            <span>Ir a Vitrina</span>
+            <span className="hidden sm:inline">Ir a Vitrina</span>
+            <span className="sm:hidden">Vitrina</span>
           </Link>
         )}
         <ThemeToggle />
@@ -122,51 +135,95 @@ export function LoginCard({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          {errorMessage && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/60 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{errorMessage}</span>
+            </div>
+          )}
+
           <div className="space-y-1.5">
-            <label className="text-[11px] font-bold uppercase tracking-wider text-stone-700 dark:text-zinc-300 block">
+            <label htmlFor="login-email" className="text-[11px] font-bold uppercase tracking-wider text-stone-700 dark:text-zinc-300 block">
               Correo Electrónico
             </label>
             <div className="relative">
               <Mail className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
               <Input
+                id="login-email"
                 type="email"
                 required
                 autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder={slug ? `usuario@${slug}.com` : 'admin@marketos.app'}
-                className="pl-9 bg-stone-50 dark:bg-zinc-900/60 border-stone-200 dark:border-zinc-700/80 text-stone-950 dark:text-white rounded-xl focus:border-stone-400"
+                className="min-h-11 pl-9 text-base sm:text-sm bg-stone-50 dark:bg-zinc-900/60 border-stone-200 dark:border-zinc-700/80 text-stone-950 dark:text-white rounded-xl focus:border-stone-400"
               />
             </div>
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-[11px] font-bold uppercase tracking-wider text-stone-700 dark:text-zinc-300 block">
+            <label htmlFor="login-password" className="text-[11px] font-bold uppercase tracking-wider text-stone-700 dark:text-zinc-300 block">
               Contraseña
             </label>
             <div className="relative">
               <Lock className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
               <Input
-                type="password"
+                id="login-password"
+                type={showPassword ? 'text' : 'password'}
                 required
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="pl-9 bg-stone-50 dark:bg-zinc-900/60 border-stone-200 dark:border-zinc-700/80 text-stone-950 dark:text-white rounded-xl focus:border-stone-400"
+                className="min-h-11 pl-9 pr-12 text-base sm:text-sm bg-stone-50 dark:bg-zinc-900/60 border-stone-200 dark:border-zinc-700/80 text-stone-950 dark:text-white rounded-xl focus:border-stone-400"
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+                className="min-w-11 min-h-11 absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center text-stone-500 hover:text-stone-900 dark:text-zinc-400 dark:hover:text-white cursor-pointer rounded-r-xl"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
             </div>
           </div>
+
+          {mfaRequired && (
+            <div className="space-y-1.5">
+              <label htmlFor="login-totp" className="text-[11px] font-bold uppercase tracking-wider text-stone-700 dark:text-zinc-300 block">
+                Código MFA (6 dígitos)
+              </label>
+              <div className="relative">
+                <ShieldCheck className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
+                <Input
+                  id="login-totp"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  autoFocus
+                  maxLength={6}
+                  required
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="123456"
+                  className="min-h-11 pl-9 text-base tracking-widest bg-stone-50 dark:bg-zinc-900/60 border-stone-200 dark:border-zinc-700/80 text-stone-950 dark:text-white rounded-xl focus:border-stone-400"
+                />
+              </div>
+            </div>
+          )}
 
           <Button
             type="submit"
             disabled={submitting}
             style={
               primaryColor
-                ? { backgroundColor: primaryColor, color: '#ffffff' }
+                ? { backgroundColor: primaryColor, color: pickContrast(primaryColor) }
                 : undefined
             }
-            className="w-full h-11 font-bold text-sm rounded-xl shadow-xs cursor-pointer transition-transform active:scale-[0.99]"
+            className="w-full min-h-11 font-bold text-sm rounded-xl shadow-xs cursor-pointer transition-transform active:scale-[0.99]"
           >
             {submitting ? (
               <>
@@ -183,10 +240,10 @@ export function LoginCard({
         </form>
 
         {slug && (
-          <div className="pt-3 border-t border-stone-100 dark:border-zinc-800 text-center">
+          <div className="pt-2 border-t border-stone-100 dark:border-zinc-800 text-center">
             <Link
               href={`/t/${slug}`}
-              className="text-xs font-semibold text-stone-500 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white transition-colors"
+              className="min-h-11 inline-flex items-center justify-center px-3 text-xs font-semibold text-stone-500 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white transition-colors"
             >
               ← Volver a la vitrina digital de {businessName}
             </Link>

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Bell, Volume2, VolumeX } from 'lucide-react';
@@ -9,15 +9,18 @@ import {
   subscribeToTenantOrders,
   TENANT_ORDERS_DOM_EVENT,
   TENANT_REALTIME_STATUS_EVENT,
-  type TenantOrderRealtimeEvent,
 } from '@/lib/realtime/tenant-orders-channel';
-import { cn } from '@/lib/utils';
+import { useAdminNavBadges } from '@/app/t/[slug]/(admin)/components/admin-nav-shared';
+import {
+  ADMIN_SOUND_MUTED_EVENT,
+  ADMIN_SOUND_MUTED_STORAGE_KEY,
+} from '@/lib/admin/admin-shell-logic';
+import { cn, getCurrencySymbol } from '@/lib/utils';
 
-const SOUND_MUTE_STORAGE_KEY = 'marketos_admin_sound_muted';
+const SOUND_MUTE_STORAGE_KEY = ADMIN_SOUND_MUTED_STORAGE_KEY;
 
 declare global {
   interface Window {
-    __marketosPendingOrders?: Record<string, number>;
     __marketosRealtimeStatus?: Record<string, 'CONNECTING' | 'SUBSCRIBED' | 'DISCONNECTED'>;
   }
 }
@@ -58,91 +61,60 @@ function playNewOrderChime() {
   }
 }
 
-function setCachedPendingCount(slug: string, count: number) {
-  if (typeof window === 'undefined') return;
-  window.__marketosPendingOrders = window.__marketosPendingOrders || {};
-  window.__marketosPendingOrders[slug] = count;
-}
-
 export function usePendingOrdersBadge(slug: string): number {
-  const [count, setCount] = useState<number>(() => {
-    if (typeof window !== 'undefined' && window.__marketosPendingOrders?.[slug] !== undefined) {
-      return window.__marketosPendingOrders[slug];
-    }
-    return 0;
-  });
-
-  useEffect(() => {
-    if (typeof window !== 'undefined' && window.__marketosPendingOrders?.[slug] !== undefined) {
-      setCount(window.__marketosPendingOrders[slug]);
-    }
-
-    const handleRealtimeDom = (ev: Event) => {
-      const custom = ev as CustomEvent<{
-        slug?: string;
-        pendingCount?: number;
-      }>;
-      if (custom.detail?.slug === slug && typeof custom.detail.pendingCount === 'number') {
-        setCount(custom.detail.pendingCount);
-      }
-    };
-
-    window.addEventListener(TENANT_ORDERS_DOM_EVENT, handleRealtimeDom);
-    return () => window.removeEventListener(TENANT_ORDERS_DOM_EVENT, handleRealtimeDom);
-  }, [slug]);
-
-  return count;
+  void slug;
+  const { pendingOrders } = useAdminNavBadges();
+  return pendingOrders;
 }
 
-export function NewOrderNotification({ slug }: { slug: string }) {
+export function NewOrderNotification({
+  slug,
+  channelName,
+}: {
+  slug: string;
+  channelName: string;
+}) {
   const router = useRouter();
-  const [pendingCount, setPendingCount] = useState<number>(0);
+  const { pendingOrders: pendingCount, refreshBadges } = useAdminNavBadges();
   const [realtimeStatus, setRealtimeStatus] = useState<'CONNECTING' | 'SUBSCRIBED' | 'DISCONNECTED'>(
     'CONNECTING'
   );
   const [soundMuted, setSoundMuted] = useState<boolean>(false);
   const [pulse, setPulse] = useState<boolean>(false);
   const soundMutedRef = useRef(soundMuted);
+  const refreshBadgesRef = useRef(refreshBadges);
+  const routerRef = useRef(router);
 
   useEffect(() => {
     soundMutedRef.current = soundMuted;
   }, [soundMuted]);
 
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(SOUND_MUTE_STORAGE_KEY);
-      if (saved === '1') setSoundMuted(true);
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
-
-  const refreshPendingCount = useCallback(
-    async (event?: TenantOrderRealtimeEvent) => {
-      try {
-        const res = await fetch(`/api/admin/${slug}/orders?summary=1`, { cache: 'no-store' });
-        if (!res.ok) return;
-        const data = (await res.json()) as { pendingCount?: number };
-        const nextCount = Number(data.pendingCount || 0);
-        setPendingCount(nextCount);
-        setCachedPendingCount(slug, nextCount);
-
-        window.dispatchEvent(
-          new CustomEvent(TENANT_ORDERS_DOM_EVENT, {
-            detail: { slug, pendingCount: nextCount, event },
-          })
-        );
-      } catch {
-        // Silencioso en caso de desconexión temporal
-      }
-    },
-    [slug]
-  );
+    refreshBadgesRef.current = refreshBadges;
+  }, [refreshBadges]);
 
   useEffect(() => {
-    void refreshPendingCount();
+    routerRef.current = router;
+  }, [router]);
 
-    const unsubscribe = subscribeToTenantOrders(slug, {
+  useEffect(() => {
+    const syncMute = () => {
+      try {
+        setSoundMuted(window.localStorage.getItem(SOUND_MUTE_STORAGE_KEY) === '1');
+      } catch {
+        // ignore storage errors
+      }
+    };
+    const t = setTimeout(syncMute, 0);
+    window.addEventListener(ADMIN_SOUND_MUTED_EVENT, syncMute);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener(ADMIN_SOUND_MUTED_EVENT, syncMute);
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = subscribeToTenantOrders(slug, channelName, {
       onStatusChange: (status) => {
         const mapped =
           status === 'SUBSCRIBED'
@@ -162,13 +134,13 @@ export function NewOrderNotification({ slug }: { slug: string }) {
         );
       },
       onEvent: (event) => {
-        // Notificar de inmediato a vistas escuchando (p.ej. /admin/orders) y luego sincronizar contador exacto
+        // PERF-03: Despachar una sola vez por evento Realtime y refrescar badges vía proveedor central
         window.dispatchEvent(
           new CustomEvent(TENANT_ORDERS_DOM_EVENT, {
             detail: { slug, event },
           })
         );
-        void refreshPendingCount(event);
+        void refreshBadgesRef.current();
 
         if (event.type === 'ORDER_CREATED') {
           setPulse(true);
@@ -183,7 +155,7 @@ export function NewOrderNotification({ slug }: { slug: string }) {
               ? 'Nueva venta POS sincronizada'
               : 'Nuevo pedido web recibido';
           const curr = (event.primaryCurrency || 'USD').toUpperCase();
-          const sym = curr === 'EUR' ? '€' : '$';
+          const sym = getCurrencySymbol(curr);
           const detailParts = [
             event.orderNumber,
             `${sym}${Number(event.totalPrimary || 0).toFixed(2)} ${curr}`,
@@ -197,7 +169,7 @@ export function NewOrderNotification({ slug }: { slug: string }) {
             action: {
               label: 'Ver Pedido',
               onClick: () => {
-                router.push(
+                routerRef.current.push(
                   event.orderId
                     ? `/t/${slug}/admin/orders/${event.orderId}`
                     : `/t/${slug}/admin/orders`
@@ -209,24 +181,17 @@ export function NewOrderNotification({ slug }: { slug: string }) {
       },
     });
 
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void refreshPendingCount();
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-
     return () => {
       unsubscribe();
-      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [slug, router, refreshPendingCount]);
+  }, [slug, channelName]);
 
   const toggleMute = () => {
     setSoundMuted((prev) => {
       const next = !prev;
       try {
         window.localStorage.setItem(SOUND_MUTE_STORAGE_KEY, next ? '1' : '0');
+        window.dispatchEvent(new CustomEvent(ADMIN_SOUND_MUTED_EVENT));
       } catch {
         // ignore storage errors
       }
@@ -245,7 +210,7 @@ export function NewOrderNotification({ slug }: { slug: string }) {
         }
         aria-label={`Ver pedidos, ${pendingCount} pendientes`}
         className={cn(
-          'relative inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-all',
+          'relative inline-flex items-center justify-center gap-2 min-w-11 min-h-11 sm:min-w-0 sm:min-h-9 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-all',
           pendingCount > 0
             ? 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300 hover:bg-rose-500/15'
             : 'bg-slate-100 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-200 hover:bg-slate-200/70 dark:hover:bg-zinc-800',
@@ -282,7 +247,7 @@ export function NewOrderNotification({ slug }: { slug: string }) {
         onClick={toggleMute}
         title={soundMuted ? 'Activar sonido de nuevos pedidos' : 'Silenciar alerta sonora'}
         aria-label={soundMuted ? 'Activar sonido de nuevos pedidos' : 'Silenciar alerta sonora'}
-        className="p-1.5 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition cursor-pointer"
+        className="hidden md:inline-flex p-1.5 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition cursor-pointer"
       >
         {soundMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
       </button>

@@ -1,13 +1,25 @@
+import { Suspense } from 'react';
+import { unstable_cache } from 'next/cache';
 import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { requireTenantStaff } from '@/lib/auth/tenant-guard';
-import { pool, withTenantDb } from '@/lib/db';
+import {
+  getStaffAllowedStoreIds,
+  isGlobalStoreAccess,
+  readPersistedAdminStoreId,
+  requireTenantStaff,
+} from '@/lib/auth/tenant-guard';
+import { withTenantDb } from '@/lib/db';
+import { getCachedTenantShell } from '@/lib/tenant';
 import type { Metadata } from 'next';
 import { Monitor, ExternalLink, Store } from 'lucide-react';
 import Link from 'next/link';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { SidebarNav } from './components/sidebar-nav';
 import { AdminMobileNav } from './components/admin-mobile-nav';
+import { AdminBottomNav } from './components/admin-bottom-nav';
+import { AdminCommandPalette } from './components/admin-command-palette';
+import { AdminHeaderTitle } from './components/admin-header-title';
+import { AdminBranchSelector, type AdminBranchOption } from './components/admin-branch-selector';
 import { AdminNavBadgesProvider } from './components/admin-nav-shared';
 import { TenantThemeInjector } from '@/components/tenant-theme-injector';
 import { LogoutButton } from '@/components/auth/logout-button';
@@ -16,6 +28,7 @@ import type { PluginId } from '@/lib/plugins/registry';
 import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
 import { NewOrderNotification } from '@/components/admin/new-order-notification';
 import { LowStockNotification } from '@/components/admin/low-stock-notification';
+import { deriveTenantRealtimeChannelName } from '@/lib/realtime/channel-auth';
 
 export async function generateMetadata({
   params,
@@ -23,24 +36,9 @@ export async function generateMetadata({
   params: Promise<{ slug: string }>;
 }): Promise<Metadata> {
   const { slug } = await params;
-  const tRes = await pool.query(
-    `SELECT name, db_schema_name FROM platform.tenants WHERE slug = $1 AND status IN ('active', 'trial') LIMIT 1`,
-    [slug]
-  );
-  let titleName = tRes.rows[0]?.name || 'MarketOS';
-  let logoUrl: string | null = null;
-  if (tRes.rows[0]?.db_schema_name) {
-    try {
-      const biz = await withTenantDb(tRes.rows[0].db_schema_name, null, async (c) => {
-        const r = await c.query(`SELECT business_name, logo_url FROM settings WHERE key = 'general' LIMIT 1`);
-        return r.rows[0] || null;
-      });
-      if (biz?.business_name) titleName = biz.business_name;
-      if (biz?.logo_url) logoUrl = biz.logo_url;
-    } catch {
-      // fallback
-    }
-  }
+  const shell = await getCachedTenantShell(slug);
+  const titleName = shell?.settings.business_name || shell?.tenant.name || 'MarketOS';
+  const logoUrl = shell?.settings.logo_url || null;
   return {
     title: `${titleName} · Panel Admin`,
     description: `Panel administrativo multi-tenant para ${titleName}`,
@@ -83,7 +81,8 @@ export default async function TenantAdminLayout({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff, activePlugins } = await requireTenantStaff(slug);
+  const ctx = await requireTenantStaff(slug);
+  const { tenant, staff, activePlugins } = ctx;
   const hiddenModules = tenant.hidden_modules ?? [];
 
   const reqHeaders = await headers();
@@ -99,49 +98,64 @@ export default async function TenantAdminLayout({
     }
   }
   
-  const [planRes, tenantData] = await Promise.all([
-    pool.query(
-      `SELECT COALESCE(sp.max_stores, 1)::int AS max_stores
-       FROM platform.subscription_plans sp
-       WHERE sp.id = $1
-       LIMIT 1`,
-      [tenant.plan_id]
-    ),
+  const normalizedSlug = slug.toLowerCase().trim();
+  const fetchLayoutStats = () =>
     withTenantDb(tenant.db_schema_name, null, async (client) => {
-      const [sRes, storesCountRes, treasuryRes] = await Promise.all([
-        client.query(`
-          SELECT business_name, logo_url, primary_color, secondary_color, accent_color, value
-          FROM settings 
-          WHERE key = 'general' 
-          LIMIT 1
-        `),
-        client.query(`SELECT COUNT(*)::int AS cnt FROM stores WHERE is_active = true`),
-        client.query(
-          `SELECT (EXISTS (SELECT 1 FROM cxp_payment_accounts WHERE is_active = true)
-                   OR EXISTS (SELECT 1 FROM treasury_internal_transfers)) AS has_treasury`
-        ),
-      ]);
-      return {
-        settings: sRes.rows[0] ?? null,
-        activeStoresCount: Number(storesCountRes.rows[0]?.cnt || 0),
-        hasTreasury: Boolean(treasuryRes.rows[0]?.has_treasury),
-      };
-    }),
+      const res = await client.query<{
+        active_stores: AdminBranchOption[];
+        has_treasury: boolean;
+      }>(
+        `SELECT
+           COALESCE((
+             SELECT jsonb_agg(jsonb_build_object('id', s.id, 'name', s.name) ORDER BY s.is_default DESC, s.name ASC)
+             FROM stores s
+             WHERE s.is_active = true
+           ), '[]'::jsonb) AS active_stores,
+           (EXISTS (SELECT 1 FROM cxp_payment_accounts WHERE is_active = true)
+            OR EXISTS (SELECT 1 FROM treasury_internal_transfers)) AS has_treasury`
+      );
+      return res.rows[0] ?? { active_stores: [], has_treasury: false };
+    });
+
+  const [shell, layoutStats, persistedStoreId] = await Promise.all([
+    getCachedTenantShell(slug),
+    unstable_cache(fetchLayoutStats, ['admin-layout-stats', normalizedSlug], {
+      tags: [`tenant-${normalizedSlug}`, `tenant-settings-${normalizedSlug}`],
+      revalidate: 60,
+    })().catch(() => fetchLayoutStats()),
+    readPersistedAdminStoreId(ctx),
   ]);
 
-  const settings = tenantData.settings;
-  const maxStores = Number(planRes.rows[0]?.max_stores ?? 1);
+  const settings = shell?.settings;
+  const maxStores = Number(tenant.max_stores ?? 1);
   const storeName = settings?.business_name || tenant.name;
   const logoUrl = settings?.logo_url || null;
   const primaryColor = settings?.primary_color || TENANT_DEFAULTS.PRIMARY_COLOR;
-  const tablesEnabled = settings?.value?.features?.tables_enabled !== false;
+  const tablesEnabled = settings?.features?.tables_enabled !== false;
+  const allActiveStores = Array.isArray(layoutStats.active_stores)
+    ? layoutStats.active_stores
+    : [];
+  const allowedIds = getStaffAllowedStoreIds(ctx);
+  const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
+  const visibleStores = !isGlobal && allowedIds.length > 0
+    ? allActiveStores.filter((st) => allowedIds.includes(st.id))
+    : allActiveStores;
+  const activeStoresCount = allActiveStores.length;
+  const canSelectBranch = visibleStores.length > 1;
+  const initialSelectedStoreId =
+    persistedStoreId &&
+    (persistedStoreId === 'ALL' || visibleStores.some((st) => st.id === persistedStoreId))
+      ? persistedStoreId
+      : 'ALL';
+  const hasTreasury = Boolean(layoutStats.has_treasury);
   const canManageStores = maxStores > 1;
-  const canManageTransfers = tenantData.activeStoresCount >= 2;
+  const canManageTransfers = activeStoresCount >= 2;
   const canManageTreasury =
     canManageTransfers ||
-    tenantData.hasTreasury ||
+    hasTreasury ||
     activePlugins.includes('payables_cxp') ||
     activePlugins.includes('payroll_hr');
+  const hasOrdersPermission = hasPermission(staff.role, 'orders', staff.custom_permissions);
   
   return (
     <AdminNavBadgesProvider slug={slug} activePlugins={activePlugins}>
@@ -183,7 +197,7 @@ export default async function TenantAdminLayout({
           </Link>
         </div>
         
-        {/* Navegación Reactiva con Secciones estructuradas (Opción A) */}
+        {/* Navegación Reactiva con Secciones colapsables y coincidencia exacta */}
         <SidebarNav slug={slug} role={staff.role} activePlugins={activePlugins} hiddenModules={hiddenModules} customPermissions={staff.custom_permissions} tablesEnabled={tablesEnabled} canManageStores={canManageStores} canManageTransfers={canManageTransfers} canManageTreasury={canManageTreasury} />
         
         {/* Footer del Sidebar */}
@@ -213,33 +227,48 @@ export default async function TenantAdminLayout({
       
       {/* Contenido Principal */}
       <div className="flex-1 md:ml-64 flex flex-col min-h-screen min-w-0 print:ml-0 print:min-h-0 print:block">
-        {/* Header superior */}
+        {/* Header superior descongestionado con Safe Area */}
         <header
-          className="h-16 border-b border-stone-200/80 dark:border-zinc-800/80 bg-white/90 dark:bg-[#141416]/90 backdrop-blur-md px-4 md:px-8 flex items-center justify-between gap-4 sticky top-0 z-10 print:hidden"
+          className="min-h-16 pt-[env(safe-area-inset-top)] border-b border-stone-200/80 dark:border-zinc-800/80 bg-white/90 dark:bg-[#141416]/90 backdrop-blur-md px-3 sm:px-4 md:px-8 flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-30 print:hidden"
           style={{ borderTop: `3px solid ${primaryColor}` }}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
-            {logoUrl && (
-              <Link href={`/t/${slug}/admin`} className="h-7 max-w-[100px] flex items-center shrink-0 md:hidden hover:opacity-80 transition-opacity">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={logoUrl} alt={storeName} className="max-h-7 max-w-full object-contain" />
-              </Link>
+          <AdminHeaderTitle
+            slug={slug}
+            storeName={storeName}
+            logoUrl={logoUrl}
+            role={staff.role}
+            activePlugins={activePlugins}
+            hiddenModules={hiddenModules}
+            customPermissions={staff.custom_permissions}
+            tablesEnabled={tablesEnabled}
+            canManageStores={canManageStores}
+            canManageTransfers={canManageTransfers}
+            canManageTreasury={canManageTreasury}
+          />
+
+          {/* Derecha móvil compacta + Desktop completo */}
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+            {canSelectBranch && (
+              <div className="hidden sm:block">
+                <Suspense fallback={null}>
+                  <AdminBranchSelector
+                    slug={slug}
+                    stores={visibleStores}
+                    initialStoreId={initialSelectedStoreId}
+                  />
+                </Suspense>
+              </div>
             )}
-            <span className="px-2 py-0.5 rounded text-[11px] uppercase tracking-wider bg-stone-100 dark:bg-zinc-800 border border-stone-300 dark:border-zinc-700 text-stone-900 dark:text-zinc-100 font-mono font-extrabold truncate">
-              {storeName}
-            </span>
-            <span className="text-stone-400 dark:text-zinc-600 hidden sm:inline">/</span>
-            <span className="text-xs text-stone-800 dark:text-zinc-200 font-bold hidden sm:inline truncate">
-              Panel Administrativo
-            </span>
-          </div>
 
-          {/* Notificaciones Realtime + Alertas de Stock + Controles Desktop y Móvil */}
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <LowStockNotification slug={slug} />
+            {hasPermission(staff.role, 'inventory', staff.custom_permissions) && (
+              <LowStockNotification slug={slug} />
+            )}
 
-            {hasPermission(staff.role, 'orders', staff.custom_permissions) && (
-              <NewOrderNotification slug={slug} />
+            {hasOrdersPermission && (
+              <NewOrderNotification
+                slug={slug}
+                channelName={deriveTenantRealtimeChannelName(slug, 'orders')}
+              />
             )}
 
             <div className="hidden md:flex items-center gap-3">
@@ -249,6 +278,7 @@ export default async function TenantAdminLayout({
             <AdminMobileNav 
               slug={slug} 
               storeName={storeName} 
+              staffName={staff.full_name}
               role={staff.role} 
               logoUrl={logoUrl}
               storefrontEnabled={tenant.storefront_enabled}
@@ -263,11 +293,48 @@ export default async function TenantAdminLayout({
           </div>
         </header>
 
-        {/* Área de trabajo */}
-        <main className="flex-1 p-4 sm:p-5 md:p-8 max-w-7xl w-full mx-auto min-w-0 overflow-x-hidden print:p-0 print:m-0 print:max-w-none print:overflow-visible">
+        {canSelectBranch && (
+          <div className="sm:hidden px-3 py-1.5 border-b border-stone-200/80 dark:border-zinc-800/80 bg-white/95 dark:bg-[#141416]/95 print:hidden">
+            <Suspense fallback={null}>
+              <AdminBranchSelector
+                slug={slug}
+                stores={visibleStores}
+                initialStoreId={initialSelectedStoreId}
+                fullWidth
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {/* Área de trabajo con margen inferior para AdminBottomNav + safe-area */}
+        <main className="flex-1 p-4 sm:p-5 md:p-8 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:pb-8 max-w-7xl w-full mx-auto min-w-0 overflow-x-clip print:p-0 print:m-0 print:max-w-none print:overflow-visible">
           {children}
         </main>
       </div>
+
+      <AdminBottomNav
+        slug={slug}
+        role={staff.role}
+        activePlugins={activePlugins}
+        hiddenModules={hiddenModules}
+        customPermissions={staff.custom_permissions}
+        tablesEnabled={tablesEnabled}
+        canManageStores={canManageStores}
+        canManageTransfers={canManageTransfers}
+        canManageTreasury={canManageTreasury}
+      />
+      <AdminCommandPalette
+        slug={slug}
+        role={staff.role}
+        storefrontEnabled={tenant.storefront_enabled}
+        activePlugins={activePlugins}
+        hiddenModules={hiddenModules}
+        customPermissions={staff.custom_permissions}
+        tablesEnabled={tablesEnabled}
+        canManageStores={canManageStores}
+        canManageTransfers={canManageTransfers}
+        canManageTreasury={canManageTreasury}
+      />
     </div>
     </AdminNavBadgesProvider>
   );

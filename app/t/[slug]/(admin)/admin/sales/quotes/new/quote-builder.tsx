@@ -23,6 +23,9 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
+import { useRemoteProductSearch } from '@/lib/ui/use-remote-product-search';
+import { getCurrencySymbol } from '@/lib/utils';
+import { ROLE_LABELS_ES, type StaffRole } from '@/lib/auth/rbac';
 import { toast } from 'sonner';
 
 interface ProductOption {
@@ -146,14 +149,15 @@ export function QuoteBuilder({
   const canAdjustPrices = currentUser.role !== 'SALES_REP' || Boolean(repProfile?.can_adjust_prices);
   const maxDiscountPct = currentUser.role !== 'SALES_REP' ? 100 : Number(repProfile?.max_discount_pct || 0);
 
-  // Filtro de productos para agregar
+  // Filtro + búsqueda asíncrona de productos para catálogos >1,000 SKUs
+  const searchableProducts = useRemoteProductSearch(slug, searchProd, products, 20, true);
   const filteredProducts = useMemo(() => {
     if (!searchProd.trim()) return [];
     const q = searchProd.toLowerCase();
-    return products
+    return searchableProducts
       .filter((p) => p.name.toLowerCase().includes(q) || (p.sku && p.sku.toLowerCase().includes(q)))
       .slice(0, 8);
-  }, [products, searchProd]);
+  }, [searchableProducts, searchProd]);
 
   const handleAddProduct = (prod: ProductOption) => {
     setItems((prev) => {
@@ -206,8 +210,13 @@ export function QuoteBuilder({
   const additionalNum = parseFloat(additionalServices) || 0;
   const subtotal = itemsSubtotal + additionalNum;
   const discountNum = parseFloat(discountAmount) || 0;
+  const priSym = getCurrencySymbol(primaryCurrency);
+  const secSym =
+    secondaryCurrency && secondaryCurrency !== primaryCurrency
+      ? getCurrencySymbol(secondaryCurrency)
+      : '';
   const total = Math.max(0, subtotal - discountNum);
-  const totalSecondary = exchangeRate > 0 ? (total * exchangeRate).toFixed(2) : null;
+  const totalSecondary = secSym && exchangeRate > 0 ? (total * exchangeRate).toFixed(2) : null;
 
   const currentDiscountPct = subtotal > 0 ? (discountNum / subtotal) * 100 : 0;
   const discountExceeded = currentDiscountPct > (maxDiscountPct + 0.01);
@@ -277,16 +286,19 @@ export function QuoteBuilder({
   return (
     <form onSubmit={handleSubmit} className="space-y-6">
       {/* Barra Superior */}
-      <div className="flex items-center justify-between border-b border-stone-200/80 dark:border-zinc-800/80 pb-4">
-        <div className="flex items-center gap-3">
-          <Link href={initialQuote ? `/t/${slug}/admin/sales/quotes/${initialQuote.id}` : `/t/${slug}/admin/sales/quotes`}>
-            <Button type="button" variant="outline" size="sm" className="h-9 px-2.5">
-              <ArrowLeft className="w-4 h-4 mr-1" />
-              Volver
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200/80 dark:border-zinc-800/80 pb-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <Link
+            href={initialQuote ? `/t/${slug}/admin/sales/quotes/${initialQuote.id}` : `/t/${slug}/admin/sales/quotes`}
+            className="inline-flex shrink-0"
+          >
+            <Button type="button" variant="outline" size="sm" className="min-h-11 sm:min-h-0 sm:h-9 px-3">
+              <ArrowLeft className="w-4 h-4 sm:mr-1" />
+              <span className="hidden sm:inline">Volver</span>
             </Button>
           </Link>
-          <div>
-            <h1 className="text-xl sm:text-2xl font-extrabold text-stone-950 dark:text-white">
+          <div className="min-w-0">
+            <h1 className="text-xl sm:text-2xl font-extrabold text-stone-950 dark:text-white truncate">
               {initialQuote ? `Editar Cotización ${initialQuote.quote_number}` : 'Nueva Cotización Comercial'}
             </h1>
             <p className="text-xs text-stone-500 dark:text-zinc-400">
@@ -300,7 +312,7 @@ export function QuoteBuilder({
         <Button
           type="submit"
           disabled={saving || discountExceeded}
-          className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-5 shadow-xs"
+          className="min-h-11 sm:min-h-0 sm:h-10 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-5 shadow-xs"
         >
           {saving ? 'Guardando...' : (initialQuote ? 'Guardar Cambios' : 'Generar Cotización')}
         </Button>
@@ -328,7 +340,7 @@ export function QuoteBuilder({
                   placeholder="Ej. María Pérez / Distribuidora Express"
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
-                  className="mt-1 text-xs"
+                  className="mt-1 min-h-11 sm:min-h-0 sm:h-10 sm:text-xs"
                 />
               </div>
 
@@ -339,25 +351,26 @@ export function QuoteBuilder({
                 <Input
                   id="cust-phone"
                   type="text"
+                  inputMode="tel"
                   required
-                  placeholder="Ej. 04141234567"
+                  placeholder="Ej. +1 555 010 2030"
                   value={customerPhone}
                   onChange={(e) => setCustomerPhone(e.target.value)}
-                  className="mt-1 text-xs"
+                  className="mt-1 min-h-11 sm:min-h-0 sm:h-10 sm:text-xs"
                 />
               </div>
 
               <div>
                 <Label htmlFor="cust-id" className="text-xs font-semibold">
-                  Cédula / RIF (Opcional)
+                  Documento de Identidad / ID Fiscal (Opcional)
                 </Label>
                 <Input
                   id="cust-id"
                   type="text"
-                  placeholder="Ej. V-18234567 / J-31234567-0"
+                  placeholder="Ej. DOC-18234567 / Tax ID"
                   value={customerIdNum}
                   onChange={(e) => setCustomerIdNum(e.target.value)}
-                  className="mt-1 text-xs"
+                  className="mt-1 min-h-11 sm:min-h-0 sm:h-10 sm:text-xs"
                 />
               </div>
 
@@ -371,7 +384,7 @@ export function QuoteBuilder({
                   placeholder="cliente@ejemplo.com"
                   value={customerEmail}
                   onChange={(e) => setCustomerEmail(e.target.value)}
-                  className="mt-1 text-xs"
+                  className="mt-1 min-h-11 sm:min-h-0 sm:h-10 sm:text-xs"
                 />
               </div>
             </div>
@@ -386,11 +399,11 @@ export function QuoteBuilder({
                   id="quote-rep"
                   value={salesRepId}
                   onChange={(e) => setSalesRepId(e.target.value)}
-                  className="w-full mt-1 h-9 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-stone-900 dark:text-zinc-100"
+                  className="w-full mt-1 min-h-11 sm:min-h-0 sm:h-9 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-base sm:text-xs font-medium text-stone-900 dark:text-zinc-100"
                 >
                   {salesReps.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.full_name} ({r.role})
+                      {r.full_name} ({ROLE_LABELS_ES[r.role as StaffRole] || r.role})
                     </option>
                   ))}
                 </select>
@@ -418,7 +431,7 @@ export function QuoteBuilder({
                 placeholder="Escribe el nombre o SKU para buscar y agregar..."
                 value={searchProd}
                 onChange={(e) => setSearchProd(e.target.value)}
-                className="pl-9 text-xs"
+                className="pl-9 min-h-11 sm:min-h-0 sm:h-10 sm:text-xs"
               />
 
               {filteredProducts.length > 0 && (
@@ -428,7 +441,7 @@ export function QuoteBuilder({
                       type="button"
                       key={p.id}
                       onClick={() => handleAddProduct(p)}
-                      className="w-full p-2.5 text-left flex items-center justify-between hover:bg-stone-50 dark:hover:bg-zinc-800/60 transition text-xs"
+                      className="w-full min-h-11 p-2.5 text-left flex items-center justify-between hover:bg-stone-50 dark:hover:bg-zinc-800/60 transition text-xs cursor-pointer"
                     >
                       <div>
                         <p className="font-bold text-stone-900 dark:text-white">{p.name}</p>
@@ -436,7 +449,7 @@ export function QuoteBuilder({
                       </div>
                       <div className="text-right">
                         <span className="font-mono font-black text-stone-900 dark:text-white">
-                          ${parseFloat(String(p.price_primary)).toFixed(2)}
+                          {priSym}{parseFloat(String(p.price_primary)).toFixed(2)}
                         </span>
                         <span className="block text-[10px] text-stone-400">
                           Stock: {p.current_stock}
@@ -462,8 +475,8 @@ export function QuoteBuilder({
                       key={item.product_id + idx}
                       className="p-3 rounded-xl border border-stone-200/80 dark:border-zinc-800/80 bg-stone-50/50 dark:bg-zinc-900/30 space-y-2"
                     >
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5">
+                        <div className="min-w-0 flex-1 basis-full sm:basis-auto">
                           <p className="font-bold text-stone-900 dark:text-white text-xs truncate">
                             {item.product_name}
                           </p>
@@ -474,11 +487,12 @@ export function QuoteBuilder({
                           <Label className="text-[10px] text-stone-500">Cant:</Label>
                           <Input
                             type="number"
+                            inputMode="numeric"
                             min="1"
                             step="1"
                             value={item.quantity}
                             onChange={(e) => handleUpdateItemQty(idx, parseFloat(e.target.value) || 1)}
-                            className="w-16 h-8 text-center text-xs font-mono font-bold"
+                            className="w-16 min-h-11 sm:min-h-0 sm:h-8 text-center sm:text-xs font-mono font-bold"
                           />
                         </div>
 
@@ -486,14 +500,14 @@ export function QuoteBuilder({
                         <div className="flex items-center gap-1.5 shrink-0 px-2.5 py-1.5 rounded-lg bg-stone-100 dark:bg-zinc-800/80 border border-stone-200/80 dark:border-zinc-700/80">
                           <span className="text-[10px] text-stone-500 dark:text-zinc-400 font-medium">P. Unit:</span>
                           <span className="text-xs font-mono font-bold text-stone-900 dark:text-white">
-                            ${Number(item.unit_price_primary).toFixed(2)}
+                            {priSym}{Number(item.unit_price_primary).toFixed(2)}
                           </span>
                         </div>
 
                         {/* Total Renglón */}
                         <div className="w-20 text-right shrink-0">
                           <span className="font-mono font-black text-xs text-stone-950 dark:text-white">
-                            ${lineTotal}
+                            {priSym}{lineTotal}
                           </span>
                         </div>
 
@@ -501,8 +515,9 @@ export function QuoteBuilder({
                         <button
                           type="button"
                           onClick={() => handleRemoveItem(idx)}
-                          className="p-1 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition shrink-0"
+                          className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-1 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition shrink-0 cursor-pointer"
                           title="Quitar producto"
+                          aria-label="Quitar producto"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -511,10 +526,10 @@ export function QuoteBuilder({
                       {/* Nota por renglón (opcional) */}
                       <Input
                         type="text"
-                        placeholder="Nota o especificación del ítem (ej. color beige, medida 1.80m)..."
+                        placeholder="Nota o especificación del ítem (ej. color, medida, detalle)..."
                         value={item.notes}
                         onChange={(e) => handleUpdateItemNotes(idx, e.target.value)}
-                        className="h-7 text-[11px] bg-white dark:bg-zinc-950"
+                        className="min-h-11 sm:min-h-0 sm:h-8 sm:text-xs bg-white dark:bg-zinc-950"
                       />
                     </div>
                   );
@@ -535,18 +550,19 @@ export function QuoteBuilder({
                     placeholder="Descripción del adicional (ej. Armado e instalación, Flete especial)..."
                     value={additionalNote}
                     onChange={(e) => setAdditionalNote(e.target.value)}
-                    className="text-xs h-9"
+                    className="sm:text-xs min-h-11 sm:min-h-0 sm:h-9"
                   />
                 </div>
                 <div>
                   <Input
                     type="number"
+                    inputMode="decimal"
                     min="0"
                     step="0.01"
-                    placeholder="Monto $0.00"
+                    placeholder={`Monto ${priSym}0.00`}
                     value={additionalServices}
                     onChange={(e) => setAdditionalServices(e.target.value)}
-                    className="text-xs h-9 font-mono font-bold"
+                    className="sm:text-xs min-h-11 sm:min-h-0 sm:h-9 font-mono font-bold"
                   />
                 </div>
               </div>
@@ -570,7 +586,7 @@ export function QuoteBuilder({
                   placeholder="Ej. Tiempo estimado de entrega 3 a 5 días hábiles tras confirmación..."
                   value={customerNotes}
                   onChange={(e) => setCustomerNotes(e.target.value)}
-                  className="w-full mt-1 p-2.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs text-stone-900 dark:text-zinc-100"
+                  className="w-full mt-1 p-2.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-base sm:text-xs text-stone-900 dark:text-zinc-100"
                 />
               </div>
 
@@ -584,7 +600,7 @@ export function QuoteBuilder({
                   placeholder="Ej. Cliente solicitó descuento por compra mayorista de 10 unidades..."
                   value={internalNotes}
                   onChange={(e) => setInternalNotes(e.target.value)}
-                  className="w-full mt-1 p-2.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs text-stone-900 dark:text-zinc-100"
+                  className="w-full mt-1 p-2.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-base sm:text-xs text-stone-900 dark:text-zinc-100"
                 />
               </div>
             </div>
@@ -602,14 +618,14 @@ export function QuoteBuilder({
               <div className="flex justify-between text-stone-600 dark:text-zinc-400">
                 <span>Subtotal Productos:</span>
                 <span className="font-mono font-bold text-stone-900 dark:text-white">
-                  ${itemsSubtotal.toFixed(2)}
+                  {priSym}{itemsSubtotal.toFixed(2)}
                 </span>
               </div>
 
               {additionalNum > 0 && (
                 <div className="flex justify-between text-amber-700 dark:text-amber-400">
                   <span>Servicios Adicionales:</span>
-                  <span className="font-mono font-bold">+${additionalNum.toFixed(2)}</span>
+                  <span className="font-mono font-bold">+{priSym}{additionalNum.toFixed(2)}</span>
                 </div>
               )}
 
@@ -617,7 +633,7 @@ export function QuoteBuilder({
               <div className="pt-2 border-t border-stone-100 dark:border-zinc-800 space-y-1">
                 <div className="flex items-center justify-between">
                   <Label htmlFor="quote-disc" className="text-xs font-semibold">
-                    Descuento Comercial ($)
+                    Descuento Comercial ({priSym})
                   </Label>
                   <span className="text-[10px] text-stone-400">
                     Max: {maxDiscountPct}%
@@ -626,11 +642,12 @@ export function QuoteBuilder({
                 <Input
                   id="quote-disc"
                   type="number"
+                  inputMode="decimal"
                   min="0"
                   step="0.01"
                   value={discountAmount}
                   onChange={(e) => setDiscountAmount(e.target.value)}
-                  className="font-mono font-bold text-xs h-9"
+                  className="font-mono font-bold sm:text-xs min-h-11 sm:min-h-0 sm:h-9"
                 />
                 {discountExceeded && (
                   <p className="text-[11px] text-rose-600 font-bold flex items-center gap-1 mt-1">
@@ -649,7 +666,7 @@ export function QuoteBuilder({
                   id="val-days"
                   value={validityDays}
                   onChange={(e) => setValidityDays(e.target.value)}
-                  className="w-full mt-1 h-9 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-stone-900 dark:text-zinc-100"
+                  className="w-full mt-1 min-h-11 sm:min-h-0 sm:h-9 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-base sm:text-xs font-medium text-stone-900 dark:text-zinc-100"
                 >
                   <option value="3">3 días</option>
                   <option value="7">7 días (Recomendado)</option>
@@ -666,13 +683,13 @@ export function QuoteBuilder({
                     Total Cotizado:
                   </span>
                   <span className="font-mono font-black text-xl text-emerald-600 dark:text-emerald-400">
-                    ${total.toFixed(2)} {primaryCurrency}
+                    {priSym}{total.toFixed(2)} {primaryCurrency}
                   </span>
                 </div>
 
-                {totalSecondary && (
+                {totalSecondary && secSym && (
                   <div className="text-right text-xs font-mono font-bold text-stone-500 dark:text-zinc-400">
-                    Bs. {totalSecondary}
+                    {secSym} {totalSecondary}
                   </div>
                 )}
               </div>
@@ -681,7 +698,7 @@ export function QuoteBuilder({
             <Button
               type="submit"
               disabled={saving || discountExceeded}
-              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs py-2.5 shadow-sm"
+              className="w-full min-h-11 sm:min-h-0 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs py-2.5 shadow-sm"
             >
               {saving ? 'Guardando...' : (initialQuote ? 'Guardar Cambios' : 'Crear Cotización')}
             </Button>

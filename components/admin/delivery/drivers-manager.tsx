@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { getErrorMessage } from '@/lib/utils';
 import {
   Bike,
   Plus,
@@ -18,6 +19,28 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { ResponsiveDataView } from '@/components/ui/responsive-data-view';
+import {
+  Table,
+  TableBody,
+  TableHead,
+  TableHeader,
+  TableMobileSortBar,
+  TablePaginationBar,
+  TableRow,
+  TableSelectionBar,
+  TableSortHeader,
+} from '@/components/ui/table';
+import {
+  downloadRowsCsv,
+  paginateRows,
+  pruneSelectedIds,
+  sortRows,
+  toggleAllRowIds,
+  toggleRowId,
+  toggleSort,
+  type SortState,
+} from '@/lib/ui/table-helpers';
 import type { DeliveryDriver, DeliveryZone } from '@/lib/plugins/delivery-fleet';
 import { sanitizeWhatsAppPhone } from '@/lib/plugins/delivery-fleet';
 
@@ -25,10 +48,16 @@ interface DriversManagerProps {
   slug: string;
 }
 
+type DriverSortKey = 'name' | 'document' | 'vehicle' | 'zone' | 'status';
+
 export function DriversManager({ slug }: DriversManagerProps) {
   const [drivers, setDrivers] = useState<DeliveryDriver[]>([]);
   const [zones, setZones] = useState<DeliveryZone[]>([]);
   const [loading, setLoading] = useState(true);
+  const [sort, setSort] = useState<SortState<DriverSortKey>>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [editingDriver, setEditingDriver] = useState<DeliveryDriver | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -43,7 +72,7 @@ export function DriversManager({ slug }: DriversManagerProps) {
   const [notes, setNotes] = useState('');
   const [isActive, setIsActive] = useState(true);
 
-  const fetchDrivers = async () => {
+  const fetchDrivers = useCallback(async () => {
     try {
       setLoading(true);
       const [dRes, zRes] = await Promise.all([
@@ -53,7 +82,11 @@ export function DriversManager({ slug }: DriversManagerProps) {
       const dData = await dRes.json();
       const zData = await zRes.json();
 
-      if (dData.success) setDrivers(dData.drivers || []);
+      if (dData.success) {
+        const nextDrivers: DeliveryDriver[] = dData.drivers || [];
+        setDrivers(nextDrivers);
+        setSelectedIds((prev) => pruneSelectedIds(prev, nextDrivers.map((d) => d.id)));
+      }
       if (zData.success) setZones(zData.zones || []);
     } catch (err) {
       console.error(err);
@@ -61,11 +94,17 @@ export function DriversManager({ slug }: DriversManagerProps) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [slug]);
 
   useEffect(() => {
-    fetchDrivers();
-  }, [slug]);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void fetchDrivers();
+    });
+    return () => {
+      active = false;
+    };
+  }, [fetchDrivers]);
 
   const handleStartCreate = () => {
     setIsCreating(true);
@@ -136,10 +175,10 @@ export function DriversManager({ slug }: DriversManagerProps) {
 
       toast.success(editingDriver ? 'Repartidor actualizado' : 'Repartidor registrado con éxito');
       handleCancel();
-      fetchDrivers();
-    } catch (err: any) {
+      void fetchDrivers();
+    } catch (err: unknown) {
       console.error(err);
-      toast.error(err.message || 'Error al procesar la solicitud');
+      toast.error(getErrorMessage(err, 'Error al procesar la solicitud'));
     } finally {
       setSaving(false);
     }
@@ -201,7 +240,7 @@ export function DriversManager({ slug }: DriversManagerProps) {
         {!isCreating && !editingDriver && (
           <button
             onClick={handleStartCreate}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition-colors shadow-xs"
+            className="min-h-11 sm:min-h-0 flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition-colors shadow-xs"
           >
             <Plus className="w-4 h-4" />
             Registrar Repartidor
@@ -223,7 +262,8 @@ export function DriversManager({ slug }: DriversManagerProps) {
             <button
               type="button"
               onClick={handleCancel}
-              className="text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200 p-1 rounded-lg"
+              aria-label="Cancelar formulario de chofer"
+              className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center text-stone-400 hover:text-stone-600 dark:hover:text-zinc-200 p-1 rounded-lg"
             >
               <X className="w-4 h-4" />
             </button>
@@ -240,21 +280,21 @@ export function DriversManager({ slug }: DriversManagerProps) {
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 placeholder="Ej. Juan Pérez"
-                className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white"
+                className="w-full min-h-11 sm:min-h-0 px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white"
               />
             </div>
 
             <div>
               <label className="block text-xs font-semibold text-stone-700 dark:text-zinc-300 mb-1">
-                Cédula / Documento *
+                Documento de Identidad *
               </label>
               <input
                 type="text"
                 required
                 value={idDocument}
                 onChange={(e) => setIdDocument(e.target.value)}
-                placeholder="Ej. V-20123456"
-                className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white font-mono"
+                placeholder="Ej. ID-20123456"
+                className="w-full min-h-11 sm:min-h-0 px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white font-mono"
               />
             </div>
 
@@ -268,7 +308,7 @@ export function DriversManager({ slug }: DriversManagerProps) {
                 value={licensePlate}
                 onChange={(e) => setLicensePlate(e.target.value)}
                 placeholder="Ej. AF8K99"
-                className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white font-mono uppercase"
+                className="w-full min-h-11 sm:min-h-0 px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white font-mono uppercase"
               />
             </div>
 
@@ -282,7 +322,7 @@ export function DriversManager({ slug }: DriversManagerProps) {
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 placeholder="Ej. 04121234567"
-                className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white font-mono"
+                className="w-full min-h-11 sm:min-h-0 px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white font-mono"
               />
             </div>
 
@@ -293,7 +333,7 @@ export function DriversManager({ slug }: DriversManagerProps) {
               <select
                 value={vehicleType}
                 onChange={(e) => setVehicleType(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white"
+                className="w-full min-h-11 sm:min-h-0 px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white"
               >
                 <option value="motorcycle">Motocicleta (Moto)</option>
                 <option value="bicycle">Bicicleta</option>
@@ -309,7 +349,7 @@ export function DriversManager({ slug }: DriversManagerProps) {
               <select
                 value={homeZoneId}
                 onChange={(e) => setHomeZoneId(e.target.value)}
-                className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white"
+                className="w-full min-h-11 sm:min-h-0 px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white"
               >
                 <option value="">Sin zona fija (Toda la ciudad)</option>
                 {zones.map((z) => (
@@ -329,18 +369,18 @@ export function DriversManager({ slug }: DriversManagerProps) {
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Ej. Chofer con caja térmica de 45L. Disponible fines de semana."
-                className="w-full px-3 py-2 text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white"
+                className="w-full min-h-11 sm:min-h-0 px-3 py-2 text-base sm:text-xs rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-stone-900 dark:text-white"
               />
             </div>
           </div>
 
           <div className="flex items-center gap-3 pt-2">
-            <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-stone-800 dark:text-zinc-200">
+            <label className="min-h-11 sm:min-h-0 flex items-center gap-2 cursor-pointer text-xs font-semibold text-stone-800 dark:text-zinc-200">
               <input
                 type="checkbox"
                 checked={isActive}
                 onChange={(e) => setIsActive(e.target.checked)}
-                className="rounded border-stone-300 text-emerald-600 focus:ring-emerald-500"
+                className="w-5 h-5 sm:w-4 sm:h-4 rounded border-stone-300 text-emerald-600 focus:ring-emerald-500"
               />
               Repartidor activo para despachos
             </label>
@@ -350,14 +390,14 @@ export function DriversManager({ slug }: DriversManagerProps) {
             <button
               type="button"
               onClick={handleCancel}
-              className="px-4 py-2 rounded-xl text-xs font-semibold text-stone-600 dark:text-zinc-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
+              className="min-h-11 sm:min-h-0 px-4 py-2 rounded-xl text-xs font-semibold text-stone-600 dark:text-zinc-400 hover:bg-stone-100 dark:hover:bg-zinc-800"
             >
               Cancelar
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs shadow-xs disabled:opacity-50"
+              className="min-h-11 sm:min-h-0 flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs shadow-xs disabled:opacity-50"
             >
               {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
               {editingDriver ? 'Guardar Cambios' : 'Registrar Chofer'}
@@ -383,103 +423,251 @@ export function DriversManager({ slug }: DriversManagerProps) {
           <div className="py-12 text-center text-stone-400 text-xs">
             No hay repartidores registrados en este comercio.
           </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-stone-50/80 dark:bg-zinc-900/60 border-b border-stone-100 dark:border-zinc-800 text-stone-500 font-semibold">
-                <tr>
-                  <th className="py-3 px-4">Chofer</th>
-                  <th className="py-3 px-4">Documento</th>
-                  <th className="py-3 px-4">Vehículo / Placa</th>
-                  <th className="py-3 px-4">Teléfono</th>
-                  <th className="py-3 px-4">Zona Habitual</th>
-                  <th className="py-3 px-4">Estado</th>
-                  <th className="py-3 px-4 text-right">Acciones</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-100 dark:divide-zinc-800">
-                {drivers.map((driver) => (
-                  <tr key={driver.id} className="hover:bg-stone-50/50 dark:hover:bg-zinc-900/30 transition-colors">
-                    <td className="py-3 px-4 font-bold text-stone-900 dark:text-white">
-                      {driver.full_name}
-                      {driver.notes && (
-                        <p className="text-[10px] text-stone-400 font-normal">{driver.notes}</p>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 font-mono text-stone-600 dark:text-zinc-400">
-                      {driver.id_document}
-                    </td>
-                    <td className="py-3 px-4">
+        ) : (() => {
+          const sortedDrivers = sortRows(drivers, sort, {
+            name: (d) => d.full_name,
+            document: (d) => d.id_document,
+            vehicle: (d) => `${d.vehicle_type} ${d.license_plate}`,
+            zone: (d) => d.home_zone_name || 'Sin zona fija',
+            status: (d) => (d.is_active ? 'Activo' : 'Inactivo'),
+          });
+          const pagedDrivers = paginateRows(sortedDrivers, page, pageSize);
+          const visibleIds = pagedDrivers.items.map((d) => d.id);
+          const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
+
+          return (
+            <div className="space-y-3">
+              {selectedIds.size > 0 && (
+                <div className="p-3 pb-0">
+                  <TableSelectionBar
+                    selectedCount={selectedIds.size}
+                    onClear={() => setSelectedIds(new Set())}
+                    onExportCsv={() => {
+                      const chosen = sortedDrivers.filter((d) => selectedIds.has(d.id));
+                      downloadRowsCsv(
+                        'repartidores.csv',
+                        ['Chofer', 'Documento', 'Vehículo', 'Placa', 'Teléfono', 'Zona Habitual', 'Estado'],
+                        chosen.map((d) => [
+                          d.full_name,
+                          d.id_document,
+                          d.vehicle_type,
+                          d.license_plate,
+                          d.phone,
+                          d.home_zone_name || 'Sin zona fija',
+                          d.is_active ? 'Activo' : 'Inactivo',
+                        ])
+                      );
+                    }}
+                  />
+                </div>
+              )}
+
+              <TableMobileSortBar
+                options={[
+                  { value: 'name' as DriverSortKey, label: 'Nombre' },
+                  { value: 'vehicle' as DriverSortKey, label: 'Vehículo' },
+                  { value: 'zone' as DriverSortKey, label: 'Zona habitual' },
+                  { value: 'document' as DriverSortKey, label: 'Documento' },
+                  { value: 'status' as DriverSortKey, label: 'Estado' },
+                ]}
+                sort={sort}
+                onSort={(k) => {
+                  setSort((p) => toggleSort(p, k));
+                  setPage(1);
+                }}
+              />
+
+              <ResponsiveDataView
+                items={pagedDrivers.items}
+                getKey={(driver) => driver.id}
+                mobileClassName="p-3 space-y-3"
+                renderDesktop={() => (
+                  <Table wrapperClassName="max-h-[70dvh]" className="text-left text-xs">
+                    <TableHeader sticky>
+                      <TableRow className="hover:bg-transparent">
+                        <TableHead className="w-10 px-3">
+                          <input
+                            type="checkbox"
+                            aria-label="Seleccionar todos los repartidores"
+                            checked={allSelected}
+                            onChange={() => setSelectedIds((p) => toggleAllRowIds(p, visibleIds))}
+                            className="h-4 w-4 rounded border-stone-300 dark:border-zinc-700 accent-amber-600 cursor-pointer"
+                          />
+                        </TableHead>
+                        <TableSortHeader sortKey="name" sort={sort} onSort={(k) => setSort((p) => toggleSort(p, k as DriverSortKey))}>Chofer</TableSortHeader>
+                        <TableSortHeader sortKey="document" sort={sort} onSort={(k) => setSort((p) => toggleSort(p, k as DriverSortKey))}>Documento</TableSortHeader>
+                        <TableSortHeader sortKey="vehicle" sort={sort} onSort={(k) => setSort((p) => toggleSort(p, k as DriverSortKey))}>Vehículo / Placa</TableSortHeader>
+                        <TableHead className="py-3 px-4 font-semibold">Teléfono</TableHead>
+                        <TableSortHeader sortKey="zone" sort={sort} onSort={(k) => setSort((p) => toggleSort(p, k as DriverSortKey))}>Zona Habitual</TableSortHeader>
+                        <TableSortHeader sortKey="status" sort={sort} onSort={(k) => setSort((p) => toggleSort(p, k as DriverSortKey))}>Estado</TableSortHeader>
+                        <TableHead className="py-3 px-4 text-right font-semibold">Acciones</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody className="divide-y divide-stone-100 dark:divide-zinc-800">
+                      {pagedDrivers.items.map((driver) => (
+                        <TableRow key={driver.id} className="hover:bg-stone-50/50 dark:hover:bg-zinc-900/30 transition-colors">
+                          <td className="w-10 py-3 px-3">
+                            <input
+                              type="checkbox"
+                              aria-label={`Seleccionar chofer ${driver.full_name}`}
+                              checked={selectedIds.has(driver.id)}
+                              onChange={() => setSelectedIds((p) => toggleRowId(p, driver.id))}
+                              className="h-4 w-4 rounded border-stone-300 dark:border-zinc-700 accent-amber-600 cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-3 px-4 font-bold text-stone-900 dark:text-white">
+                            {driver.full_name}
+                            {driver.notes && (
+                              <p className="text-[10px] text-stone-400 font-normal">{driver.notes}</p>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-stone-600 dark:text-zinc-400">
+                            {driver.id_document}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-1.5">
+                              {getVehicleIcon(driver.vehicle_type)}
+                              <span className="font-mono font-bold text-stone-800 dark:text-zinc-200">
+                                {driver.license_plate}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <a
+                              href={`https://wa.me/${sanitizeWhatsAppPhone(driver.phone)}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-emerald-600 hover:text-emerald-700 font-mono font-semibold"
+                              title="Abrir WhatsApp"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                              {driver.phone}
+                            </a>
+                          </td>
+                          <td className="py-3 px-4 text-stone-600 dark:text-zinc-400">
+                            {driver.home_zone_name || 'Sin zona fija'}
+                          </td>
+                          <td className="py-3 px-4">
+                            <button
+                              onClick={() => handleToggleStatus(driver)}
+                              className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold cursor-pointer transition-colors ${
+                                driver.is_active
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
+                                  : 'bg-stone-100 dark:bg-zinc-800 text-stone-500 border border-stone-200 dark:border-zinc-700 hover:bg-stone-200'
+                              }`}
+                              title="Clic para cambiar estado"
+                            >
+                              {driver.is_active ? 'Activo' : 'Inactivo'}
+                            </button>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <a
+                                href={`https://wa.me/${sanitizeWhatsAppPhone(driver.phone)}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 transition-colors"
+                                title="Enviar mensaje WhatsApp"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                              </a>
+                              <button
+                                onClick={() => handleStartEdit(driver)}
+                                className="p-1.5 rounded-lg text-stone-500 hover:text-emerald-600 hover:bg-stone-100 dark:hover:bg-zinc-800 transition-colors"
+                                title="Editar chofer"
+                                aria-label={`Editar chofer ${driver.full_name}`}
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => handleToggleStatus(driver)}
+                                className={`p-1.5 rounded-lg text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800 transition-colors ${
+                                  driver.is_active ? 'hover:text-amber-600' : 'hover:text-emerald-600'
+                                }`}
+                                title={driver.is_active ? 'Desactivar chofer' : 'Reactivar chofer'}
+                                aria-label={driver.is_active ? `Desactivar chofer ${driver.full_name}` : `Reactivar chofer ${driver.full_name}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+                renderMobileCard={(driver) => (
+                  <div className="rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50/50 dark:bg-zinc-900/50 p-3.5 space-y-3 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm text-stone-900 dark:text-white">{driver.full_name}</p>
+                        <p className="font-mono text-stone-500 dark:text-zinc-400">
+                          {driver.id_document} · {driver.home_zone_name || 'Sin zona fija'}
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          driver.is_active
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800'
+                            : 'bg-stone-100 dark:bg-zinc-800 text-stone-500 border border-stone-200 dark:border-zinc-700'
+                        }`}
+                      >
+                        {driver.is_active ? 'Activo' : 'Inactivo'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-stone-200/70 dark:border-zinc-800">
                       <div className="flex items-center gap-1.5">
                         {getVehicleIcon(driver.vehicle_type)}
-                        <span className="font-mono font-bold text-stone-800 dark:text-zinc-200">
-                          {driver.license_plate}
-                        </span>
+                        <span className="font-mono font-bold text-stone-800 dark:text-zinc-200">{driver.license_plate}</span>
                       </div>
-                    </td>
-                    <td className="py-3 px-4">
+                      <span className="font-mono text-stone-600 dark:text-zinc-400">{driver.phone}</span>
+                    </div>
+                    {driver.notes && <p className="text-[11px] text-stone-500">{driver.notes}</p>}
+                    <div className="flex items-center gap-2 pt-1">
                       <a
                         href={`https://wa.me/${sanitizeWhatsAppPhone(driver.phone)}`}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-emerald-600 hover:text-emerald-700 font-mono font-semibold"
-                        title="Abrir WhatsApp"
+                        className="flex-1 min-h-11 px-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 font-semibold inline-flex items-center justify-center gap-1.5"
                       >
-                        <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-                        {driver.phone}
+                        <MessageCircle className="w-4 h-4" /> WhatsApp
                       </a>
-                    </td>
-                    <td className="py-3 px-4 text-stone-600 dark:text-zinc-400">
-                      {driver.home_zone_name || 'Sin zona fija'}
-                    </td>
-                    <td className="py-3 px-4">
                       <button
-                        onClick={() => handleToggleStatus(driver)}
-                        className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold cursor-pointer transition-colors ${
-                          driver.is_active
-                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
-                            : 'bg-stone-100 dark:bg-zinc-800 text-stone-500 border border-stone-200 dark:border-zinc-700 hover:bg-stone-200'
-                        }`}
-                        title="Clic para cambiar estado"
+                        type="button"
+                        onClick={() => handleStartEdit(driver)}
+                        className="min-h-11 px-3 rounded-xl border border-stone-200 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                       >
-                        {driver.is_active ? 'Activo' : 'Inactivo'}
+                        <Edit2 className="w-4 h-4" /> Editar
                       </button>
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <a
-                          href={`https://wa.me/${sanitizeWhatsAppPhone(driver.phone)}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 transition-colors"
-                          title="Enviar mensaje WhatsApp"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                        </a>
-                        <button
-                          onClick={() => handleStartEdit(driver)}
-                          className="p-1.5 rounded-lg text-stone-500 hover:text-emerald-600 hover:bg-stone-100 dark:hover:bg-zinc-800 transition-colors"
-                          title="Editar chofer"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => handleToggleStatus(driver)}
-                          className={`p-1.5 rounded-lg text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800 transition-colors ${
-                            driver.is_active ? 'hover:text-amber-600' : 'hover:text-emerald-600'
-                          }`}
-                          title={driver.is_active ? 'Desactivar chofer' : 'Reactivar chofer'}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleStatus(driver)}
+                        className="min-h-11 px-3 rounded-xl border border-stone-200 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 font-semibold inline-flex items-center justify-center cursor-pointer"
+                      >
+                        {driver.is_active ? 'Pausar' : 'Activar'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              />
+
+              <div className="px-3 pb-3">
+                <TablePaginationBar
+                  page={pagedDrivers.safePage}
+                  totalPages={pagedDrivers.totalPages}
+                  totalItems={sortedDrivers.length}
+                  pageSize={pageSize}
+                  onPageChange={setPage}
+                  onPageSizeChange={(n) => {
+                    setPageSize(n);
+                    setPage(1);
+                  }}
+                  itemLabel="repartidores"
+                />
+              </div>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

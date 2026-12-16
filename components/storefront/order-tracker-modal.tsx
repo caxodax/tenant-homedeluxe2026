@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   Search,
@@ -16,10 +16,12 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ModalPortal } from '@/components/ui/modal-portal';
+import { getCurrencySymbol } from '@/lib/utils';
 
 interface TrackedOrder {
   id: string;
   order_number: string;
+  access_token?: string;
   customer_name: string;
   status: string;
   delivery_type: string;
@@ -53,6 +55,7 @@ interface OrderTrackerModalProps {
   isOpen: boolean;
   onClose: () => void;
   currencySymbol?: string;
+  secondaryCurrency?: string | null;
 }
 
 const STATUS_STEPS: Record<string, { step: number; label: string; color: string; desc: string }> = {
@@ -117,12 +120,23 @@ export function OrderTrackerModal({
   isOpen,
   onClose,
   currencySymbol = '$',
+  secondaryCurrency = null,
 }: OrderTrackerModalProps) {
   const [orderCode, setOrderCode] = useState('');
   const [phoneLast4, setPhoneLast4] = useState('');
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
   const [orders, setOrders] = useState<TrackedOrder[]>([]);
+  const orderInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined') return;
+    if (!window.matchMedia('(min-width: 768px)').matches) return;
+    const timer = window.setTimeout(() => {
+      orderInputRef.current?.focus();
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -162,7 +176,7 @@ export function OrderTrackerModal({
   const formatDate = (dateStr: string) => {
     try {
       const d = new Date(dateStr);
-      return d.toLocaleDateString('es-VE', {
+      return d.toLocaleDateString('es-ES', {
         day: '2-digit',
         month: 'short',
         year: 'numeric',
@@ -175,8 +189,14 @@ export function OrderTrackerModal({
   };
 
   return (
-    <ModalPortal isOpen={isOpen} onClose={onClose} backdropClassName="bg-black/70 backdrop-blur-xs">
-      <div className="bg-white dark:bg-[#121214] border border-zinc-200 dark:border-zinc-800 rounded-3xl shadow-2xl max-w-2xl w-full max-h-[calc(100dvh-2.5rem)] flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
+    <ModalPortal
+      isOpen={isOpen}
+      onClose={onClose}
+      mobileSheet
+      ariaLabel="Rastreo de Pedidos"
+      backdropClassName="bg-black/70 backdrop-blur-xs"
+    >
+      <div className="bg-white dark:bg-[#121214] border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-3xl shadow-2xl max-w-2xl w-full max-h-[calc(100dvh-2.5rem)] flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
         {/* Header Modal */}
         <div className="flex items-center justify-between p-5 border-b border-zinc-100 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-zinc-900/50">
           <div className="flex items-center gap-3">
@@ -193,8 +213,10 @@ export function OrderTrackerModal({
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-xl transition"
+            aria-label="Cerrar rastreador de pedidos"
+            className="min-w-11 min-h-11 w-11 h-11 flex items-center justify-center text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-xl transition cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
@@ -204,14 +226,14 @@ export function OrderTrackerModal({
         <div className="p-5 border-b border-zinc-100 dark:border-zinc-800">
           <form onSubmit={handleSearch} className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
-              <Search className="w-4 h-4 absolute left-3.5 top-3.5 text-zinc-400" />
+              <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400" />
               <input
+                ref={orderInputRef}
                 type="text"
-                autoFocus
                 placeholder="N° de Orden (ej. ORD-202611-000031)"
                 value={orderCode}
                 onChange={(e) => setOrderCode(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-sm font-mono font-medium text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                className="w-full min-h-11 pl-10 pr-4 py-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-base sm:text-sm font-mono font-medium text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
               />
             </div>
             <input
@@ -221,12 +243,12 @@ export function OrderTrackerModal({
               placeholder="Últimos 4 tel."
               value={phoneLast4}
               onChange={(e) => setPhoneLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
-              className="w-full sm:w-36 px-3.5 py-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-sm font-mono font-bold text-center text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+              className="w-full sm:w-36 min-h-11 px-3.5 py-2.5 rounded-2xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-base sm:text-sm font-mono font-bold text-center text-zinc-900 dark:text-white placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
             />
             <button
               type="submit"
               disabled={loading}
-              className="px-5 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-sm shadow-sm transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
+              className="min-h-11 px-5 py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-sm shadow-sm transition active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
             >
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
               <span>Consultar</span>
@@ -306,9 +328,13 @@ export function OrderTrackerModal({
                       <span className="font-mono font-black text-lg text-emerald-600 dark:text-emerald-400">
                         {currencySymbol}{Number(ord.total_primary).toFixed(2)}
                       </span>
-                      {ord.total_secondary && (
+                      {ord.total_secondary && Number(ord.total_secondary) > 0 && secondaryCurrency && (
                         <p className="text-[11px] font-mono text-zinc-500">
-                          Bs. {Number(ord.total_secondary).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          {getCurrencySymbol(secondaryCurrency)}{' '}
+                          {Number(ord.total_secondary).toLocaleString('es-ES', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
                         </p>
                       )}
                     </div>
@@ -399,9 +425,9 @@ export function OrderTrackerModal({
                   {/* Botón Ver Orden Completa */}
                   <div className="flex justify-end pt-1">
                     <Link
-                      href={`/t/${slug}/order-success/${ord.id}`}
+                      href={`/t/${slug}/order-success/${ord.id}${ord.access_token ? `?t=${encodeURIComponent(ord.access_token)}` : ''}`}
                       onClick={onClose}
-                      className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline"
+                      className="min-h-11 sm:min-h-0 py-2 sm:py-0 inline-flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline"
                     >
                       <span>Ver comprobante y comanda completa</span>
                       <ExternalLink className="w-3.5 h-3.5" />

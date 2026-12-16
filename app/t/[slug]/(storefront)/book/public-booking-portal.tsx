@@ -1,21 +1,26 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  Calendar,
-  CalendarClock,
-  CheckCircle2,
-  Clock,
-  Download,
-  Loader2,
-  MapPin,
-  MessageCircle,
-  Search,
-  Upload,
-  XCircle,
-} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
+import { generateIdempotencyKey } from '@/lib/idempotency';
+import { CalendarClock, Clock, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { APPOINTMENT_STATUS_META, normalizePhoneDigits } from '@/lib/plugins/appointments-booking';
+import {
+  normalizeDigits,
+  type ApptBookingDTO,
+  type ApptPublicCatalogDTO,
+  type ApptSlotDTO,
+} from '@/lib/plugins/appointments-booking';
+import { formatIsoDateInTimeZone, resolveSafeTimeZone } from '@/lib/reports/date-range';
+
+const BookingConfirmationCard = dynamic(
+  () => import('./booking-confirmation-card').then((m) => m.BookingConfirmationCard),
+  { ssr: false }
+);
+const BookingLookupTab = dynamic(
+  () => import('./booking-lookup-tab').then((m) => m.BookingLookupTab),
+  { ssr: false }
+);
 
 interface PublicBookingPortalProps {
   slug: string;
@@ -23,6 +28,7 @@ interface PublicBookingPortalProps {
   initialSpecialtySlug?: string;
   initialServiceSlug?: string;
   initialStoreId?: string;
+  proofUploadToken?: string;
 }
 
 export function PublicBookingPortal({
@@ -31,9 +37,10 @@ export function PublicBookingPortal({
   initialSpecialtySlug,
   initialServiceSlug,
   initialStoreId,
+  proofUploadToken,
 }: PublicBookingPortalProps) {
   const [tab, setTab] = useState<'book' | 'lookup'>(initialTab);
-  const [catalog, setCatalog] = useState<any>(null);
+  const [catalog, setCatalog] = useState<ApptPublicCatalogDTO | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Booking wizard state
@@ -41,13 +48,25 @@ export function PublicBookingPortal({
   const [specialtyId, setSpecialtyId] = useState('');
   const [serviceId, setServiceId] = useState('');
   const [resourceId, setResourceId] = useState('');
-  const [dateStr, setDateStr] = useState(() => {
-    const d = new Date(Date.now() + 86400_000);
-    return d.toISOString().slice(0, 10);
-  });
-  const [slots, setSlots] = useState<any[]>([]);
+  const [dateStr, setDateStr] = useState(() =>
+    formatIsoDateInTimeZone(new Date(Date.now() + 86400_000))
+  );
+  // Result + Pay-to-book state
+  const [bookedResult, setBookedResult] = useState<{
+    booking: ApptBookingDTO;
+    timezone: string;
+    ics_url: string;
+  } | null>(null);
+  const activeStoreTz = useMemo(() => {
+    const selectedStore =
+      (catalog?.stores || []).find((st) => st.id === storeId) || catalog?.stores?.[0];
+    return resolveSafeTimeZone(
+      (selectedStore as { timezone?: string } | undefined)?.timezone || bookedResult?.timezone
+    );
+  }, [catalog?.stores, storeId, bookedResult?.timezone]);
+  const [slots, setSlots] = useState<ApptSlotDTO[]>([]);
   const [loadingSlots, setLoadingSlots] = useState(false);
-  const [selectedSlot, setSelectedSlot] = useState<any>(null);
+  const [selectedSlot, setSelectedSlot] = useState<ApptSlotDTO | null>(null);
   const [selectedSlotResId, setSelectedSlotResId] = useState('');
 
   // Customer info + triage
@@ -57,18 +76,14 @@ export function PublicBookingPortal({
   const [customerEmail, setCustomerEmail] = useState('');
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
+  const bookIdempotencyKeyRef = useRef<string | null>(null);
 
-  // Result + Pay-to-book state
-  const [bookedResult, setBookedResult] = useState<{
-    booking: any;
-    timezone: string;
-    ics_url: string;
-  } | null>(null);
   const [payMethod, setPayMethod] = useState('');
   const [payCurrency, setPayCurrency] = useState('USD');
   const [payRef, setPayRef] = useState('');
   const [payProofUrl, setPayProofUrl] = useState<string | null>(null);
   const [payProofHash, setPayProofHash] = useState<string | null>(null);
+  const [payProofReceipt, setPayProofReceipt] = useState<string | null>(null);
   const [uploadingProof, setUploadingProof] = useState(false);
   const [submittingPay, setSubmittingPay] = useState(false);
 
@@ -76,33 +91,33 @@ export function PublicBookingPortal({
   const [lookupCedula, setLookupCedula] = useState('');
   const [lookupPhone4, setLookupPhone4] = useState('');
   const [lookupLoading, setLookupLoading] = useState(false);
-  const [lookupResults, setLookupResults] = useState<any[] | null>(null);
+  const [lookupResults, setLookupResults] = useState<ApptBookingDTO[] | null>(null);
 
   const loadCatalog = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetch(`/api/tenant/${slug}/appointments/catalog`, { cache: 'no-store' });
-      const json = await res.json();
+      const json = (await res.json()) as ApptPublicCatalogDTO & { error?: string };
       if (!res.ok) throw new Error(json.error || 'No se pudo cargar la agenda');
       setCatalog(json);
       setStoreId((prev) => prev || json.stores?.[0]?.id || '');
 
       let initSpec = '';
       if (initialSpecialtySlug) {
-        initSpec = json.specialties?.find((s: any) => s.slug === initialSpecialtySlug)?.id || '';
+        initSpec = json.specialties?.find((s) => s.slug === initialSpecialtySlug)?.id || '';
       }
       if (!initSpec && initialServiceSlug) {
-        const svc = json.services?.find((sv: any) => sv.slug === initialServiceSlug);
+        const svc = json.services?.find((sv) => sv.slug === initialServiceSlug);
         if (svc) initSpec = svc.specialty_id;
       }
       const chosenSpec = initSpec || json.specialties?.[0]?.id || '';
       setSpecialtyId(chosenSpec);
 
       if (initialServiceSlug) {
-        const svc = json.services?.find((sv: any) => sv.slug === initialServiceSlug);
+        const svc = json.services?.find((sv) => sv.slug === initialServiceSlug);
         if (svc) setServiceId(svc.id);
       } else {
-        const firstSvc = json.services?.find((sv: any) => sv.specialty_id === chosenSpec);
+        const firstSvc = json.services?.find((sv) => sv.specialty_id === chosenSpec);
         setServiceId(firstSvc?.id || json.services?.[0]?.id || '');
       }
 
@@ -116,31 +131,37 @@ export function PublicBookingPortal({
   }, [slug, initialSpecialtySlug, initialServiceSlug]);
 
   useEffect(() => {
-    void loadCatalog();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadCatalog();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadCatalog]);
 
   const filteredServices = useMemo(() => {
     if (!catalog?.services) return [];
     if (!specialtyId) return catalog.services;
-    return catalog.services.filter((sv: any) => sv.specialty_id === specialtyId);
+    return catalog.services.filter((sv) => sv.specialty_id === specialtyId);
   }, [catalog, specialtyId]);
 
   const selectedService = useMemo(
-    () => (catalog?.services || []).find((sv: any) => sv.id === serviceId) || null,
+    () => (catalog?.services || []).find((sv) => sv.id === serviceId) || null,
     [catalog, serviceId]
   );
 
   const eligibleResources = useMemo(() => {
     if (!catalog?.resources || !serviceId) return [];
-    return catalog.resources.filter((r: any) =>
-      (catalog.resource_services || []).some((rs: any) => rs.resource_id === r.id && rs.service_id === serviceId)
+    return catalog.resources.filter((r) =>
+      (catalog.resource_services || []).some((rs) => rs.resource_id === r.id && rs.service_id === serviceId)
     );
   }, [catalog, serviceId]);
 
   const serviceQuestions = useMemo(() => {
     if (!catalog?.questions) return [];
     return catalog.questions.filter(
-      (q: any) =>
+      (q) =>
         (!q.service_id && !q.specialty_id) ||
         q.service_id === serviceId ||
         (q.specialty_id && q.specialty_id === specialtyId && !q.service_id)
@@ -163,7 +184,6 @@ export function PublicBookingPortal({
         date_to: dateStr,
       });
       if (resourceId) qs.set('resource_id', resourceId);
-      if (customerIdNumber.trim().length >= 5) qs.set('customer_id_number', customerIdNumber.trim());
 
       const res = await fetch(`/api/tenant/${slug}/appointments/slots?${qs}`, { cache: 'no-store' });
       const json = await res.json();
@@ -174,12 +194,21 @@ export function PublicBookingPortal({
     } finally {
       setLoadingSlots(false);
     }
-  }, [slug, storeId, serviceId, dateStr, resourceId, customerIdNumber]);
+  }, [slug, storeId, serviceId, dateStr, resourceId]);
 
   useEffect(() => {
-    if (tab === 'book' && storeId && serviceId && dateStr && !bookedResult) {
-      void fetchSlots();
-    }
+    bookIdempotencyKeyRef.current = null;
+  }, [storeId, serviceId, selectedSlot?.starts_at]);
+
+  useEffect(() => {
+    if (tab !== 'book' || !storeId || !serviceId || !dateStr || bookedResult) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void fetchSlots();
+    });
+    return () => {
+      active = false;
+    };
   }, [tab, storeId, serviceId, dateStr, resourceId, bookedResult, fetchSlots]);
 
   async function handleBookSubmit() {
@@ -196,6 +225,9 @@ export function PublicBookingPortal({
 
     setSubmitting(true);
     try {
+      const idempotencyKey =
+        bookIdempotencyKeyRef.current ??
+        (bookIdempotencyKeyRef.current = generateIdempotencyKey());
       const chosenResId =
         selectedSlotResId || resourceId || selectedSlot.resources?.[0]?.resource_id || null;
       const res = await fetch(`/api/tenant/${slug}/appointments/bookings`, {
@@ -211,8 +243,12 @@ export function PublicBookingPortal({
           customer_id_number: customerIdNumber,
           customer_email: customerEmail || null,
           answers_json: answers,
+          idempotency_key: idempotencyKey,
         }),
       });
+      if (res.ok || res.status < 500) {
+        bookIdempotencyKeyRef.current = null;
+      }
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'No se pudo reservar la cita');
       setBookedResult(json);
@@ -235,11 +271,16 @@ export function PublicBookingPortal({
       fd.append('file', file);
       fd.append('folder', 'proofs');
       fd.append('tenantSlug', slug);
+      const activeProofToken = proofUploadToken || catalog?.proof_upload_token || '';
+      if (activeProofToken) {
+        fd.append('proofToken', activeProofToken);
+      }
       const res = await fetch('/api/media/upload', { method: 'POST', body: fd });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Error subiendo comprobante');
       setPayProofUrl(json.url);
       setPayProofHash(json.file_hash || null);
+      setPayProofReceipt(json.proof_receipt || null);
       toast.success('Comprobante adjuntado');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Error subiendo archivo');
@@ -266,7 +307,7 @@ export function PublicBookingPortal({
         body: JSON.stringify({
           booking_id: bk.id,
           customer_id_number: customerIdNumber,
-          phone_last4: normalizePhoneDigits(customerPhone).slice(-4),
+          phone_last4: normalizeDigits(customerPhone).slice(-4),
           payment_kind: 'DEPOSIT',
           method: payMethod,
           currency: payCurrency,
@@ -275,6 +316,7 @@ export function PublicBookingPortal({
           reference_number: payRef,
           proof_file_hash: payProofHash,
           proof_r2_key: payProofUrl,
+          proof_receipt: payProofReceipt,
         }),
       });
       const json = await res.json();
@@ -343,7 +385,7 @@ export function PublicBookingPortal({
   }
 
   const cfg = catalog.config;
-  const bizWaDigits = normalizePhoneDigits(catalog.settings?.whatsapp_number);
+  const bizWaDigits = normalizeDigits(catalog.settings?.whatsapp_number);
   const priCur = catalog.settings?.primary_currency || 'USD';
   const secCur = catalog.settings?.secondary_currency || priCur;
   const rate = Number(catalog.settings?.exchange_rate || 0);
@@ -359,11 +401,11 @@ export function PublicBookingPortal({
           </h1>
           <p className="text-sm text-stone-500 dark:text-zinc-400 mt-1">{cfg.public_intro_subtitle}</p>
         </div>
-        <div className="flex gap-2 shrink-0">
+        <div className="flex flex-wrap gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setTab('book')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold border transition ${
+            className={`min-h-11 sm:min-h-9 px-4 py-2 rounded-xl text-xs font-bold border transition ${
               tab === 'book'
                 ? 'bg-emerald-600 text-white border-emerald-600'
                 : 'bg-stone-50 dark:bg-zinc-800 border-stone-200 dark:border-zinc-700'
@@ -374,7 +416,7 @@ export function PublicBookingPortal({
           <button
             type="button"
             onClick={() => setTab('lookup')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold border transition ${
+            className={`min-h-11 sm:min-h-9 px-4 py-2 rounded-xl text-xs font-bold border transition ${
               tab === 'lookup'
                 ? 'bg-emerald-600 text-white border-emerald-600'
                 : 'bg-stone-50 dark:bg-zinc-800 border-stone-200 dark:border-zinc-700'
@@ -389,128 +431,35 @@ export function PublicBookingPortal({
       {tab === 'book' && (
         <>
           {bookedResult ? (
-            <div className="rounded-2xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-5">
-              <div className="flex items-start gap-3">
-                <CheckCircle2 className="w-7 h-7 text-emerald-600 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-xs font-mono font-bold text-emerald-600">{bookedResult.booking.booking_code}</p>
-                  <h2 className="text-xl font-black">
-                    {bookedResult.booking.status === 'HOLD'
-                      ? 'Cupo apartado — Completa tu abono para confirmar'
-                      : bookedResult.booking.status === 'PENDING_DEPOSIT'
-                      ? 'Comprobante enviado — Pendiente por verificación'
-                      : '¡Tu cita está confirmada!'}
-                  </h2>
-                  <p className="text-sm text-stone-500 mt-1">
-                    Recuerda que puedes consultar o gestionar tu cita en cualquier momento con tu{' '}
-                    <strong>cédula y últimos 4 dígitos de celular</strong>.
-                  </p>
-                </div>
-              </div>
-
-              {bookedResult.booking.status === 'HOLD' && (
-                <div className="rounded-2xl border border-amber-500/40 bg-amber-500/5 p-5 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-amber-800 dark:text-amber-200">
-                      Abono requerido: {Number(bookedResult.booking.deposit_required_primary).toFixed(2)} {priCur}
-                      {rate > 0 && secCur !== priCur && (
-                        <> ({(Number(bookedResult.booking.deposit_required_primary) * rate).toFixed(2)} {secCur})</>
-                      )}
-                    </span>
-                    {bookedResult.booking.hold_expires_at && (
-                      <span className="text-xs font-mono text-amber-700 dark:text-amber-300">
-                        Vence: {new Date(bookedResult.booking.hold_expires_at).toLocaleTimeString()}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <select
-                      value={payMethod}
-                      onChange={(e) => setPayMethod(e.target.value)}
-                      className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
-                    >
-                      {(catalog.payment_methods || []).map((pm: any) => (
-                        <option key={pm.code} value={pm.code}>{pm.name}</option>
-                      ))}
-                    </select>
-                    <select
-                      value={payCurrency}
-                      onChange={(e) => setPayCurrency(e.target.value)}
-                      className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
-                    >
-                      <option value={priCur}>{priCur}</option>
-                      {secCur !== priCur && <option value={secCur}>{secCur}</option>}
-                    </select>
-                    <input
-                      type="text"
-                      placeholder="N° de referencia bancaria"
-                      value={payRef}
-                      onChange={(e) => setPayRef(e.target.value)}
-                      className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-3">
-                    <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-stone-300 dark:border-zinc-700 text-xs font-bold cursor-pointer hover:bg-stone-50 dark:hover:bg-zinc-800">
-                      {uploadingProof ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                      {payProofUrl ? 'Comprobante cargado ✓' : 'Subir captura de pago (opcional)'}
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) void handleUploadProof(f);
-                        }}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      disabled={submittingPay || payRef.trim().length < 4}
-                      onClick={handleSubmitDeposit}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
-                    >
-                      {submittingPay && <Loader2 className="w-3.5 h-3.5 animate-spin" />} Enviar Comprobante
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-2 pt-2">
-                <a
-                  href={bookedResult.ics_url}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-stone-200 dark:border-zinc-700 text-xs font-bold"
-                >
-                  <Download className="w-4 h-4" /> Guardar en mi Calendario (.ics)
-                </a>
-                {bizWaDigits.length >= 7 && (
-                  <a
-                    href={`https://wa.me/${bizWaDigits}?text=${encodeURIComponent(
-                      `Hola, acabo de agendar mi cita ${bookedResult.booking.booking_code} (${selectedService?.name || ''}).`
-                    )}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold"
-                  >
-                    <MessageCircle className="w-4 h-4" /> Escribir por WhatsApp
-                  </a>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBookedResult(null);
-                    setSelectedSlot(null);
-                    setPayRef('');
-                    setPayProofUrl(null);
-                    setPayProofHash(null);
-                  }}
-                  className="px-4 py-2.5 rounded-xl text-xs font-bold text-stone-600 dark:text-zinc-300"
-                >
-                  Agendar otra cita
-                </button>
-              </div>
-            </div>
+            <BookingConfirmationCard
+              bookedResult={bookedResult}
+              catalog={catalog}
+              selectedServiceName={selectedService?.name}
+              activeStoreTz={activeStoreTz}
+              priCur={priCur}
+              secCur={secCur}
+              rate={rate}
+              bizWaDigits={bizWaDigits}
+              payMethod={payMethod}
+              onPayMethodChange={setPayMethod}
+              payCurrency={payCurrency}
+              onPayCurrencyChange={setPayCurrency}
+              payRef={payRef}
+              onPayRefChange={setPayRef}
+              payProofUrl={payProofUrl}
+              uploadingProof={uploadingProof}
+              onUploadProof={(f) => void handleUploadProof(f)}
+              submittingPay={submittingPay}
+              onSubmitDeposit={handleSubmitDeposit}
+              onBookAnother={() => {
+                setBookedResult(null);
+                setSelectedSlot(null);
+                setPayRef('');
+                setPayProofUrl(null);
+                setPayProofHash(null);
+                setPayProofReceipt(null);
+              }}
+            />
           ) : (
             <div className="space-y-5">
               {/* Step 1: Store, Specialty & Service */}
@@ -523,9 +472,9 @@ export function PublicBookingPortal({
                       <select
                         value={storeId}
                         onChange={(e) => setStoreId(e.target.value)}
-                        className="w-full rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-sm mt-1"
+                        className="w-full min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-stone-900 dark:text-zinc-100 px-3 py-2 text-base sm:text-sm mt-1"
                       >
-                        {catalog.stores.map((st: any) => (
+                        {catalog.stores.map((st) => (
                           <option key={st.id} value={st.id}>{st.name}</option>
                         ))}
                       </select>
@@ -538,13 +487,13 @@ export function PublicBookingPortal({
                       onChange={(e) => {
                         const spId = e.target.value;
                         setSpecialtyId(spId);
-                        const firstSvc = (catalog.services || []).find((sv: any) => sv.specialty_id === spId);
+                        const firstSvc = (catalog.services || []).find((sv) => sv.specialty_id === spId);
                         setServiceId(firstSvc?.id || '');
                         setResourceId('');
                       }}
-                      className="w-full rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-sm mt-1"
+                      className="w-full min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-stone-900 dark:text-zinc-100 px-3 py-2 text-base sm:text-sm mt-1"
                     >
-                      {(catalog.specialties || []).map((sp: any) => (
+                      {(catalog.specialties || []).map((sp) => (
                         <option key={sp.id} value={sp.id}>{sp.name}</option>
                       ))}
                     </select>
@@ -552,7 +501,7 @@ export function PublicBookingPortal({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {filteredServices.map((sv: any) => {
+                  {filteredServices.map((sv) => {
                     const active = sv.id === serviceId;
                     const pricePri = Number(sv.price_primary);
                     return (
@@ -595,10 +544,10 @@ export function PublicBookingPortal({
                     <select
                       value={resourceId}
                       onChange={(e) => setResourceId(e.target.value)}
-                      className="w-full rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-sm mt-1"
+                      className="w-full min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-stone-900 dark:text-zinc-100 px-3 py-2 text-base sm:text-sm mt-1"
                     >
                       <option value="">Primero disponible</option>
-                      {eligibleResources.map((r: any) => (
+                      {eligibleResources.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.display_name}{r.title_or_role ? ` — ${r.title_or_role}` : ''}
                         </option>
@@ -609,10 +558,10 @@ export function PublicBookingPortal({
                     <label className="text-[11px] font-bold text-stone-500">Fecha</label>
                     <input
                       type="date"
-                      min={new Date().toISOString().slice(0, 10)}
+                      min={formatIsoDateInTimeZone(new Date(), activeStoreTz)}
                       value={dateStr}
                       onChange={(e) => setDateStr(e.target.value)}
-                      className="w-full rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-sm mt-1"
+                      className="w-full min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-base sm:text-sm mt-1"
                     />
                   </div>
                 </div>
@@ -627,7 +576,7 @@ export function PublicBookingPortal({
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2">
                       {slots.map((sl) => {
                         const isSel = selectedSlot?.starts_at === sl.starts_at;
                         return (
@@ -638,7 +587,7 @@ export function PublicBookingPortal({
                               setSelectedSlot(sl);
                               setSelectedSlotResId(sl.resources?.[0]?.resource_id || '');
                             }}
-                            className={`py-2 px-2 rounded-xl text-xs font-mono font-bold border transition ${
+                            className={`min-h-11 py-2 px-2 rounded-xl text-xs font-mono font-bold border transition ${
                               isSel
                                 ? 'bg-emerald-600 text-white border-emerald-600'
                                 : 'bg-stone-50 dark:bg-zinc-800/70 border-stone-200 dark:border-zinc-700 hover:border-emerald-500'
@@ -650,13 +599,13 @@ export function PublicBookingPortal({
                       })}
                     </div>
 
-                    {selectedSlot && selectedSlot.resources?.length > 1 && !resourceId && (
+                    {selectedSlot && (selectedSlot.resources?.length ?? 0) > 1 && !resourceId && (
                       <select
                         value={selectedSlotResId}
                         onChange={(e) => setSelectedSlotResId(e.target.value)}
-                        className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-xs"
+                        className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-stone-900 dark:text-zinc-100 px-3 py-2 text-base sm:text-xs"
                       >
-                        {selectedSlot.resources.map((r: any) => (
+                        {(selectedSlot.resources ?? []).map((r) => (
                           <option key={r.resource_id} value={r.resource_id}>{r.display_name}</option>
                         ))}
                       </select>
@@ -674,34 +623,35 @@ export function PublicBookingPortal({
                     placeholder="Nombre y Apellido *"
                     value={customerName}
                     onChange={(e) => setCustomerName(e.target.value)}
-                    className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-sm"
+                    className="min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-base sm:text-sm"
                   />
                   <input
                     type="text"
-                    placeholder="Cédula o Documento de Identidad *"
+                    placeholder="Documento de Identidad *"
                     value={customerIdNumber}
                     onChange={(e) => setCustomerIdNumber(e.target.value)}
-                    className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-sm"
+                    className="min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-base sm:text-sm"
                   />
                   <input
                     type="tel"
-                    placeholder="Celular WhatsApp (ej. 04141234567) *"
+                    inputMode="tel"
+                    placeholder="Teléfono / WhatsApp *"
                     value={customerPhone}
                     onChange={(e) => setCustomerPhone(e.target.value)}
-                    className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-sm"
+                    className="min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-base sm:text-sm"
                   />
                   <input
                     type="email"
                     placeholder="Correo electrónico (opcional)"
                     value={customerEmail}
                     onChange={(e) => setCustomerEmail(e.target.value)}
-                    className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-sm"
+                    className="min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-base sm:text-sm"
                   />
                 </div>
 
                 {serviceQuestions.length > 0 && (
                   <div className="space-y-2 border-t border-stone-100 dark:border-zinc-800 pt-3">
-                    {serviceQuestions.map((q: any) => (
+                    {serviceQuestions.map((q) => (
                       <div key={q.id}>
                         <label className="text-xs font-semibold">
                           {q.question_text} {q.is_required ? '*' : ''}
@@ -710,7 +660,7 @@ export function PublicBookingPortal({
                           type="text"
                           value={answers[q.id] || ''}
                           onChange={(e) => setAnswers((a) => ({ ...a, [q.id]: e.target.value }))}
-                          className="w-full rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-xs mt-1"
+                          className="w-full min-h-11 sm:min-h-0 rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2 text-base sm:text-xs mt-1"
                         />
                       </div>
                     ))}
@@ -721,7 +671,7 @@ export function PublicBookingPortal({
                   type="button"
                   disabled={submitting || !selectedSlot || !customerName.trim() || !customerIdNumber.trim() || !customerPhone.trim()}
                   onClick={handleBookSubmit}
-                  className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-black inline-flex items-center justify-center gap-2"
+                  className="w-full min-h-11 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-black inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
                   {selectedService?.deposit_mode === 'NONE' ? 'Confirmar mi Cita' : 'Apartar Horario y Reportar Abono'}
@@ -732,98 +682,17 @@ export function PublicBookingPortal({
         </>
       )}
 
-      {/* TAB 2: LOOKUP BY CEDULA + LAST 4 PHONE DIGITS */}
       {tab === 'lookup' && (
-        <div className="rounded-2xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-5">
-          <form onSubmit={handleLookup} className="space-y-3">
-            <h2 className="font-bold text-base">Consulta o Gestiona tu Cita</h2>
-            <p className="text-xs text-stone-500">
-              Por privacidad, ingresa tu cédula completa y los últimos 4 dígitos de tu celular registrado.
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input
-                type="text"
-                placeholder="Cédula (ej. V-12345678)"
-                value={lookupCedula}
-                onChange={(e) => setLookupCedula(e.target.value)}
-                className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2.5 text-sm"
-              />
-              <input
-                type="text"
-                maxLength={4}
-                placeholder="Últimos 4 dígitos celular (ej. 4567)"
-                value={lookupPhone4}
-                onChange={(e) => setLookupPhone4(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))}
-                className="rounded-xl border border-stone-200 dark:border-zinc-700 bg-transparent px-3 py-2.5 text-sm"
-              />
-              <button
-                type="submit"
-                disabled={lookupLoading || lookupCedula.trim().length < 5 || lookupPhone4.length !== 4}
-                className="rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-2 py-2.5"
-              >
-                {lookupLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
-                Buscar Citas
-              </button>
-            </div>
-          </form>
-
-          {lookupResults !== null && (
-            <div className="space-y-3 pt-2">
-              {lookupResults.length === 0 ? (
-                <p className="text-sm text-stone-500 text-center py-6">
-                  No encontramos citas recientes con esa cédula y últimos 4 dígitos.
-                </p>
-              ) : (
-                lookupResults.map((b) => {
-                  const meta = APPOINTMENT_STATUS_META[b.status] || { label: b.status, colorClass: '' };
-                  return (
-                    <div
-                      key={b.id}
-                      className="rounded-2xl border border-stone-200 dark:border-zinc-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-xs font-black">{b.booking_code}</span>
-                          <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${meta.colorClass}`}>
-                            {meta.label}
-                          </span>
-                        </div>
-                        <p className="font-bold text-sm">
-                          <Calendar className="w-3.5 h-3.5 inline mr-1 text-emerald-600" />
-                          {b.local_date} a las {b.local_time} · {b.service_name}
-                        </p>
-                        <p className="text-xs text-stone-500">
-                          <MapPin className="w-3.5 h-3.5 inline mr-1" />
-                          {b.store_name} · {b.resource_name} ({b.specialty_name}) · {b.customer_name_masked}
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {b.ics_url && (
-                          <a
-                            href={b.ics_url}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-stone-200 dark:border-zinc-700 text-xs font-bold"
-                          >
-                            <Download className="w-3.5 h-3.5" /> .ics
-                          </a>
-                        )}
-                        {b.can_cancel && (
-                          <button
-                            type="button"
-                            disabled={lookupLoading}
-                            onClick={() => handlePublicCancel(b.id)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-rose-600 border border-rose-500/30 text-xs font-bold"
-                          >
-                            <XCircle className="w-3.5 h-3.5" /> Cancelar
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
-        </div>
+        <BookingLookupTab
+          lookupCedula={lookupCedula}
+          onLookupCedulaChange={setLookupCedula}
+          lookupPhone4={lookupPhone4}
+          onLookupPhone4Change={setLookupPhone4}
+          lookupLoading={lookupLoading}
+          lookupResults={lookupResults}
+          onLookupSubmit={handleLookup}
+          onPublicCancel={(id) => void handlePublicCancel(id)}
+        />
       )}
     </div>
   );

@@ -350,7 +350,7 @@ export function SalesRepsManager({
                       max="100"
                       value={commissionPct}
                       onChange={(e) => setCommissionPct(e.target.value)}
-                      className="mt-1 font-mono font-bold text-sm"
+                      className="mt-1 font-mono font-bold"
                       placeholder="0.0"
                     />
                   </div>
@@ -365,7 +365,7 @@ export function SalesRepsManager({
                       min="0"
                       value={monthlyTarget}
                       onChange={(e) => setMonthlyTarget(e.target.value)}
-                      className="mt-1 font-mono font-bold text-sm"
+                      className="mt-1 font-mono font-bold"
                       placeholder="0.00"
                     />
                   </div>
@@ -381,7 +381,7 @@ export function SalesRepsManager({
                       type="text"
                       value={zone}
                       onChange={(e) => setZone(e.target.value)}
-                      className="mt-1 text-xs"
+                      className="mt-1 sm:text-xs"
                       placeholder="Ej. Centro / Mayoristas"
                     />
                   </div>
@@ -397,7 +397,7 @@ export function SalesRepsManager({
                       max="100"
                       value={maxDiscountPct}
                       onChange={(e) => setMaxDiscountPct(e.target.value)}
-                      className="mt-1 font-mono font-bold text-sm"
+                      className="mt-1 font-mono font-bold"
                       placeholder="0.0"
                     />
                   </div>

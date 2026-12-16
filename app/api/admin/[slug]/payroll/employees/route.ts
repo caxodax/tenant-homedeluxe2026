@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -15,7 +16,7 @@ const employeeSchema = z.object({
   email: z.string().email().optional().nullable().or(z.literal('')),
   job_title: z.string().trim().min(2, 'El cargo es requerido'),
   department: z.string().trim().default('Ventas'),
-  hired_at: z.string().optional().default(() => new Date().toISOString().split('T')[0]),
+  hired_at: z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/).optional().nullable(),
   terminated_at: z.string().optional().nullable(),
   base_salary_primary: z.number().min(0, 'El sueldo base no puede ser negativo').default(0.00),
   base_salary_secondary: z.number().min(0).default(0.00),
@@ -36,9 +37,16 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    const sp = new URL(request.url).searchParams;
+    const page = Math.max(1, parseInt(sp.get('page') || '1', 10) || 1);
+    const limit = Math.min(500, Math.max(1, parseInt(sp.get('limit') || '500', 10) || 500));
+    const offset = (page - 1) * limit;
+
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const query = `
         SELECT 
           e.*,
@@ -49,29 +57,47 @@ export async function GET(
              FROM ${tenant.db_schema_name}.pay_advances a 
              WHERE a.employee_id = e.id AND a.status IN ('APPROVED', 'PARTIALLY_DEDUCTED')), 
             0.00
-          ) as active_advances_balance
+          ) as active_advances_balance,
+          COUNT(*) OVER()::int AS _total_count
         FROM ${tenant.db_schema_name}.pay_employees e
         LEFT JOIN ${tenant.db_schema_name}.staff_profiles sp ON sp.id = e.staff_id
-        ORDER BY e.is_active DESC, e.last_name ASC, e.first_name ASC;
+        ORDER BY e.is_active DESC, e.last_name ASC, e.first_name ASC
+        LIMIT $1 OFFSET $2;
       `;
-      const res = await client.query(query);
+      const res = await client.query(query, [limit, offset]);
+      let total = Number(res.rows[0]?._total_count ?? 0);
+      if (page > 1 && res.rows.length === 0) {
+        const cnt = await client.query<{ total: number }>(
+          `SELECT COUNT(*)::int AS total FROM ${tenant.db_schema_name}.pay_employees`
+        );
+        total = Number(cnt.rows[0]?.total ?? 0);
+      }
 
       return NextResponse.json({
         success: true,
-        employees: res.rows.map((row) => ({
-          ...row,
-          base_salary_primary: parseFloat(row.base_salary_primary || '0'),
-          base_salary_secondary: parseFloat(row.base_salary_secondary || '0'),
-          active_advances_balance: parseFloat(row.active_advances_balance || '0'),
-        })),
+        employees: res.rows.map((row) => {
+          const rest = { ...row };
+          delete rest._total_count;
+          return {
+            ...rest,
+            base_salary_primary: parseFloat(row.base_salary_primary || '0'),
+            base_salary_secondary: parseFloat(row.base_salary_secondary || '0'),
+            active_advances_balance: parseFloat(row.active_advances_balance || '0'),
+          };
+        }),
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
       });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error in GET /payroll/employees:', error);
-    return NextResponse.json({ error: error.message || 'Error al listar empleados' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al listar empleados', {
+      defaultStatus: 500,
+      logLabel: '[payroll/employees GET]',
+    });
   }
 }
 
@@ -81,12 +107,14 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
     const body = await request.json();
     const validated = employeeSchema.parse(body);
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const insertQuery = `
         INSERT INTO ${tenant.db_schema_name}.pay_employees (
           staff_id, first_name, last_name, id_document, phone, email,
@@ -97,7 +125,13 @@ export async function POST(
           can_login, is_active, notes
         ) VALUES (
           $1, $2, $3, $4, $5, $6,
-          $7, $8, $9, $10,
+          $7, $8,
+          COALESCE(
+            NULLIF($9, '')::date,
+            (SELECT platform.fn_store_local_date(timezone) FROM ${tenant.db_schema_name}.stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1),
+            platform.fn_store_local_date(NULL)
+          ),
+          $10,
           $11, $12, $13,
           $14, $15, $16,
           $17, $18,
@@ -115,7 +149,7 @@ export async function POST(
         validated.email || null,
         validated.job_title,
         validated.department,
-        validated.hired_at,
+        validated.hired_at || null,
         validated.terminated_at || null,
         validated.base_salary_primary,
         validated.base_salary_secondary,
@@ -133,15 +167,11 @@ export async function POST(
       const res = await client.query(insertQuery, values);
       return NextResponse.json({ success: true, employee: res.rows[0] }, { status: 201 });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.issues[0]?.message || 'Datos inválidos' }, { status: 400 });
-    }
-    console.error('Error in POST /payroll/employees:', error);
-    return NextResponse.json({ error: error.message || 'Error al crear empleado' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al crear empleado', {
+      defaultStatus: 500,
+      logLabel: '[payroll/employees POST]',
+    });
   }
 }
 
@@ -151,7 +181,9 @@ export async function PUT(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    const ctx = await requireTenantStaffApi(slug, 'finance', 'payroll_hr');
+    assertGlobalStoreAccess(ctx, 'nómina corporativa');
+    const { tenant } = ctx;
 
     const body = await request.json();
     const validated = employeeSchema.parse(body);
@@ -160,7 +192,7 @@ export async function PUT(
       return NextResponse.json({ error: 'El ID de colaborador es requerido para actualizar' }, { status: 400 });
     }
 
-    return await withTenantDb(tenant.db_schema_name, null, async (client) => {
+    return await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const updateQuery = `
         UPDATE ${tenant.db_schema_name}.pay_employees
         SET 
@@ -221,14 +253,10 @@ export async function PUT(
       }
       return NextResponse.json({ success: true, employee: res.rows[0] });
     });
-  } catch (error: any) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.issues[0]?.message || 'Datos inválidos' }, { status: 400 });
-    }
-    console.error('Error in PUT /payroll/employees:', error);
-    return NextResponse.json({ error: error.message || 'Error al actualizar empleado' }, { status: 500 });
+  } catch (error: unknown) {
+    return safeApiErrorResponse(error, 'Error al actualizar empleado', {
+      defaultStatus: 500,
+      logLabel: '[payroll/employees PUT]',
+    });
   }
 }

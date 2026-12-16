@@ -2,11 +2,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { pool, withTenantDb } from '@/lib/db';
 import {
+  assertGlobalStoreAccess,
   assertValidUuid,
   requireTenantStaffApi,
   resolveAccessibleStoreScope,
   TenantAuthError,
 } from '@/lib/auth/tenant-guard';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
+import { isSafeExternalAssetUrl } from '@/lib/r2';
 import {
   AppointmentsBookingConfigSchema,
   normalizeAppointmentsConfig,
@@ -14,9 +17,21 @@ import {
 import {
   canManageAppointmentsCatalog,
   mapAppointmentSqlError,
-  slugifyApptText,
 } from '@/lib/plugins/appointments-server';
 import { invalidateTenantCache } from '@/lib/tenant';
+import { slugify } from '@/lib/utils';
+
+const toApptSlug = (name: string): string =>
+  slugify(name).replace(/^-+|-+$/g, '').slice(0, 60) || `item-${Date.now().toString(36)}`;
+
+const CATALOG_DELETE_SQL: Record<string, string> = {
+  specialty: `UPDATE appt_specialties SET deleted_at = now(), is_active = false WHERE id = $1`,
+  service: `UPDATE appt_services SET deleted_at = now(), is_active = false WHERE id = $1`,
+  resource: `UPDATE appt_resources SET deleted_at = now(), is_active = false WHERE id = $1`,
+  schedule: `DELETE FROM appt_schedules WHERE id = $1`,
+  blackout: `DELETE FROM appt_blackouts WHERE id = $1`,
+  question: `DELETE FROM appt_questions WHERE id = $1`,
+};
 
 export const dynamic = 'force-dynamic';
 
@@ -123,62 +138,93 @@ export async function GET(
     const config = normalizeAppointmentsConfig(cfgRes.rows[0]?.config);
 
     const data = await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
+      const storeIds = storeScope.storeIds;
       const storeFilterSql =
-        storeScope.storeIds === null
-          ? `is_active = true`
-          : `is_active = true AND id = ANY($1::uuid[])`;
-      const storeParams = storeScope.storeIds === null ? [] : [storeScope.storeIds];
+        storeIds === null ? `is_active = true` : `is_active = true AND id = ANY($1::uuid[])`;
+      const storeParams = storeIds === null ? [] : [storeIds];
 
-      const [
-        specsRes,
-        svcsRes,
-        resRes,
-        rsRes,
-        schedRes,
-        blackoutRes,
-        qRes,
-        storesRes,
-        staffRes,
-        taxRes,
-        accountsRes,
-        methodsRes,
-        seriesRes,
-        settingsRes,
-      ] = await Promise.all([
-        client.query(`SELECT * FROM appt_specialties WHERE deleted_at IS NULL ORDER BY sort_order ASC, name ASC`),
-        client.query(`SELECT * FROM appt_services WHERE deleted_at IS NULL ORDER BY sort_order ASC, name ASC`),
-        client.query(`SELECT * FROM appt_resources WHERE deleted_at IS NULL ORDER BY display_name ASC`),
-        client.query(`SELECT * FROM appt_resource_services WHERE is_active = true`),
-        client.query(`SELECT * FROM appt_schedules ORDER BY store_id ASC, resource_id ASC, day_of_week ASC, start_time ASC`),
-        client.query(`SELECT * FROM appt_blackouts WHERE ends_at >= now() - interval '7 days' ORDER BY starts_at ASC LIMIT 100`),
-        client.query(`SELECT * FROM appt_questions ORDER BY sort_order ASC, created_at ASC`),
-        client.query(
-          `SELECT id, name, code, address, store_type, is_public_pickup, is_default, timezone, whatsapp_number
-           FROM stores WHERE ${storeFilterSql} ORDER BY is_default DESC, name ASC`,
-          storeParams
-        ),
-        client.query(
-          `SELECT id, full_name, email, phone, role, assigned_store_id
-           FROM staff_profiles WHERE is_active = true ORDER BY full_name ASC`
-        ),
-        client.query(
-          `SELECT id, code, name, rate_percent, is_exempt
-           FROM tax_rates WHERE tax_scope = 'LINE_TAX' AND is_active = true ORDER BY rate_percent ASC`
-        ),
-        client.query(
-          `SELECT id, name, type, account_scope, currency, store_id
-           FROM cxp_payment_accounts WHERE is_active = true ORDER BY is_default DESC, sort_order ASC, name ASC`
-        ),
-        client.query(`SELECT code, name, currency FROM payment_methods WHERE is_active = true ORDER BY name ASC`),
-        client.query(
-          `SELECT id, store_id, channel, series_code, is_default
-           FROM document_series WHERE direction = 'SALE' AND document_type = 'INVOICE' AND is_active = true ORDER BY is_default DESC, series_code ASC`
-        ),
-        client.query(
-          `SELECT business_name, whatsapp_number, primary_currency, secondary_currency, exchange_rate
-           FROM settings WHERE key = 'general' LIMIT 1`
-        ),
-      ]);
+      const specsRes = await client.query(
+        `SELECT * FROM appt_specialties WHERE deleted_at IS NULL ORDER BY sort_order ASC, name ASC`
+      );
+      const svcsRes = await client.query(
+        `SELECT * FROM appt_services WHERE deleted_at IS NULL ORDER BY sort_order ASC, name ASC`
+      );
+      const resRes = await client.query(
+        storeIds === null
+          ? `SELECT * FROM appt_resources WHERE deleted_at IS NULL ORDER BY display_name ASC`
+          : `SELECT * FROM appt_resources
+             WHERE deleted_at IS NULL
+               AND (primary_store_id IS NULL OR primary_store_id = ANY($1::uuid[]))
+             ORDER BY display_name ASC`,
+        storeParams
+      );
+      const rsRes = await client.query(`SELECT * FROM appt_resource_services WHERE is_active = true`);
+      const schedRes = await client.query(
+        storeIds === null
+          ? `SELECT * FROM appt_schedules ORDER BY store_id ASC, resource_id ASC, day_of_week ASC, start_time ASC`
+          : `SELECT * FROM appt_schedules
+             WHERE store_id = ANY($1::uuid[])
+             ORDER BY store_id ASC, resource_id ASC, day_of_week ASC, start_time ASC`,
+        storeParams
+      );
+      const blackoutRes = await client.query(
+        storeIds === null
+          ? `SELECT * FROM appt_blackouts WHERE ends_at >= now() - interval '7 days' ORDER BY starts_at ASC LIMIT 100`
+          : `SELECT * FROM appt_blackouts
+             WHERE ends_at >= now() - interval '7 days'
+               AND (store_id IS NULL OR store_id = ANY($1::uuid[]))
+             ORDER BY starts_at ASC LIMIT 100`,
+        storeParams
+      );
+      const qRes = await client.query(`SELECT * FROM appt_questions ORDER BY sort_order ASC, created_at ASC`);
+      const storesRes = await client.query(
+        `SELECT id, name, code, address, store_type, is_public_pickup, is_default, timezone, whatsapp_number
+         FROM stores WHERE ${storeFilterSql} ORDER BY is_default DESC, name ASC`,
+        storeParams
+      );
+      const staffRes = await client.query(
+        storeIds === null
+          ? `SELECT id, full_name, email, phone, role, assigned_store_id
+             FROM staff_profiles WHERE is_active = true ORDER BY full_name ASC`
+          : `SELECT id, full_name, email, phone, role, assigned_store_id
+             FROM staff_profiles
+             WHERE is_active = true
+               AND (assigned_store_id = ANY($1::uuid[]) OR COALESCE(accessible_store_ids, '{}'::uuid[]) && $1::uuid[])
+             ORDER BY full_name ASC`,
+        storeParams
+      );
+      const taxRes = await client.query(
+        `SELECT id, code, name, rate_percent, is_exempt
+         FROM tax_rates WHERE tax_scope = 'LINE_TAX' AND is_active = true ORDER BY rate_percent ASC`
+      );
+      const accountsRes = await client.query(
+        storeIds === null
+          ? `SELECT id, name, type, account_scope, currency, store_id
+             FROM cxp_payment_accounts WHERE is_active = true ORDER BY is_default DESC, sort_order ASC, name ASC`
+          : `SELECT id, name, type, account_scope, currency, store_id
+             FROM cxp_payment_accounts
+             WHERE is_active = true AND store_id = ANY($1::uuid[])
+             ORDER BY is_default DESC, sort_order ASC, name ASC`,
+        storeParams
+      );
+      const methodsRes = await client.query(
+        `SELECT code, name, currency FROM payment_methods WHERE is_active = true ORDER BY name ASC`
+      );
+      const seriesRes = await client.query(
+        storeIds === null
+          ? `SELECT id, store_id, channel, code AS series_code, code, prefix, is_default
+             FROM document_series WHERE channel <> 'PURCHASE' AND document_type = 'INVOICE' AND is_active = true ORDER BY is_default DESC, code ASC`
+          : `SELECT id, store_id, channel, code AS series_code, code, prefix, is_default
+             FROM document_series
+             WHERE channel <> 'PURCHASE' AND document_type = 'INVOICE' AND is_active = true
+               AND (store_id IS NULL OR store_id = ANY($1::uuid[]))
+             ORDER BY is_default DESC, code ASC`,
+        storeParams
+      );
+      const settingsRes = await client.query(
+        `SELECT business_name, whatsapp_number, primary_currency, secondary_currency, exchange_rate
+         FROM settings WHERE key = 'general' LIMIT 1`
+      );
 
       return {
         specialties: specsRes.rows,
@@ -198,7 +244,7 @@ export async function GET(
           business_name: ctx.tenant.name,
           whatsapp_number: null,
           primary_currency: 'USD',
-          secondary_currency: 'VES',
+          secondary_currency: ctx.activePlugins.includes('local_venezuela') ? 'VES' : null,
           exchange_rate: 1,
         },
         config,
@@ -234,6 +280,7 @@ async function upsertCatalogHandler(
     const payload = parsed.data;
 
     if (payload.entity === 'config') {
+      assertGlobalStoreAccess(ctx, 'catálogo global de agenda');
       const normalized = normalizeAppointmentsConfig(payload.config);
       await pool.query(
         `UPDATE platform.tenant_plugins
@@ -246,8 +293,11 @@ async function upsertCatalogHandler(
     }
 
     const result = await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
+      const storeScope = await resolveAccessibleStoreScope(ctx, undefined, { client });
+
       if (payload.entity === 'specialty') {
-        const slugVal = slugifyApptText(payload.name);
+        assertGlobalStoreAccess(ctx, 'catálogo global de agenda');
+        const slugVal = toApptSlug(payload.name);
         if (payload.id) {
           const r = await client.query(
             `UPDATE appt_specialties
@@ -285,6 +335,16 @@ async function upsertCatalogHandler(
       }
 
       if (payload.entity === 'service') {
+        assertGlobalStoreAccess(ctx, 'catálogo global de agenda');
+        if (
+          payload.default_meeting_url &&
+          !isSafeExternalAssetUrl(payload.default_meeting_url)
+        ) {
+          throw new TenantAuthError(
+            'default_meeting_url inválida. Debe ser una URL https:// pública válida.',
+            400
+          );
+        }
         const depVal = payload.deposit_mode === 'NONE' ? 0 : payload.deposit_value;
         if (payload.deposit_mode === 'PERCENT' && (depVal <= 0 || depVal > 100)) {
           throw new TenantAuthError('El porcentaje de abono debe estar entre 1% y 100%.', 400);
@@ -331,7 +391,7 @@ async function upsertCatalogHandler(
           if (r.rowCount === 0) throw new TenantAuthError('Servicio no encontrado', 404);
           return r.rows[0];
         }
-        const uniqueSlug = `${slugifyApptText(payload.name)}-${Math.random().toString(36).slice(2, 6)}`;
+        const uniqueSlug = `${toApptSlug(payload.name)}-${Math.random().toString(36).slice(2, 6)}`;
         const r = await client.query(
           `INSERT INTO appt_services (
              specialty_id, name, slug, description, duration_minutes, buffer_before_min, buffer_after_min,
@@ -368,8 +428,36 @@ async function upsertCatalogHandler(
       }
 
       if (payload.entity === 'resource') {
+        assertStoreInScope(storeScope, payload.primary_store_id ?? null, 'recurso de agenda', {
+          allowNullForGlobalOnly: true,
+        });
+        if (payload.staff_id && storeScope.storeIds !== null) {
+          const spRes = await client.query<{ assigned_store_id: string | null; accessible_store_ids: string[] | null }>(
+            `SELECT assigned_store_id, accessible_store_ids FROM staff_profiles WHERE id = $1 LIMIT 1`,
+            [payload.staff_id]
+          );
+          if (spRes.rowCount === 0) {
+            throw new TenantAuthError('Especialista/staff no encontrado.', 404);
+          }
+          const sp = spRes.rows[0];
+          const spStores = new Set([
+            ...(sp.assigned_store_id ? [sp.assigned_store_id] : []),
+            ...(Array.isArray(sp.accessible_store_ids) ? sp.accessible_store_ids : []),
+          ]);
+          if (!storeScope.storeIds.some((id) => spStores.has(id))) {
+            throw new TenantAuthError('El miembro del equipo pertenece a otra sucursal.', 403);
+          }
+        }
         let resourceRow;
         if (payload.id) {
+          const prevRes = await client.query<{ primary_store_id: string | null }>(
+            `SELECT primary_store_id FROM appt_resources WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+            [payload.id]
+          );
+          if (prevRes.rowCount === 0) throw new TenantAuthError('Recurso no encontrado', 404);
+          assertStoreInScope(storeScope, prevRes.rows[0].primary_store_id, 'recurso de agenda', {
+            allowNullForGlobalOnly: true,
+          });
           const r = await client.query(
             `UPDATE appt_resources
              SET resource_type = $1, staff_id = $2, primary_store_id = $3, display_name = $4,
@@ -412,12 +500,13 @@ async function upsertCatalogHandler(
 
         if (Array.isArray(payload.service_ids)) {
           await client.query(`DELETE FROM appt_resource_services WHERE resource_id = $1`, [resourceRow.id]);
-          for (const svcId of payload.service_ids) {
+          const uniqueServiceIds = Array.from(new Set(payload.service_ids));
+          if (uniqueServiceIds.length > 0) {
             await client.query(
               `INSERT INTO appt_resource_services (resource_id, service_id, is_active)
-               VALUES ($1, $2, true)
+               SELECT $1, unnest($2::uuid[]), true
                ON CONFLICT (resource_id, service_id) DO UPDATE SET is_active = true`,
-              [resourceRow.id, svcId]
+              [resourceRow.id, uniqueServiceIds]
             );
           }
         }
@@ -425,10 +514,25 @@ async function upsertCatalogHandler(
       }
 
       if (payload.entity === 'schedule') {
+        assertStoreInScope(storeScope, payload.store_id, 'horario de agenda');
+        const resCheck = await client.query<{ primary_store_id: string | null }>(
+          `SELECT primary_store_id FROM appt_resources WHERE id = $1 AND deleted_at IS NULL LIMIT 1`,
+          [payload.resource_id]
+        );
+        if (resCheck.rowCount === 0) throw new TenantAuthError('Recurso no encontrado', 404);
+        if (resCheck.rows[0].primary_store_id) {
+          assertStoreInScope(storeScope, resCheck.rows[0].primary_store_id, 'recurso de agenda');
+        }
         if (payload.end_time <= payload.start_time) {
           throw new TenantAuthError('La hora de fin debe ser posterior a la hora de inicio.', 400);
         }
         if (payload.id) {
+          const prevSched = await client.query<{ store_id: string }>(
+            `SELECT store_id FROM appt_schedules WHERE id = $1 FOR UPDATE`,
+            [payload.id]
+          );
+          if (prevSched.rowCount === 0) throw new TenantAuthError('Horario no encontrado', 404);
+          assertStoreInScope(storeScope, prevSched.rows[0].store_id, 'horario de agenda');
           const r = await client.query(
             `UPDATE appt_schedules
              SET resource_id = $1, store_id = $2, day_of_week = $3, start_time = $4, end_time = $5,
@@ -464,6 +568,19 @@ async function upsertCatalogHandler(
       }
 
       if (payload.entity === 'blackout') {
+        assertStoreInScope(storeScope, payload.store_id ?? null, 'bloqueo de agenda', {
+          allowNullForGlobalOnly: true,
+        });
+        if (payload.resource_id) {
+          const resCheck = await client.query<{ primary_store_id: string | null }>(
+            `SELECT primary_store_id FROM appt_resources WHERE id = $1 AND deleted_at IS NULL LIMIT 1`,
+            [payload.resource_id]
+          );
+          if (resCheck.rowCount === 0) throw new TenantAuthError('Recurso no encontrado', 404);
+          if (resCheck.rows[0].primary_store_id) {
+            assertStoreInScope(storeScope, resCheck.rows[0].primary_store_id, 'recurso de agenda');
+          }
+        }
         if (new Date(payload.ends_at) <= new Date(payload.starts_at)) {
           throw new TenantAuthError('La fecha fin del bloqueo debe ser posterior al inicio.', 400);
         }
@@ -482,6 +599,7 @@ async function upsertCatalogHandler(
         return r.rows[0];
       }
 
+      assertGlobalStoreAccess(ctx, 'catálogo global de agenda');
       if (payload.id) {
         const r = await client.query(
           `UPDATE appt_questions
@@ -545,22 +663,43 @@ export async function DELETE(
     const id = sp.get('id') || '';
     assertValidUuid(id, 'id');
 
+    if (!Object.hasOwn(CATALOG_DELETE_SQL, entity)) {
+      throw new TenantAuthError('Entidad no soportada para eliminación', 400);
+    }
+    if (['specialty', 'service', 'question'].includes(entity)) {
+      assertGlobalStoreAccess(ctx, 'catálogo global de agenda');
+    }
+    const deleteSql = CATALOG_DELETE_SQL[entity];
+
     await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
-      if (entity === 'specialty') {
-        await client.query(`UPDATE appt_specialties SET deleted_at = now(), is_active = false WHERE id = $1`, [id]);
-      } else if (entity === 'service') {
-        await client.query(`UPDATE appt_services SET deleted_at = now(), is_active = false WHERE id = $1`, [id]);
-      } else if (entity === 'resource') {
-        await client.query(`UPDATE appt_resources SET deleted_at = now(), is_active = false WHERE id = $1`, [id]);
+      const storeScope = await resolveAccessibleStoreScope(ctx, undefined, { client });
+      if (entity === 'resource') {
+        const cur = await client.query<{ primary_store_id: string | null }>(
+          `SELECT primary_store_id FROM appt_resources WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+          [id]
+        );
+        if (cur.rowCount === 0) throw new TenantAuthError('Recurso no encontrado', 404);
+        assertStoreInScope(storeScope, cur.rows[0].primary_store_id, 'recurso de agenda', {
+          allowNullForGlobalOnly: true,
+        });
       } else if (entity === 'schedule') {
-        await client.query(`DELETE FROM appt_schedules WHERE id = $1`, [id]);
+        const cur = await client.query<{ store_id: string }>(
+          `SELECT store_id FROM appt_schedules WHERE id = $1 FOR UPDATE`,
+          [id]
+        );
+        if (cur.rowCount === 0) throw new TenantAuthError('Horario no encontrado', 404);
+        assertStoreInScope(storeScope, cur.rows[0].store_id, 'horario de agenda');
       } else if (entity === 'blackout') {
-        await client.query(`DELETE FROM appt_blackouts WHERE id = $1`, [id]);
-      } else if (entity === 'question') {
-        await client.query(`DELETE FROM appt_questions WHERE id = $1`, [id]);
-      } else {
-        throw new TenantAuthError('Entidad no soportada para eliminación', 400);
+        const cur = await client.query<{ store_id: string | null }>(
+          `SELECT store_id FROM appt_blackouts WHERE id = $1 FOR UPDATE`,
+          [id]
+        );
+        if (cur.rowCount === 0) throw new TenantAuthError('Bloqueo no encontrado', 404);
+        assertStoreInScope(storeScope, cur.rows[0].store_id, 'bloqueo de agenda', {
+          allowNullForGlobalOnly: true,
+        });
       }
+      await client.query(deleteSql, [id]);
     });
 
     return NextResponse.json({ success: true });

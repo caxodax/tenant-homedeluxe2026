@@ -1,29 +1,10 @@
 import React from 'react';
-import { TENANT_DEFAULTS } from '@/lib/tenant/defaults';
+import { pickContrast, TENANT_DEFAULTS } from '@/lib/tenant/defaults';
 
-function parseHex(hex?: string | null): [number, number, number] | null {
-  if (!hex || !/^#[0-9A-Fa-f]{6}$/.test(hex)) return null;
-  const clean = hex.replace('#', '');
-  return [
-    parseInt(clean.substring(0, 2), 16) || 0,
-    parseInt(clean.substring(2, 4), 16) || 0,
-    parseInt(clean.substring(4, 6), 16) || 0,
-  ];
-}
+export { pickContrast };
 
-function getYiq(rgb: [number, number, number]): number {
-  return (rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114) / 1000;
-}
-
-function pickContrast(bgHex: string, preferredHex?: string | null): string {
-  const bgRgb = parseHex(bgHex) || [132, 204, 22];
-  const bgYiq = getYiq(bgRgb);
-  const prefRgb = parseHex(preferredHex);
-  if (prefRgb) {
-    const diff = Math.abs(bgYiq - getYiq(prefRgb));
-    if (diff >= 110) return preferredHex!;
-  }
-  return bgYiq >= 140 ? '#09090b' : '#ffffff';
+function isValidHex(hex?: string | null): hex is string {
+  return Boolean(hex && /^#[0-9A-Fa-f]{6}$/.test(hex));
 }
 
 export interface TenantThemeInjectorProps {
@@ -37,9 +18,9 @@ export function TenantThemeInjector({
   secondaryColor,
   accentColor,
 }: TenantThemeInjectorProps) {
-  const safePrimary = parseHex(primaryColor) ? primaryColor! : TENANT_DEFAULTS.PRIMARY_COLOR;
-  const safeSecondary = parseHex(secondaryColor) ? secondaryColor! : TENANT_DEFAULTS.SECONDARY_COLOR;
-  const safeAccent = parseHex(accentColor) ? accentColor! : TENANT_DEFAULTS.ACCENT_COLOR;
+  const safePrimary = isValidHex(primaryColor) ? primaryColor : TENANT_DEFAULTS.PRIMARY_COLOR;
+  const safeSecondary = isValidHex(secondaryColor) ? secondaryColor : TENANT_DEFAULTS.SECONDARY_COLOR;
+  const safeAccent = isValidHex(accentColor) ? accentColor : TENANT_DEFAULTS.ACCENT_COLOR;
 
   const primaryContrast = pickContrast(safePrimary, safeAccent);
   const secondaryContrast = pickContrast(safeSecondary, safeAccent);
@@ -48,6 +29,7 @@ export function TenantThemeInjector({
     :root {
       --tenant-primary: ${safePrimary};
       --tenant-contrast: ${primaryContrast};
+      --tenant-primary-fg: ${primaryContrast};
       --tenant-secondary: ${safeSecondary};
       --tenant-secondary-contrast: ${secondaryContrast};
       --tenant-accent: ${safeAccent};

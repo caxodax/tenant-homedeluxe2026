@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { getErrorMessage } from '@/lib/utils';
 import {
   MapPin,
   Plus,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ModalPortal } from '@/components/ui/modal-portal';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import type { DeliveryZone } from '@/lib/plugins/delivery-fleet';
 
 interface DeliveryZonesManagerProps {
@@ -31,6 +33,8 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
   const [editingZone, setEditingZone] = useState<DeliveryZone | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [pendingDeleteZone, setPendingDeleteZone] = useState<{ id: string; name: string } | null>(null);
+  const [deletingZone, setDeletingZone] = useState(false);
 
   // Form State
   const [name, setName] = useState('');
@@ -41,7 +45,7 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
   const [isActive, setIsActive] = useState(true);
 
   // Fetch zones
-  const fetchZones = async () => {
+  const fetchZones = useCallback(async () => {
     try {
       setLoading(true);
       const res = await fetch(`/api/tenant/${slug}/delivery/zones?all=true`);
@@ -57,11 +61,17 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
     } finally {
       setLoading(false);
     }
-  };
+  }, [slug]);
 
   useEffect(() => {
-    fetchZones();
-  }, [slug]);
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void fetchZones();
+    });
+    return () => {
+      active = false;
+    };
+  }, [fetchZones]);
 
   const resetForm = () => {
     setName('');
@@ -133,30 +143,37 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
 
       toast.success(editingZone ? 'Zona actualizada con éxito' : 'Zona de delivery creada');
       resetForm();
-      fetchZones();
-    } catch (err: any) {
-      toast.error(err.message || 'Error al guardar');
+      void fetchZones();
+    } catch (err: unknown) {
+      toast.error(getErrorMessage(err, 'Error al guardar'));
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDelete = async (zoneId: string, zoneName: string) => {
-    if (!confirm(`¿Estás seguro de eliminar la zona "${zoneName}"?`)) return;
+  const handleDelete = (zoneId: string, zoneName: string) => {
+    setPendingDeleteZone({ id: zoneId, name: zoneName });
+  };
 
+  const executeDeleteZone = async () => {
+    if (!pendingDeleteZone) return;
+    setDeletingZone(true);
     try {
-      const res = await fetch(`/api/tenant/${slug}/delivery/zones/${zoneId}`, {
+      const res = await fetch(`/api/tenant/${slug}/delivery/zones/${pendingDeleteZone.id}`, {
         method: 'DELETE',
       });
       const data = await res.json();
       if (data.success) {
         toast.success('Zona eliminada exitosamente');
+        setPendingDeleteZone(null);
         fetchZones();
       } else {
         toast.error(data.error || 'No se pudo eliminar la zona');
       }
-    } catch (err) {
+    } catch {
       toast.error('Error al intentar eliminar la zona');
+    } finally {
+      setDeletingZone(false);
     }
   };
 
@@ -331,7 +348,8 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
               </div>
               <button
                 onClick={resetForm}
-                className="p-1.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 rounded-lg"
+                aria-label="Cerrar formulario de zona"
+                className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-1.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 rounded-lg"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -349,7 +367,7 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
                   placeholder="Ej: Centro de la Ciudad, Este / Urb. del Este"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-zinc-900 dark:text-zinc-100 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-zinc-900 dark:text-zinc-100 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>
 
@@ -369,7 +387,7 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
                       required
                       value={ratePrimary}
                       onChange={(e) => setRatePrimary(parseFloat(e.target.value) || 0)}
-                      className="w-full pl-8 pr-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-zinc-900 dark:text-zinc-100 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      className="w-full pl-8 pr-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-zinc-900 dark:text-zinc-100 text-base sm:text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500"
                     />
                   </div>
                 </div>
@@ -383,7 +401,7 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
                     placeholder="Ej: 20-30 min"
                     value={estimatedTime}
                     onChange={(e) => setEstimatedTime(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-zinc-900 dark:text-zinc-100 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-zinc-900 dark:text-zinc-100 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   />
                 </div>
               </div>
@@ -417,7 +435,7 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
                   placeholder="Ej: Abarca desde la Av. Vargas hasta la Catedral, calles 21 a la 42..."
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-zinc-900 dark:text-zinc-100 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-zinc-900 dark:text-zinc-100 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>
 
@@ -459,6 +477,17 @@ export function DeliveryZonesManager({ slug, currencySymbol = '$' }: DeliveryZon
             </form>
           </div>
         </ModalPortal>
+
+        <ConfirmDialog
+          isOpen={Boolean(pendingDeleteZone)}
+          variant="danger"
+          title="Eliminar zona de entrega"
+          description={`¿Estás seguro de eliminar la zona "${pendingDeleteZone?.name || ''}"?`}
+          confirmLabel="Eliminar zona"
+          busy={deletingZone}
+          onConfirm={executeDeleteZone}
+          onCancel={() => setPendingDeleteZone(null)}
+        />
     </div>
   );
 }

@@ -2,12 +2,7 @@ import { notFound } from 'next/navigation';
 import { getCachedTenantShell } from '@/lib/tenant';
 import { CartView } from './cart-view';
 
-export const revalidate = 120;
-export const dynamicParams = true;
-
-export function generateStaticParams() {
-  return [];
-}
+export const dynamic = 'force-dynamic';
 
 export default async function CartPage({
   params,
@@ -25,6 +20,8 @@ export default async function CartPage({
         pickupAddress={shell.settings.address || 'Dirección física de mostrador'}
         exchangeRate={shell.settings.exchange_rate}
         primaryCurrency={shell.settings.primary_currency || 'USD'}
+        secondaryCurrency={shell.settings.secondary_currency || null}
+        isLocalVenezuela={shell.activePlugins.includes('local_venezuela')}
       />
     </div>
   );

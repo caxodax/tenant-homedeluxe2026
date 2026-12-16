@@ -46,6 +46,14 @@ export const DEFAULT_APPOINTMENTS_CONFIG: NormalizedAppointmentsConfig = {
     'Recordatorio de cita ({booking_code}): te esperamos el {date_local} a las {time_local} en {store_name} para {service_name} con {resource_name}.',
 };
 
+const nonEmptyStr = (v: unknown, fallback: string): string =>
+  typeof v === 'string' && v.trim() ? v.trim() : fallback;
+
+const clampedInt = (v: unknown, min: number, max: number, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v)
+    ? Math.max(min, Math.min(max, Math.round(v)))
+    : fallback;
+
 export function normalizeAppointmentsConfig(
   raw: Record<string, unknown> | null | undefined
 ): NormalizedAppointmentsConfig {
@@ -53,65 +61,33 @@ export function normalizeAppointmentsConfig(
   const modeRaw = String(src.public_landing_mode || '').toUpperCase();
   const mode: PublicLandingMode =
     modeRaw === 'CATALOG' || modeRaw === 'BOOKING' ? modeRaw : 'HYBRID';
+  const D = DEFAULT_APPOINTMENTS_CONFIG;
 
   return {
     public_landing_mode: mode,
-    specialty_label:
-      typeof src.specialty_label === 'string' && src.specialty_label.trim()
-        ? src.specialty_label.trim()
-        : DEFAULT_APPOINTMENTS_CONFIG.specialty_label,
-    specialist_label:
-      typeof src.specialist_label === 'string' && src.specialist_label.trim()
-        ? src.specialist_label.trim()
-        : DEFAULT_APPOINTMENTS_CONFIG.specialist_label,
-    default_hold_minutes:
-      typeof src.default_hold_minutes === 'number' && src.default_hold_minutes >= 5
-        ? Math.min(120, Math.round(src.default_hold_minutes))
-        : DEFAULT_APPOINTMENTS_CONFIG.default_hold_minutes,
-    default_cancel_window_hours:
-      typeof src.default_cancel_window_hours === 'number' && src.default_cancel_window_hours >= 0
-        ? Math.min(168, Math.round(src.default_cancel_window_hours))
-        : DEFAULT_APPOINTMENTS_CONFIG.default_cancel_window_hours,
+    specialty_label: nonEmptyStr(src.specialty_label, D.specialty_label),
+    specialist_label: nonEmptyStr(src.specialist_label, D.specialist_label),
+    default_hold_minutes: clampedInt(src.default_hold_minutes, 5, 120, D.default_hold_minutes),
+    default_cancel_window_hours: clampedInt(src.default_cancel_window_hours, 0, 168, D.default_cancel_window_hours),
     allow_public_cancellation:
       typeof src.allow_public_cancellation === 'boolean'
         ? src.allow_public_cancellation
-        : DEFAULT_APPOINTMENTS_CONFIG.allow_public_cancellation,
-    public_intro_title:
-      typeof src.public_intro_title === 'string' && src.public_intro_title.trim()
-        ? src.public_intro_title.trim()
-        : DEFAULT_APPOINTMENTS_CONFIG.public_intro_title,
-    public_intro_subtitle:
-      typeof src.public_intro_subtitle === 'string' && src.public_intro_subtitle.trim()
-        ? src.public_intro_subtitle.trim()
-        : DEFAULT_APPOINTMENTS_CONFIG.public_intro_subtitle,
-    whatsapp_confirmation_template:
-      typeof src.whatsapp_confirmation_template === 'string' &&
-      src.whatsapp_confirmation_template.trim()
-        ? src.whatsapp_confirmation_template.trim()
-        : DEFAULT_APPOINTMENTS_CONFIG.whatsapp_confirmation_template,
-    whatsapp_reminder_template:
-      typeof src.whatsapp_reminder_template === 'string' && src.whatsapp_reminder_template.trim()
-        ? src.whatsapp_reminder_template.trim()
-        : DEFAULT_APPOINTMENTS_CONFIG.whatsapp_reminder_template,
+        : D.allow_public_cancellation,
+    public_intro_title: nonEmptyStr(src.public_intro_title, D.public_intro_title),
+    public_intro_subtitle: nonEmptyStr(src.public_intro_subtitle, D.public_intro_subtitle),
+    whatsapp_confirmation_template: nonEmptyStr(
+      src.whatsapp_confirmation_template,
+      D.whatsapp_confirmation_template
+    ),
+    whatsapp_reminder_template: nonEmptyStr(
+      src.whatsapp_reminder_template,
+      D.whatsapp_reminder_template
+    ),
   };
 }
 
-export function normalizeIdDigits(raw: string | null | undefined): string {
-  return String(raw || '').replace(/[^0-9]/g, '');
-}
-
-export function normalizePhoneDigits(raw: string | null | undefined): string {
-  return String(raw || '').replace(/[^0-9]/g, '');
-}
-
-export function maskCustomerName(fullName: string | null | undefined): string {
-  const parts = String(fullName || '')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (parts.length === 0) return 'C***';
-  if (parts.length === 1) return `${parts[0].slice(0, 2)}***`;
-  return `${parts[0].slice(0, 2)}*** ${parts[1][0]}***`;
+export function normalizeDigits(raw: string | null | undefined): string {
+  return String(raw || '').replace(/\D/g, '');
 }
 
 export const APPOINTMENT_STATUS_META: Record<
@@ -230,16 +206,155 @@ export function buildAppointmentWhatsAppUrl(opts: {
     time_local: string;
   };
 }): string | null {
-  const digits = normalizePhoneDigits(opts.phone);
+  const digits = normalizeDigits(opts.phone);
   if (digits.length < 7) return null;
-  const text = opts.template
-    .replace(/\{customer_name\}/g, opts.vars.customer_name)
-    .replace(/\{booking_code\}/g, opts.vars.booking_code)
-    .replace(/\{service_name\}/g, opts.vars.service_name)
-    .replace(/\{resource_name\}/g, opts.vars.resource_name)
-    .replace(/\{store_name\}/g, opts.vars.store_name)
-    .replace(/\{status_label\}/g, opts.vars.status_label)
-    .replace(/\{date_local\}/g, opts.vars.date_local)
-    .replace(/\{time_local\}/g, opts.vars.time_local);
+  const text = opts.template.replace(/\{(\w+)\}/g, (match, key: string) =>
+    Object.hasOwn(opts.vars, key) ? opts.vars[key as keyof typeof opts.vars] : match
+  );
   return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
+}
+
+export interface ApptStoreDTO {
+  id: string;
+  name: string;
+}
+
+export interface ApptSpecialtyDTO {
+  id: string;
+  slug?: string;
+  name: string;
+  color_hex?: string;
+  enforce_one_active_per_customer?: boolean;
+}
+
+export interface ApptServiceDTO {
+  id: string;
+  slug?: string;
+  specialty_id: string;
+  name: string;
+  duration_minutes: number;
+  buffer_after_min?: number;
+  price_primary: number | string;
+  deposit_mode: 'NONE' | 'FIXED' | 'PERCENT';
+  deposit_value: number | string;
+}
+
+export interface ApptResourceDTO {
+  id: string;
+  display_name: string;
+  resource_type?: 'STAFF' | 'ROOM' | 'EQUIPMENT';
+  title_or_role?: string | null;
+}
+
+export interface ApptResourceServiceDTO {
+  resource_id: string;
+  service_id: string;
+}
+
+export interface ApptScheduleDTO {
+  id: string;
+  resource_id: string;
+  store_id: string;
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+}
+
+export interface ApptBlackoutDTO {
+  id: string;
+  reason?: string | null;
+  starts_at: string;
+}
+
+export interface ApptQuestionDTO {
+  id: string;
+  service_id?: string | null;
+  specialty_id?: string | null;
+  question_text: string;
+  field_type?: 'TEXT' | 'TEXTAREA' | 'BOOLEAN';
+  is_required?: boolean;
+}
+
+export interface ApptStaffDTO {
+  id: string;
+  full_name: string;
+  role: string;
+}
+
+export interface ApptTaxRateDTO {
+  id: string;
+  name: string;
+  rate_percent: number | string;
+}
+
+export interface ApptPaymentAccountDTO {
+  id: string;
+  name: string;
+  currency: string;
+}
+
+export interface ApptPaymentMethodDTO {
+  code: string;
+  name: string;
+}
+
+export interface ApptPaymentRecordDTO {
+  id: string;
+  status: string;
+  method: string;
+  currency: string;
+  amount_original: number | string;
+  reference_number?: string | null;
+  proof_r2_key?: string | null;
+}
+
+export interface ApptBookingDTO {
+  id: string;
+  booking_code: string;
+  status: string;
+  local_date?: string;
+  local_time?: string;
+  starts_at?: string;
+  store_name?: string;
+  customer_name?: string;
+  customer_name_masked?: string;
+  customer_id_number_raw?: string;
+  customer_phone?: string;
+  specialty_name?: string;
+  service_name?: string;
+  resource_name?: string;
+  primary_resource_name?: string;
+  service_price_primary?: number | string;
+  total_paid_primary?: number | string;
+  deposit_required_primary?: number | string | null;
+  hold_expires_at?: string | null;
+  ics_url?: string | null;
+  can_cancel?: boolean;
+  payments?: ApptPaymentRecordDTO[];
+}
+
+export interface ApptSlotDTO {
+  starts_at: string;
+  local_time: string;
+  resources?: Array<{ resource_id: string; display_name: string }>;
+}
+
+export interface ApptSettingsSummaryDTO {
+  primary_currency: string;
+  secondary_currency?: string;
+  exchange_rate?: number | string;
+  whatsapp_number?: string | null;
+}
+
+export interface ApptPublicCatalogDTO {
+  proof_upload_token?: string;
+  stores: ApptStoreDTO[];
+  specialties: ApptSpecialtyDTO[];
+  services: ApptServiceDTO[];
+  resources: ApptResourceDTO[];
+  resource_services: ApptResourceServiceDTO[];
+  questions: ApptQuestionDTO[];
+  payment_methods: ApptPaymentMethodDTO[];
+  settings: ApptSettingsSummaryDTO;
+  config: NormalizedAppointmentsConfig;
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useContext } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   ShoppingCart,
@@ -28,10 +28,12 @@ import {
   CalendarClock,
 } from 'lucide-react';
 import { hasPermission, type CoreModuleId, type TenantPermission } from '@/lib/auth/rbac';
-import { usePendingOrdersBadge } from '@/components/admin/new-order-notification';
-import { useLowStockCountBadge } from '@/components/admin/low-stock-notification';
-import { useKdsActiveCountBadge, useDeliveryPendingCountBadge } from '@/components/admin/module-badges';
 import type { IconBadgeColor } from '@/components/ui/icon-badge';
+import { ADMIN_STORE_EVENT } from '@/lib/admin/admin-shell-logic';
+
+export const TENANT_LOW_STOCK_DOM_EVENT = 'marketos:low-stock-updated';
+const NAV_BADGES_POLL_MS = 90_000;
+const NAV_BADGES_COOLDOWN_MS = 15_000;
 
 export interface NavItem {
   label: string;
@@ -134,7 +136,12 @@ export interface AdminNavBadges {
   deliveryCount: number;
   isFoodServiceActive: boolean;
   isDeliveryActive: boolean;
+  refreshBadges: (opts?: { force?: boolean }) => Promise<void>;
+  setLowStockCount: (count: number) => void;
 }
+
+const noopRefresh = async () => {};
+const noopSetLowStock = () => {};
 
 const AdminNavBadgesContext = createContext<AdminNavBadges>({
   pendingOrders: 0,
@@ -143,11 +150,20 @@ const AdminNavBadgesContext = createContext<AdminNavBadges>({
   deliveryCount: 0,
   isFoodServiceActive: false,
   isDeliveryActive: false,
+  refreshBadges: noopRefresh,
+  setLowStockCount: noopSetLowStock,
 });
 
+declare global {
+  interface Window {
+    __marketosPendingOrders?: Record<string, number>;
+    __marketosLowStock?: Record<string, number>;
+  }
+}
+
 /**
- * Ejecuta los hooks de polling de badges UNA sola vez en el shell Admin,
- * evitando duplicar x2 el tráfico de fondo entre SidebarNav y AdminMobileNav.
+ * Ejecuta UNA única consulta agregada (`/nav-badges`) en el shell Admin cada 90s
+ * solo cuando la pestaña está visible y con cooldown mínimo de 15s en focus/visibilitychange.
  */
 export function AdminNavBadgesProvider({
   slug,
@@ -160,22 +176,148 @@ export function AdminNavBadgesProvider({
 }) {
   const isFoodServiceActive = Boolean(activePlugins?.includes('food_service'));
   const isDeliveryActive = Boolean(activePlugins?.includes('delivery_fleet'));
-  const pendingOrders = usePendingOrdersBadge(slug);
-  const lowStockCount = useLowStockCountBadge(slug);
-  const kdsCount = useKdsActiveCountBadge(slug, isFoodServiceActive);
-  const deliveryCount = useDeliveryPendingCountBadge(slug, isDeliveryActive);
+
+  const [counts, setCounts] = useState<{
+    pendingOrders: number;
+    lowStockCount: number;
+    kdsCount: number;
+    deliveryCount: number;
+  }>(() => ({
+    pendingOrders:
+      typeof window !== 'undefined' && window.__marketosPendingOrders?.[slug] !== undefined
+        ? window.__marketosPendingOrders[slug]
+        : 0,
+    lowStockCount:
+      typeof window !== 'undefined' && window.__marketosLowStock?.[slug] !== undefined
+        ? window.__marketosLowStock[slug]
+        : 0,
+    kdsCount: 0,
+    deliveryCount: 0,
+  }));
+
+  const lastFetchedAtRef = useRef(0);
+  const inFlightRef = useRef<Promise<void> | null>(null);
+
+  const setLowStockCount = useCallback(
+    (nextCount: number) => {
+      const normalized = Math.max(0, Number(nextCount || 0));
+      setCounts((prev) => ({ ...prev, lowStockCount: normalized }));
+      if (typeof window !== 'undefined') {
+        window.__marketosLowStock = window.__marketosLowStock || {};
+        window.__marketosLowStock[slug] = normalized;
+      }
+    },
+    [slug]
+  );
+
+  const refreshBadges = useCallback(
+    async (opts?: { force?: boolean }) => {
+      if (!slug) return;
+      const now = Date.now();
+      if (!opts?.force && now - lastFetchedAtRef.current < NAV_BADGES_COOLDOWN_MS) {
+        return;
+      }
+      if (inFlightRef.current) {
+        return inFlightRef.current;
+      }
+
+      const task = (async () => {
+        try {
+          const res = await fetch(`/api/admin/${slug}/nav-badges`, { cache: 'no-store' });
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            pendingOrders?: number;
+            lowStockCount?: number;
+            kdsActiveCount?: number;
+            deliveryPendingCount?: number;
+          };
+          const pendingOrders = Number(data.pendingOrders || 0);
+          const lowStockCount = Number(data.lowStockCount || 0);
+          const kdsCount = Number(data.kdsActiveCount || 0);
+          const deliveryCount = Number(data.deliveryPendingCount || 0);
+          lastFetchedAtRef.current = Date.now();
+
+          if (typeof window !== 'undefined') {
+            window.__marketosPendingOrders = window.__marketosPendingOrders || {};
+            window.__marketosPendingOrders[slug] = pendingOrders;
+            window.__marketosLowStock = window.__marketosLowStock || {};
+            window.__marketosLowStock[slug] = lowStockCount;
+          }
+
+          setCounts({ pendingOrders, lowStockCount, kdsCount, deliveryCount });
+        } catch {
+          // Silencioso ante fallas temporales de red
+        } finally {
+          inFlightRef.current = null;
+        }
+      })();
+
+      inFlightRef.current = task;
+      return task;
+    },
+    [slug]
+  );
+
+  useEffect(() => {
+    lastFetchedAtRef.current = 0;
+    void refreshBadges({ force: true });
+
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshBadges();
+      }
+    }, NAV_BADGES_POLL_MS);
+
+    const handleVisibleReturn = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshBadges();
+      }
+    };
+
+    const handleLowStockDom = (ev: Event) => {
+      const custom = ev as CustomEvent<{ slug?: string; count?: number }>;
+      if (custom.detail?.slug === slug && typeof custom.detail.count === 'number') {
+        setLowStockCount(custom.detail.count);
+      }
+    };
+
+    const handleStoreChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<{ slug?: string }>;
+      if (custom.detail?.slug === slug.toLowerCase().trim()) {
+        void refreshBadges({ force: true });
+      }
+    };
+
+    window.addEventListener('focus', handleVisibleReturn);
+    document.addEventListener('visibilitychange', handleVisibleReturn);
+    window.addEventListener(TENANT_LOW_STOCK_DOM_EVENT, handleLowStockDom);
+    window.addEventListener(ADMIN_STORE_EVENT, handleStoreChanged);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', handleVisibleReturn);
+      document.removeEventListener('visibilitychange', handleVisibleReturn);
+      window.removeEventListener(TENANT_LOW_STOCK_DOM_EVENT, handleLowStockDom);
+      window.removeEventListener(ADMIN_STORE_EVENT, handleStoreChanged);
+    };
+  }, [slug, refreshBadges, setLowStockCount]);
+
+  const contextValue = useMemo<AdminNavBadges>(
+    () => ({
+      pendingOrders: counts.pendingOrders,
+      lowStockCount: counts.lowStockCount,
+      kdsCount: isFoodServiceActive ? counts.kdsCount : 0,
+      deliveryCount: isDeliveryActive ? counts.deliveryCount : 0,
+      isFoodServiceActive,
+      isDeliveryActive,
+      refreshBadges,
+      setLowStockCount,
+    }),
+    [counts, isFoodServiceActive, isDeliveryActive, refreshBadges, setLowStockCount]
+  );
 
   return (
-    <AdminNavBadgesContext.Provider
-      value={{
-        pendingOrders,
-        lowStockCount,
-        kdsCount,
-        deliveryCount,
-        isFoodServiceActive,
-        isDeliveryActive,
-      }}
-    >
+    <AdminNavBadgesContext.Provider value={contextValue}>
       {children}
     </AdminNavBadgesContext.Provider>
   );
@@ -183,4 +325,39 @@ export function AdminNavBadgesProvider({
 
 export function useAdminNavBadges(): AdminNavBadges {
   return useContext(AdminNavBadgesContext);
+}
+
+export function getNavBadgeMeta(
+  href: string,
+  badges: AdminNavBadges
+): { count: number; colorClass: string; title: string } | null {
+  if (href === '/orders' && badges.pendingOrders > 0) {
+    return {
+      count: badges.pendingOrders,
+      colorClass: 'bg-rose-600',
+      title: `${badges.pendingOrders} pedidos pendientes de verificación`,
+    };
+  }
+  if (href === '/inventory' && badges.lowStockCount > 0) {
+    return {
+      count: badges.lowStockCount,
+      colorClass: 'bg-amber-500',
+      title: `${badges.lowStockCount} productos con stock crítico`,
+    };
+  }
+  if (href === '/kds' && badges.isFoodServiceActive && badges.kdsCount > 0) {
+    return {
+      count: badges.kdsCount,
+      colorClass: 'bg-amber-500',
+      title: `${badges.kdsCount} comandas en cocina`,
+    };
+  }
+  if (href === '/delivery' && badges.isDeliveryActive && badges.deliveryCount > 0) {
+    return {
+      count: badges.deliveryCount,
+      colorClass: 'bg-emerald-600',
+      title: `${badges.deliveryCount} envíos pendientes de asignación`,
+    };
+  }
+  return null;
 }

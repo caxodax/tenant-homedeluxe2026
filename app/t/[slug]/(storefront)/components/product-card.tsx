@@ -1,10 +1,12 @@
 'use client';
 
 import { useState, useMemo, memo } from 'react';
-import { useCart } from '@/lib/cart/cart-store';
-import { useFavorites } from '@/lib/favorites/favorites-store';
+import Image from 'next/image';
+import { selectProductCartQuantity, useCart } from '@/lib/cart/cart-store';
+import { toggleFavoriteProduct, useIsFavorite } from '@/lib/favorites/favorites-store';
 import { toast } from 'sonner';
-import { Plus, Minus, Package, ShoppingBag, X, Heart, SlidersHorizontal, GlassWater, UtensilsCrossed, Sparkles } from 'lucide-react';
+import { Plus, Minus, Package, ShoppingBag, X, Heart, SlidersHorizontal, GlassWater, UtensilsCrossed } from 'lucide-react';
+import { getCurrencySymbol } from '@/lib/utils';
 import { ModalPortal } from '@/components/ui/modal-portal';
 import { FormattedDescription } from '@/components/ui/formatted-description';
 import {
@@ -36,23 +38,23 @@ function ProductCardComponent({
   priority = false,
   exchangeRate,
   primaryCurrency = 'USD',
+  secondaryCurrency = null,
   viewMode = 'grid',
 }: {
   product: StorefrontProduct;
   priority?: boolean;
   exchangeRate?: number | null;
   primaryCurrency?: string;
+  secondaryCurrency?: string | null;
   viewMode?: 'grid' | 'list';
 }) {
   const [isAdded, setIsAdded] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isCustomizerOpen, setIsCustomizerOpen] = useState(false);
   const [modalQuantity, setModalQuantity] = useState(1);
-  const addItem = useCart((state) => state.addItem);
-  const updateQuantity = useCart((state) => state.updateQuantity);
-  const removeItem = useCart((state) => state.removeItem);
-  const cartItems = useCart((state) => state.items);
-  const { isFavorite, toggleFavorite } = useFavorites();
+  // PERF-05: Selectores primitivos por producto para preservar React.memo en todo el catálogo
+  const inCartCount = useCart(selectProductCartQuantity(product.id));
+  const favorited = useIsFavorite(product.id);
 
   const price = Math.max(0, parseFloat(product.price_usd || '0'));
   const stock = Math.max(0, parseFloat(product.current_stock || '0'));
@@ -60,13 +62,10 @@ function ProductCardComponent({
   const isOutOfStock = stock <= 0;
   const isLowStock = !isOutOfStock && stock <= minAlert;
   const effectiveRate = Number(exchangeRate || 0);
-  const priceBs = effectiveRate > 0 ? (price * effectiveRate) : null;
-  const currencySymbol = primaryCurrency === 'EUR' ? '€' : '$';
-  const favorited = isFavorite(product.id);
-
-  // Unidades actualmente en el carrito (suma todas las variantes del mismo producto)
-  const matchingCartItems = cartItems.filter((i) => i.product_id === product.id);
-  const inCartCount = matchingCartItems.reduce((sum, i) => sum + i.quantity, 0);
+  const hasSecondary = Boolean(secondaryCurrency && secondaryCurrency !== primaryCurrency && effectiveRate > 0);
+  const priceBs = hasSecondary ? (price * effectiveRate) : null;
+  const currencySymbol = getCurrencySymbol(primaryCurrency);
+  const secondarySymbol = secondaryCurrency ? getCurrencySymbol(secondaryCurrency) : '';
   const availableToAdd = Math.max(0, stock - inCartCount);
   const isMaxInCart = !isOutOfStock && inCartCount >= stock;
 
@@ -92,6 +91,8 @@ function ProductCardComponent({
 
   function handleDecrement(e: React.MouseEvent) {
     e.stopPropagation();
+    const { items, removeItem, updateQuantity } = useCart.getState();
+    const matchingCartItems = items.filter((i) => i.product_id === product.id);
     const targetItem = matchingCartItems[matchingCartItems.length - 1];
     if (!targetItem) return;
     const key = targetItem.item_key || targetItem.product_id;
@@ -118,7 +119,7 @@ function ProductCardComponent({
       return;
     }
 
-    addItem({
+    useCart.getState().addItem({
       product_id: product.id,
       product_name: product.name,
       product_slug: product.slug || product.sku || product.id,
@@ -145,7 +146,7 @@ function ProductCardComponent({
       return;
     }
 
-    addItem({
+    useCart.getState().addItem({
       product_id: product.id,
       product_name: product.name,
       product_slug: product.slug || product.sku || product.id,
@@ -176,7 +177,7 @@ function ProductCardComponent({
 
     const finalAddQty = Math.min(modalQuantity, availableToAdd);
 
-    addItem({
+    useCart.getState().addItem({
       product_id: product.id,
       product_name: product.name,
       product_slug: product.slug || product.sku || product.id,
@@ -199,13 +200,13 @@ function ProductCardComponent({
   const quickActionControl = isOutOfStock ? null : inCartCount > 0 ? (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="h-9 rounded-full bg-white/95 dark:bg-zinc-900/95 border border-stone-200 dark:border-zinc-700 shadow-md backdrop-blur-md flex items-center gap-0.5 px-1 transition-all"
+      className="min-h-11 sm:min-h-0 sm:h-9 rounded-full bg-white/95 dark:bg-zinc-900/95 border border-stone-200 dark:border-zinc-700 shadow-md backdrop-blur-md flex items-center gap-0.5 px-1 transition-all"
     >
       <button
         type="button"
         onClick={handleDecrement}
         aria-label={`Restar una unidad de ${product.name}`}
-        className="w-7 h-7 rounded-full flex items-center justify-center text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 active:scale-90 transition cursor-pointer"
+        className="min-w-11 min-h-11 sm:min-w-7 sm:min-h-7 sm:w-7 sm:h-7 rounded-full flex items-center justify-center text-stone-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 active:scale-90 transition cursor-pointer"
       >
         <Minus className="w-3.5 h-3.5 stroke-[2.5]" />
       </button>
@@ -217,7 +218,7 @@ function ProductCardComponent({
         onClick={handleQuickAdd}
         disabled={isMaxInCart}
         aria-label={`Sumar una unidad de ${product.name}`}
-        className="w-7 h-7 rounded-full tenant-primary-bg text-white flex items-center justify-center hover:brightness-110 active:scale-90 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+        className="min-w-11 min-h-11 sm:min-w-7 sm:min-h-7 sm:w-7 sm:h-7 rounded-full tenant-primary-bg text-white flex items-center justify-center hover:brightness-110 active:scale-90 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
       >
         <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
       </button>
@@ -228,7 +229,7 @@ function ProductCardComponent({
       onClick={handleQuickAdd}
       aria-label={hasCustomization ? `Personalizar ${product.name}` : `Agregar ${product.name} al carrito`}
       title={hasCustomization ? 'Elegir opciones' : 'Agregar al carrito'}
-      className={`w-9 h-9 rounded-full flex items-center justify-center shadow-md transition-all cursor-pointer active:scale-90 border ${
+      className={`min-w-11 min-h-11 sm:min-w-9 sm:min-h-9 sm:w-9 sm:h-9 rounded-full flex items-center justify-center shadow-md transition-all cursor-pointer active:scale-90 border ${
         isAdded
           ? 'bg-emerald-500 border-emerald-500 text-white scale-105'
           : 'bg-white/95 dark:bg-zinc-900/95 hover:tenant-primary-bg text-stone-900 dark:text-white hover:text-white border-stone-200/90 dark:border-zinc-700 hover:border-transparent'
@@ -243,14 +244,14 @@ function ProductCardComponent({
   );
 
   const imageVisual = product.image_url ? (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
+    <Image
       src={product.image_url}
       alt={product.name}
-      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 ease-out"
-      loading={priority ? 'eager' : 'lazy'}
-      fetchPriority={priority ? 'high' : 'auto'}
-      decoding="async"
+      fill
+      sizes={viewMode === 'list' ? '96px' : '(max-width: 640px) 46vw, (max-width: 1024px) 30vw, 240px'}
+      quality={72}
+      priority={priority}
+      className="object-cover group-hover:scale-105 transition-transform duration-500 ease-out"
     />
   ) : isBeverage ? (
     <div className="w-full h-full flex flex-col items-center justify-center p-2 bg-gradient-to-br from-sky-500/10 via-stone-50 to-indigo-500/10 dark:from-sky-950/20 dark:via-zinc-900 dark:to-indigo-950/30 text-sky-700 dark:text-sky-300">
@@ -314,7 +315,7 @@ function ProductCardComponent({
               </span>
               {priceBs !== null && (
                 <span className="text-[11px] font-mono font-semibold text-stone-500 dark:text-zinc-400">
-                  Bs. {priceBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {secondarySymbol} {priceBs.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               )}
             </div>
@@ -326,9 +327,9 @@ function ProductCardComponent({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                toggleFavorite(product.id);
+                toggleFavoriteProduct(product.id);
               }}
-              className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer active:scale-90 ${
+              className={`min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition cursor-pointer active:scale-90 ${
                 favorited
                   ? 'bg-rose-500/15 text-rose-500'
                   : 'text-stone-400 dark:text-zinc-500 hover:text-rose-500 hover:bg-stone-100 dark:hover:bg-zinc-800'
@@ -376,9 +377,9 @@ function ProductCardComponent({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                toggleFavorite(product.id);
+                toggleFavoriteProduct(product.id);
               }}
-              className={`absolute top-2 right-2 z-10 w-8 h-8 rounded-full flex items-center justify-center transition-all cursor-pointer backdrop-blur-md shadow-xs active:scale-90 ${
+              className={`absolute top-2 right-2 z-10 min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition-all cursor-pointer backdrop-blur-md shadow-xs active:scale-90 ${
                 favorited
                   ? 'bg-rose-500/15 border border-rose-500/40 text-rose-500'
                   : 'bg-white/85 dark:bg-zinc-900/80 hover:bg-white border border-stone-200/60 dark:border-zinc-700/60 text-stone-500 dark:text-zinc-400 hover:text-rose-500'
@@ -422,7 +423,7 @@ function ProductCardComponent({
               </div>
               {priceBs !== null && (
                 <p className="text-[11px] font-mono font-medium text-stone-500 dark:text-zinc-400 leading-tight">
-                  Bs. {priceBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {secondarySymbol} {priceBs.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </p>
               )}
             </div>
@@ -448,16 +449,23 @@ function ProductCardComponent({
             <button
               type="button"
               onClick={() => setIsModalOpen(false)}
-              className="w-7 h-7 rounded-full bg-stone-100 dark:bg-zinc-800 text-stone-500 flex items-center justify-center cursor-pointer"
+              aria-label="Cerrar detalle del producto"
+              className="min-w-11 min-h-11 sm:min-w-7 sm:min-h-7 sm:w-7 sm:h-7 rounded-full bg-stone-100 dark:bg-zinc-800 text-stone-500 flex items-center justify-center cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
 
-          <div className="aspect-square w-full rounded-2xl bg-stone-50 dark:bg-zinc-900 border border-stone-100 dark:border-zinc-800 flex items-center justify-center overflow-hidden">
+          <div className="relative aspect-square w-full rounded-2xl bg-stone-50 dark:bg-zinc-900 border border-stone-100 dark:border-zinc-800 flex items-center justify-center overflow-hidden">
             {product.image_url ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={product.image_url} alt={product.name} className="w-full h-full object-contain p-4" />
+              <Image
+                src={product.image_url}
+                alt={product.name}
+                fill
+                sizes="(max-width: 640px) 90vw, 384px"
+                quality={80}
+                className="object-contain p-4"
+              />
             ) : (
               <Package className="w-16 h-16 text-stone-300 dark:text-zinc-600" />
             )}
@@ -488,7 +496,7 @@ function ProductCardComponent({
               </p>
               {priceBs !== null && (
                 <p className="text-xs font-mono font-bold text-stone-500">
-                  Bs. {priceBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {secondarySymbol} {priceBs.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </p>
               )}
             </div>
@@ -499,7 +507,8 @@ function ProductCardComponent({
                 type="button"
                 onClick={() => setModalQuantity((q) => Math.max(1, q - 1))}
                 disabled={modalQuantity <= 1}
-                className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-800 text-stone-700 dark:text-zinc-200 font-bold text-sm flex items-center justify-center shadow-2xs cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                aria-label="Disminuir cantidad"
+                className="min-w-11 min-h-11 sm:min-w-7 sm:min-h-7 sm:w-7 sm:h-7 rounded-lg bg-white dark:bg-zinc-800 text-stone-700 dark:text-zinc-200 font-bold text-sm flex items-center justify-center shadow-2xs cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
               >
                 <Minus className="w-3.5 h-3.5" />
               </button>
@@ -510,7 +519,8 @@ function ProductCardComponent({
                 type="button"
                 onClick={() => setModalQuantity((q) => Math.min(availableToAdd, q + 1))}
                 disabled={modalQuantity >= availableToAdd || availableToAdd <= 0}
-                className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-800 text-stone-700 dark:text-zinc-200 font-bold text-sm flex items-center justify-center shadow-2xs cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                aria-label="Aumentar cantidad"
+                className="min-w-11 min-h-11 sm:min-w-7 sm:min-h-7 sm:w-7 sm:h-7 rounded-lg bg-white dark:bg-zinc-800 text-stone-700 dark:text-zinc-200 font-bold text-sm flex items-center justify-center shadow-2xs cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
@@ -521,7 +531,7 @@ function ProductCardComponent({
             <button
               type="button"
               disabled
-              className="w-full py-3 rounded-xl bg-stone-100 dark:bg-zinc-800 text-stone-400 dark:text-zinc-500 font-extrabold text-xs cursor-not-allowed text-center select-none"
+              className="w-full min-h-11 py-3 rounded-xl bg-stone-100 dark:bg-zinc-800 text-stone-400 dark:text-zinc-500 font-extrabold text-xs cursor-not-allowed text-center select-none"
             >
               Tope de Stock en Carrito ({stock} uds)
             </button>
@@ -529,7 +539,7 @@ function ProductCardComponent({
             <button
               type="button"
               onClick={handleModalAdd}
-              className="w-full py-3 rounded-xl tenant-primary-bg text-white font-extrabold text-sm shadow-md hover:brightness-105 active:scale-[0.99] transition cursor-pointer flex items-center justify-center gap-2"
+              className="w-full min-h-11 py-3 rounded-xl tenant-primary-bg text-white font-extrabold text-sm shadow-md hover:brightness-105 active:scale-[0.99] transition cursor-pointer flex items-center justify-center gap-2"
             >
               <ShoppingBag className="w-4 h-4" />
               <span>
@@ -548,6 +558,7 @@ function ProductCardComponent({
           onClose={() => setIsCustomizerOpen(false)}
           onConfirm={handleCustomizerConfirm}
           primaryCurrency={primaryCurrency}
+          secondaryCurrency={secondaryCurrency}
           exchangeRate={exchangeRate}
         />
       )}

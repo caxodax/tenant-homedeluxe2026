@@ -1,6 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  resolveOperationalStoreId,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
+import { extractIdempotencyKey } from '@/lib/idempotency';
+import { isValidTenantScopedMediaRef } from '@/lib/r2';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -20,6 +29,7 @@ const registerPaymentSchema = z
     fee_amount_primary: z.number().min(0).optional(),
     fee_amount_usd: z.number().min(0).optional(),
     notes: z.string().trim().optional().nullable(),
+    idempotency_key: z.string().trim().uuid().optional().nullable(),
     withholding: z
       .object({
         certificate_number: z.string().trim().min(2).max(48),
@@ -45,7 +55,11 @@ export async function POST(
     const { tenant, staff } = ctx;
     const staffProfileId = ctx.isSuperAdmin ? null : staff.id;
     const body = await request.json();
-    const parsed = registerPaymentSchema.safeParse(body);
+    const headerKey = extractIdempotencyKey(body?.idempotency_key, request.headers);
+    const parsed = registerPaymentSchema.safeParse({
+      ...body,
+      idempotency_key: headerKey ?? body?.idempotency_key,
+    });
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -55,6 +69,20 @@ export async function POST(
     }
 
     const data = parsed.data;
+    const idempKey = data.idempotency_key ?? headerKey ?? null;
+    if (
+      data.withholding?.proof_r2_key &&
+      !isValidTenantScopedMediaRef(data.withholding.proof_r2_key, slug, [
+        'fiscal',
+        'proofs',
+        'payment-proofs',
+      ])
+    ) {
+      return NextResponse.json(
+        { error: 'Ruta de comprobante fiscal inválida o fuera del ámbito del comercio.' },
+        { status: 400 }
+      );
+    }
 
     return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
       if (data.shift_id) {
@@ -68,40 +96,46 @@ export async function POST(
         if (shiftRes.rowCount === 0 || shiftRes.rows[0].status !== 'OPEN') {
           throw new TenantAuthError('El turno de caja seleccionado no existe o ya cerró.', 400);
         }
-        await resolveOperationalStoreId(ctx, shiftRes.rows[0].store_id);
+        await resolveOperationalStoreId(ctx, shiftRes.rows[0].store_id, { client });
       }
 
-      const setRes = await client.query(
-        `SELECT COALESCE(primary_currency, 'USD') AS primary_currency FROM settings WHERE key = 'general' LIMIT 1`
-      );
-      const primaryCurrency = String(setRes.rows[0]?.primary_currency || 'USD').toUpperCase();
-
-      const accRes = await client.query(
-        `SELECT * FROM cxc_accounts WHERE id = $1 FOR UPDATE`,
+      const scope = await resolveAccessibleStoreScope(ctx, undefined, { client });
+      const scopeAccRes = await client.query(
+        `SELECT a.id, COALESCE(o.store_id, sp.assigned_store_id) AS resolved_store_id
+         FROM cxc_accounts a
+         LEFT JOIN orders o ON o.id = a.order_id
+         LEFT JOIN staff_profiles sp ON sp.id = COALESCE(a.seller_id, a.opened_by)
+         WHERE a.id = $1
+         LIMIT 1`,
         [data.account_id]
       );
-
-      if (accRes.rows.length === 0) {
-        throw new Error('Cuenta no encontrada');
+      if (scopeAccRes.rowCount === 0) {
+        throw new TenantAuthError('Cuenta no encontrada', 404);
       }
-
-      const account = accRes.rows[0];
-      const balanceBeforePrimary = Number(account.balance_primary ?? account.balance_usd ?? 0);
-      const prevPaidPrimary = Number(account.total_paid_primary ?? account.total_paid_usd ?? 0);
-
-      if (account.status === 'SETTLED' || balanceBeforePrimary <= 0) {
-        throw new Error('Esta cuenta ya se encuentra totalmente liquidada');
-      }
-
-      if (account.status === 'CANCELLED') {
-        throw new Error('No se pueden registrar abonos en una cuenta cancelada');
-      }
+      assertStoreInScope(scope, scopeAccRes.rows[0].resolved_store_id, 'cuenta por cobrar', {
+        allowNullForGlobalOnly: true,
+      });
 
       const amountPrimary = Number((data.amount_primary ?? data.amount_usd ?? 0).toFixed(2));
       const feeAmountPrimary = Number((data.fee_amount_primary ?? data.fee_amount_usd ?? 0).toFixed(2));
 
       // CF-04: Si es pago mediante comprobante de retención fiscal con documento vinculado, delegar al RPC maestro-detalle
       if (data.payment_method === 'WITHHOLDING_CERT' && data.withholding?.certificate_number) {
+        const accRes = await client.query(`SELECT * FROM cxc_accounts WHERE id = $1 FOR UPDATE`, [
+          data.account_id,
+        ]);
+        if (accRes.rows.length === 0) {
+          throw new TenantAuthError('Cuenta no encontrada', 404);
+        }
+        const account = accRes.rows[0];
+        const balanceBeforePrimary = Number(account.balance_primary ?? account.balance_usd ?? 0);
+        if (account.status === 'SETTLED' || balanceBeforePrimary <= 0) {
+          throw new TenantAuthError('Esta cuenta ya se encuentra totalmente liquidada', 400);
+        }
+        if (account.status === 'CANCELLED') {
+          throw new TenantAuthError('No se pueden registrar abonos en una cuenta cancelada', 400);
+        }
+
         let docId = data.withholding.document_id || null;
         if (!docId && account.order_id) {
           const dRes = await client.query(
@@ -111,11 +145,43 @@ export async function POST(
           docId = dRes.rows[0]?.id || null;
         }
         if (docId) {
+          const docRes = await client.query<{
+            id: string;
+            store_id: string | null;
+            direction: string;
+            status: string;
+            source_order_id: string | null;
+          }>(
+            `SELECT id, store_id, direction, status, source_order_id
+             FROM commercial_documents
+             WHERE id = $1
+             LIMIT 1`,
+            [docId]
+          );
+          if (docRes.rowCount === 0) {
+            throw new TenantAuthError('Documento fiscal asociado no encontrado.', 404);
+          }
+          const docRow = docRes.rows[0];
+          assertStoreInScope(scope, docRow.store_id, 'documento fiscal', {
+            allowNullForGlobalOnly: true,
+          });
+          if (
+            docRow.direction !== 'SALE' ||
+            !account.order_id ||
+            docRow.source_order_id !== account.order_id
+          ) {
+            throw new TenantAuthError(
+              'El documento fiscal indicado no pertenece al pedido de esta cuenta por cobrar.',
+              403
+            );
+          }
+
           const wRes = await client.query(
             `SELECT platform.rpc_core_record_withholding($1, $2::jsonb, $3) AS res`,
             [
               tenant.db_schema_name,
               JSON.stringify({
+                idempotency_key: idempKey || undefined,
                 direction: 'INBOUND_SALE',
                 certificate_number: data.withholding.certificate_number,
                 proof_r2_key: data.withholding.proof_r2_key || null,
@@ -132,8 +198,15 @@ export async function POST(
               staffProfileId,
             ]
           );
+          const whtResPayload = wRes.rows[0]?.res as { idempotent_replay?: boolean } | undefined;
           const balAfterRes = await client.query(`SELECT balance_primary FROM cxc_accounts WHERE id = $1`, [account.id]);
           const balAfter = Number(balAfterRes.rows[0]?.balance_primary ?? 0);
+          if (!whtResPayload?.idempotent_replay && balAfter >= balanceBeforePrimary) {
+            throw new TenantAuthError(
+              'La retención no amortizó la cuenta CxC vinculada; verifique el documento fiscal asociado.',
+              400
+            );
+          }
           return NextResponse.json({
             success: true,
             withholding: wRes.rows[0].res,
@@ -147,139 +220,59 @@ export async function POST(
         }
       }
 
-      if (amountPrimary > balanceBeforePrimary + 0.009) {
-        throw new Error(
-          `El monto (${amountPrimary} ${primaryCurrency}) excede el saldo pendiente (${balanceBeforePrimary} ${primaryCurrency})`
-        );
-      }
-
-      const balanceAfterPrimary = Math.max(0, Number((balanceBeforePrimary - amountPrimary).toFixed(2)));
-      const newTotalPaidPrimary = Number((prevPaidPrimary + amountPrimary).toFixed(2));
-      const isSettled = balanceAfterPrimary <= 0.0;
-
-      const now = new Date();
-      const yyyymm = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
-      const seqRes = await client.query(
-        `SELECT nextval($1) AS seq`,
-        [`"${tenant.db_schema_name}".cxc_receipt_seq`]
-      );
-      const receiptNumber = `REC-${yyyymm}-${String(seqRes.rows[0].seq).padStart(5, '0')}`;
-
-      const exRate = Number(data.exchange_rate_applied || 1.0);
-      const payCurrency = String(data.currency || primaryCurrency).toUpperCase();
-      const origAmt =
-        data.amount_original !== undefined
-          ? Number(data.amount_original.toFixed(2))
-          : payCurrency === primaryCurrency
-            ? amountPrimary
-            : Number((amountPrimary * exRate).toFixed(2));
-
-      const insertPaymentRes = await client.query(
-        `INSERT INTO cxc_payments (
-          receipt_number,
-          account_id,
-          tranche_id,
-          amount_primary,
-          amount_usd,
-          amount_original,
-          currency,
-          exchange_rate_applied,
-          payment_method,
-          reference,
-          balance_before_primary,
-          balance_before_usd,
-          balance_after_primary,
-          balance_after_usd,
-          received_by,
-          notes,
-          shift_id,
-          is_down_payment
-        ) VALUES (
-          $1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $10, $11, $11, $12, $13, $14, false
-        ) RETURNING *`,
+      const rpcRes = await client.query<{ res: Record<string, unknown> }>(
+        `SELECT platform.rpc_cxc_record_payment($1, $2::jsonb, $3) AS res`,
         [
-          receiptNumber,
-          account.id,
-          data.tranche_id || null,
-          amountPrimary,
-          origAmt,
-          payCurrency,
-          exRate,
-          data.payment_method,
-          data.reference || null,
-          balanceBeforePrimary,
-          balanceAfterPrimary,
+          tenant.db_schema_name,
+          JSON.stringify({
+            account_id: data.account_id,
+            amount_primary: amountPrimary,
+            amount_original: data.amount_original ?? null,
+            currency: data.currency || null,
+            exchange_rate_applied: data.exchange_rate_applied,
+            payment_method: data.payment_method,
+            reference: data.reference || null,
+            tranche_id: data.tranche_id || null,
+            shift_id: data.shift_id || null,
+            fee_amount_primary: feeAmountPrimary,
+            notes: data.notes || null,
+            idempotency_key: idempKey,
+          }),
           staffProfileId,
-          data.notes || null,
-          data.shift_id || null,
         ]
       );
 
-      const newPayment = insertPaymentRes.rows[0];
-
-      let newCustody = account.custody_status;
-      if (account.account_type === 'LAYAWAY' && isSettled) {
-        newCustody = 'RELEASED_FOR_DELIVERY';
-      }
-
-      await client.query(
-        `UPDATE cxc_accounts
-         SET
-           balance_primary = $1,
-           balance_usd = $1,
-           total_paid_primary = $2,
-           total_paid_usd = $2,
-           status = $3,
-           custody_status = $4,
-           closed_at = CASE WHEN $3 = 'SETTLED' THEN now() ELSE closed_at END,
-           updated_at = now()
-         WHERE id = $5`,
-        [
-          balanceAfterPrimary,
-          newTotalPaidPrimary,
-          isSettled ? 'SETTLED' : account.status,
-          newCustody,
-          account.id,
-        ]
-      );
-
-      if (data.tranche_id) {
-        await client.query(
-          `UPDATE cxc_financing_tranches
-           SET
-             settled_amount_primary = settled_amount_primary + $1,
-             settled_amount_usd = settled_amount_usd + $1,
-             fee_amount_primary = fee_amount_primary + $2,
-             fee_amount_usd = fee_amount_usd + $2,
-             settled_date = CURRENT_DATE,
-             status = 'SETTLED',
-             settlement_reference = $3,
-             settled_by = $4,
-             updated_at = now()
-           WHERE id = $5`,
-          [amountPrimary, feeAmountPrimary, data.reference || null, staffProfileId, data.tranche_id]
-        );
-      }
-
-      return NextResponse.json({
-        success: true,
-        payment: newPayment,
-        balance_before_primary: balanceBeforePrimary,
-        balance_after_primary: balanceAfterPrimary,
-        balance_before_usd: balanceBeforePrimary,
-        balance_after_usd: balanceAfterPrimary,
-        is_settled: isSettled,
-        receipt_number: receiptNumber,
-      });
+      return NextResponse.json(rpcRes.rows[0].res);
     });
   } catch (error) {
     if (error instanceof TenantAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.statusCode });
     }
-    console.error('Error registering payment:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error al registrar abono' },
-      { status: 500 }
-    );
+    const msg = error instanceof Error ? error.message : 'Error al registrar abono';
+    if (msg.includes('CXC_ACCOUNT_NOT_FOUND') || msg.includes('CXC_TRANCHE_NOT_FOUND')) {
+      return NextResponse.json({ error: msg.replace(/^CXC_[A-Z_]+:\s*/, '') }, { status: 404 });
+    }
+    if (
+      msg.includes('CXC_SHIFT_CLOSED') ||
+      msg.includes('CXC_ACCOUNT_SETTLED') ||
+      msg.includes('CXC_ACCOUNT_CANCELLED') ||
+      msg.includes('CXC_OVERPAYMENT') ||
+      msg.includes('CXC_TRANCHE_CLOSED') ||
+      msg.includes('CXC_TRANCHE_OVERPAYMENT') ||
+      msg.includes('CXC_INVALID_AMOUNT') ||
+      msg.includes('CXC_INVALID_METHOD') ||
+      msg.includes('CXC_ACCOUNT_REQUIRED') ||
+      msg.includes('WITHHOLDING_EXCEEDS_') ||
+      msg.includes('CXP_BILL_VOID')
+    ) {
+      return NextResponse.json(
+        { error: msg.replace(/^(?:CXC_[A-Z_]+|WITHHOLDING_EXCEEDS_[A-Z_]+|CXP_BILL_VOID):\s*/, '') },
+        { status: 400 }
+      );
+    }
+    return safeApiErrorResponse(error, 'Error al registrar abono', {
+      defaultStatus: 500,
+      logLabel: '[cxc/payments POST]',
+    });
   }
 }

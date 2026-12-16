@@ -14,34 +14,35 @@ interface Props {
 }
 
 const SELECT_CLS =
-  'w-full h-10 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-xs font-semibold text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/30';
+  'w-full min-h-11 sm:min-h-0 sm:h-10 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-base sm:text-xs font-semibold text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/30';
 
 export function BillingPolicyCard({ slug, initialPolicy, showModuleLink = false, onSaved }: Props) {
-  const [policy, setPolicy] = useState<TenantBillingPolicy>(initialPolicy || DEFAULT_BILLING_POLICY);
-  const [loading, setLoading] = useState(!initialPolicy);
+  const [editedPolicy, setEditedPolicy] = useState<TenantBillingPolicy | null>(null);
+  const [fetchedLoading, setFetchedLoading] = useState(!initialPolicy);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (initialPolicy) {
-      setPolicy(initialPolicy);
-      return;
-    }
+    if (initialPolicy) return;
     let mounted = true;
     fetch(`/api/tenant/${slug}/fiscal/series`, { cache: 'no-store' })
       .then((r) => r.json())
       .then((d) => {
         if (mounted && d.success && d.billing_policy) {
-          setPolicy({ ...DEFAULT_BILLING_POLICY, ...d.billing_policy });
+          setEditedPolicy({ ...DEFAULT_BILLING_POLICY, ...d.billing_policy });
         }
       })
       .catch(() => {})
       .finally(() => {
-        if (mounted) setLoading(false);
+        if (mounted) setFetchedLoading(false);
       });
     return () => {
       mounted = false;
     };
   }, [slug, initialPolicy]);
+
+  const policy = editedPolicy ?? initialPolicy ?? DEFAULT_BILLING_POLICY;
+  const setPolicy = (next: TenantBillingPolicy) => setEditedPolicy(next);
+  const loading = !initialPolicy && fetchedLoading;
 
   async function savePolicy() {
     setSaving(true);
@@ -79,7 +80,7 @@ export function BillingPolicyCard({ slug, initialPolicy, showModuleLink = false,
         {showModuleLink && (
           <Link
             href={`/t/${slug}/admin/billing`}
-            className="h-8 px-3 rounded-xl border border-stone-300 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 hover:bg-stone-100 dark:hover:bg-zinc-800 text-xs font-bold text-stone-800 dark:text-zinc-200 inline-flex items-center gap-1.5"
+            className="min-h-11 sm:min-h-0 sm:h-8 px-3 rounded-xl border border-stone-300 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 hover:bg-stone-100 dark:hover:bg-zinc-800 text-xs font-bold text-stone-800 dark:text-zinc-200 inline-flex items-center gap-1.5"
           >
             <span>Abrir Facturación ERP</span>
             <ArrowRight className="w-3.5 h-3.5" />
@@ -142,16 +143,21 @@ export function BillingPolicyCard({ slug, initialPolicy, showModuleLink = false,
               type="button"
               role="switch"
               aria-checked={policy.pos_allow_cashier_switch}
+              aria-label="Permitir cambiar documento fiscal al cajero en POS"
               onClick={() => setPolicy({ ...policy, pos_allow_cashier_switch: !policy.pos_allow_cashier_switch })}
-              className={`h-6 w-11 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
-                policy.pos_allow_cashier_switch ? 'bg-emerald-600' : 'bg-stone-300 dark:bg-zinc-700'
-              }`}
+              className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center shrink-0 cursor-pointer"
             >
               <span
-                className={`block h-5 w-5 rounded-full bg-white shadow transition-transform ${
-                  policy.pos_allow_cashier_switch ? 'translate-x-5' : 'translate-x-0'
+                className={`inline-flex h-6 w-11 rounded-full p-0.5 transition-colors ${
+                  policy.pos_allow_cashier_switch ? 'bg-emerald-600' : 'bg-stone-300 dark:bg-zinc-700'
                 }`}
-              />
+              >
+                <span
+                  className={`block h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                    policy.pos_allow_cashier_switch ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </span>
             </button>
           </div>
         </div>
@@ -162,7 +168,7 @@ export function BillingPolicyCard({ slug, initialPolicy, showModuleLink = false,
           type="button"
           onClick={savePolicy}
           disabled={saving || loading}
-          className="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          className="min-h-11 sm:min-h-0 sm:h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
         >
           {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
           <span>Guardar Reglas de Emisión</span>

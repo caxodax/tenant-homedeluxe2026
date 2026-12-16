@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
 import { invalidateTenantCache } from '@/lib/tenant';
 import { DEFAULT_BILLING_POLICY } from '@/lib/fiscal/types';
+import { isValidTenantPublicMediaUrl } from '@/lib/r2';
+import { isSafeSocialMediaValue } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -15,16 +17,21 @@ const settingsUpdateSchema = z.object({
   address: z.string().optional().nullable(),
   logo_url: z.string().optional().nullable(),
   banner_url: z.string().optional().nullable(),
-  primary_color: z.string().optional(),
-  secondary_color: z.string().optional(),
-  accent_color: z.string().optional(),
+  primary_color: z.string().regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/).optional(),
+  secondary_color: z.string().regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/).optional(),
+  accent_color: z.string().regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/).optional(),
   font_family: z.string().optional(),
-  primary_currency: z.string().optional(),
-  secondary_currency: z.string().optional(),
+  primary_currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/).optional(),
+  secondary_currency: z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/).optional(),
   contingency_offline_mode: z.string().optional(),
   offline_safety_buffer: z.number().min(0).optional(),
   business_hours: z.string().max(300).optional().nullable(),
-  social_media: z.record(z.string(), z.string()).optional(),
+  social_media: z
+    .record(
+      z.string(),
+      z.string().refine(isSafeSocialMediaValue, 'Enlace de red social inválido; usa usuario o URL https://')
+    )
+    .optional(),
   taxes: z.object({
     tax_enabled: z.boolean(),
     tax_rate: z.number().min(0).max(100),
@@ -61,19 +68,12 @@ export async function GET(
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'settings');
     const { tenant } = ctx;
-    const tenantId = tenant.id;
     const schema = tenant.db_schema_name;
 
-    const [settings, pluginsRes] = await Promise.all([
-      withTenantDb(schema, null, async (client) => {
-        const res = await client.query(`SELECT * FROM settings WHERE key = 'general' LIMIT 1`);
-        return res.rows[0] ?? null;
-      }),
-      pool.query(
-        `SELECT plugin_id FROM platform.tenant_plugins WHERE tenant_id = $1 AND is_active = true`,
-        [tenantId]
-      ),
-    ]);
+    const settings = await withTenantDb(schema, null, async (client) => {
+      const res = await client.query(`SELECT * FROM settings WHERE key = 'general' LIMIT 1`);
+      return res.rows[0] ?? null;
+    });
 
     if (!settings) {
       return NextResponse.json({ error: 'Configuración no encontrada' }, { status: 404 });
@@ -87,7 +87,7 @@ export async function GET(
     const features = settings.value?.features || { tables_enabled: true, recipes_enabled: false, banner_style: 'clean' };
     if (!features.banner_style) features.banner_style = 'clean';
     const billingPolicy = { ...DEFAULT_BILLING_POLICY, ...(settings.value?.billing_policy || {}) };
-    const activePlugins = pluginsRes.rows.map((r: { plugin_id: string }) => r.plugin_id);
+    const activePlugins = ctx.activePlugins;
 
     return NextResponse.json({ 
       settings: {
@@ -118,6 +118,7 @@ export async function PATCH(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'settings');
+    assertGlobalStoreAccess(ctx, 'configuración global del comercio');
     const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const body = await request.json();
@@ -131,12 +132,32 @@ export async function PATCH(
     }
 
     const data = parsed.data;
+    if (
+      typeof data.logo_url === 'string' &&
+      data.logo_url.trim().length > 0 &&
+      !isValidTenantPublicMediaUrl(data.logo_url, slug, ['logos', 'branding'])
+    ) {
+      return NextResponse.json(
+        { error: 'logo_url inválida. Usa una imagen subida en logos/branding de este comercio o HTTPS público.' },
+        { status: 400 }
+      );
+    }
+    if (
+      typeof data.banner_url === 'string' &&
+      data.banner_url.trim().length > 0 &&
+      !isValidTenantPublicMediaUrl(data.banner_url, slug, ['banners', 'branding', 'logos'])
+    ) {
+      return NextResponse.json(
+        { error: 'banner_url inválida. Usa una imagen subida en banners/branding de este comercio o HTTPS público.' },
+        { status: 400 }
+      );
+    }
     const fields: string[] = [];
-    const values: any[] = [];
+    const values: unknown[] = [];
     let paramIndex = 1;
 
     // Agrupar campos JSONB para fusionar en una única asignación atómica sin colisiones SQL
-    const jsonPatch: Record<string, any> = {};
+    const jsonPatch: Record<string, unknown> = {};
     if (data.business_hours !== undefined) jsonPatch.business_hours = data.business_hours;
     if (data.social_media !== undefined) jsonPatch.social_media = data.social_media;
     if (data.taxes !== undefined) jsonPatch.taxes = data.taxes;
@@ -166,7 +187,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'No hay campos para actualizar' }, { status: 400 });
     }
 
-    await withTenantDb(schema, null, async (client) => {
+    await withTenantDb(schema, ctx.staffProfileId, async (client) => {
       await client.query(
         `UPDATE settings SET ${fields.join(', ')}, updated_at = now() WHERE key = 'general'`,
         values
@@ -195,8 +216,8 @@ export async function PATCH(
             if (data.primary_currency === 'EUR') {
               await client.query(`
                 INSERT INTO payment_methods (code, name, currency, is_active, plugin_id)
-                VALUES ('CASH_EUR', 'Efectivo Euros (€)', 'LOCAL', true, 'local_venezuela')
-                ON CONFLICT (code) DO UPDATE SET is_active = true, name = 'Efectivo Euros (€)';
+                VALUES ('CASH_EUR', 'Efectivo Euros (€)', 'EUR', true, 'local_venezuela')
+                ON CONFLICT (code) DO UPDATE SET is_active = true, name = 'Efectivo Euros (€)', currency = 'EUR';
               `);
             } else {
               await client.query(`UPDATE payment_methods SET is_active = false WHERE code = 'CASH_EUR'`);

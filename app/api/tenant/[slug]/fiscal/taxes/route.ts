@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
 import { hasPermission } from '@/lib/auth/rbac';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { assertGlobalStoreAccess, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -46,12 +47,24 @@ export async function GET(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug);
+    const canReadFiscal =
+      ctx.isSuperAdmin ||
+      hasPermission(ctx.staff.role, 'settings', ctx.staff.custom_permissions) ||
+      hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) ||
+      hasPermission(ctx.staff.role, 'cxc', ctx.staff.custom_permissions) ||
+      (hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions) &&
+        ctx.staff.role !== 'WAITER');
+    if (!canReadFiscal) {
+      throw new TenantAuthError('Sin permisos para consultar tasas fiscales.', 403);
+    }
 
     return await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
-      const [ratesRes, conceptsRes] = await Promise.all([
-        client.query(`SELECT * FROM tax_rates ORDER BY tax_scope ASC, is_default DESC, rate_percent ASC`),
-        client.query(`SELECT * FROM withholding_concepts ORDER BY tax_category ASC, rate_percent ASC`),
-      ]);
+      const ratesRes = await client.query(
+        `SELECT * FROM tax_rates ORDER BY tax_scope ASC, is_default DESC, rate_percent ASC`
+      );
+      const conceptsRes = await client.query(
+        `SELECT * FROM withholding_concepts ORDER BY tax_category ASC, rate_percent ASC`
+      );
       return NextResponse.json({
         success: true,
         tax_rates: ratesRes.rows,
@@ -59,10 +72,10 @@ export async function GET(
       });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error listando tasas' }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error listando tasas', {
+      defaultStatus: 500,
+      logLabel: '[fiscal/taxes GET]',
+    });
   }
 }
 
@@ -80,6 +93,7 @@ export async function POST(
     ) {
       throw new TenantAuthError('Sin permisos para editar catálogo de impuestos y retenciones.', 403);
     }
+    assertGlobalStoreAccess(ctx, 'catálogo de impuestos y retenciones');
 
     const parsed = taxesActionSchema.safeParse(await request.json());
     if (!parsed.success) {
@@ -149,9 +163,9 @@ export async function POST(
       return NextResponse.json({ success: true, withholding_concept: res.rows[0] }, { status: 201 });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error guardando tarifa' }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error guardando tarifa', {
+      defaultStatus: 400,
+      logLabel: '[fiscal/taxes POST]',
+    });
   }
 }

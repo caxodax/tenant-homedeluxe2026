@@ -1,6 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  resolveOperationalStoreId,
+} from '@/lib/auth/tenant-guard';
+import { extractIdempotencyKey } from '@/lib/idempotency';
+import { formatIsoDateInTimeZone } from '@/lib/reports/date-range';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { invalidateTenantCache } from '@/lib/tenant';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -28,6 +37,7 @@ const createReceiptSchema = z.object({
   notes: z.string().trim().optional().nullable(),
   items: z.array(receiptItemSchema).min(1, 'Debe incluir al menos un producto a recibir'),
   auto_confirm: z.boolean().default(true),
+  idempotency_key: z.string().trim().max(120).optional().nullable(),
 });
 
 export async function GET(
@@ -41,10 +51,9 @@ export async function GET(
     const { searchParams } = new URL(request.url);
 
     const status = searchParams.get('status') || 'ALL';
-    const supplierId = searchParams.get('supplier_id');
-    const scopedStoreId = await resolveOperationalStoreId(ctx, searchParams.get('store_id'), {
-      allowConsolidatedForManagers: true,
-    });
+    const rawSupplierId = searchParams.get('supplier_id');
+    const supplierId = rawSupplierId ? assertValidUuid(rawSupplierId, 'supplier_id') : null;
+    const scope = await resolveAccessibleStoreScope(ctx, searchParams.get('store_id'));
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       const conditions: string[] = ['1=1'];
@@ -59,9 +68,9 @@ export async function GET(
         conditions.push(`r.supplier_id = $${paramIdx++}`);
         values.push(supplierId);
       }
-      if (scopedStoreId) {
-        conditions.push(`r.store_id = $${paramIdx++}`);
-        values.push(scopedStoreId);
+      if (scope.storeIds !== null) {
+        conditions.push(`r.store_id = ANY($${paramIdx++}::uuid[])`);
+        values.push(scope.storeIds);
       }
 
       const query = `
@@ -136,11 +145,10 @@ export async function GET(
       });
     });
   } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    const message = err instanceof Error ? err.message : 'Error al listar recepciones';
-    return NextResponse.json({ error: message }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error al listar recepciones', {
+      defaultStatus: 500,
+      logLabel: '[cxp/receipts GET]',
+    });
   }
 }
 
@@ -153,17 +161,61 @@ export async function POST(
     const ctx = await requireTenantStaffApi(slug, 'finance', 'payables_cxp');
     const { tenant, staff, staffProfileId } = ctx;
     const body = await request.json();
-    const data = createReceiptSchema.parse(body);
+    const headerIdempKey = extractIdempotencyKey(body?.idempotency_key, request.headers);
+    const data = createReceiptSchema.parse({
+      ...body,
+      idempotency_key: headerIdempKey ?? body?.idempotency_key ?? null,
+    });
+    const idempKey = data.idempotency_key || headerIdempKey || null;
     const storeId = await resolveOperationalStoreId(ctx, data.store_id || null);
     if (!storeId) {
       return NextResponse.json({ error: 'No hay sucursales activas en el tenant.' }, { status: 400 });
     }
 
-    return await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+    const out = await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
+      if (idempKey) {
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext('cxp_gr:' || $1))`, [idempKey]);
+        const existingRes = await client.query<{
+          id: string;
+          receipt_number: string;
+          status: string;
+        }>(
+          `SELECT id, receipt_number, status
+           FROM ${tenant.db_schema_name}.cxp_goods_receipts
+           WHERE idempotency_key = $1
+           LIMIT 1`,
+          [idempKey]
+        );
+        if ((existingRes.rowCount || 0) > 0) {
+          const ex = existingRes.rows[0];
+          return {
+            status: 200,
+            idempotent_replay: true,
+            confirmed: ex.status === 'CONFIRMED',
+            body: {
+              success: true,
+              idempotent_replay: true,
+              receipt_id: ex.id,
+              receipt_number: ex.receipt_number,
+              confirmed: ex.status === 'CONFIRMED',
+              confirmation: null,
+            },
+          };
+        }
+      }
+
+      const tzRes = await client.query<{ timezone: string | null }>(
+        `SELECT timezone FROM ${tenant.db_schema_name}.stores WHERE id = $1 LIMIT 1`,
+        [storeId]
+      );
+      const yyyymm = formatIsoDateInTimeZone(new Date(), tzRes.rows[0]?.timezone)
+        .slice(0, 7)
+        .replace('-', '');
 
       // 2. Generar correlativo REC-YYYYMM-######
       const seqRes = await client.query(
-        `SELECT format('REC-%s-%s', to_char(CURRENT_DATE, 'YYYYMM'), lpad(nextval('${tenant.db_schema_name}.cxp_receipt_seq')::text, 6, '0')) as num;`
+        `SELECT format('REC-%s-%s', $1::text, lpad(nextval('${tenant.db_schema_name}.cxp_receipt_seq')::text, 6, '0')) as num;`,
+        [yyyymm]
       );
       const receiptNumber = seqRes.rows[0].num;
 
@@ -171,8 +223,8 @@ export async function POST(
       const receiptRes = await client.query(`
         INSERT INTO ${tenant.db_schema_name}.cxp_goods_receipts (
           receipt_number, supplier_id, store_id, received_by, status,
-          with_stock_entry, supplier_bill_number, notes
-        ) VALUES ($1, $2, $3, $4, 'DRAFT', $5, $6, $7)
+          with_stock_entry, supplier_bill_number, notes, idempotency_key
+        ) VALUES ($1, $2, $3, $4, 'DRAFT', $5, $6, $7, $8)
         RETURNING id, receipt_number;
       `, [
         receiptNumber,
@@ -182,29 +234,58 @@ export async function POST(
         data.with_stock_entry,
         data.supplier_bill_number || null,
         data.notes || null,
+        idempKey,
       ]);
       const receiptId = receiptRes.rows[0].id;
 
-      // 4. Insertar los ítems
-      for (const item of data.items) {
-        const unitCost = item.unit_cost_primary ?? item.unit_cost_usd ?? 0;
-        const itemTotal = Number((item.quantity * unitCost).toFixed(2));
+      // 4. Insertar los ítems en lote vía UNNEST
+      if (data.items.length > 0) {
+        const productIds: string[] = [];
+        const variantIds: (string | null)[] = [];
+        const quantities: number[] = [];
+        const unitCosts: number[] = [];
+        const itemTotals: number[] = [];
+        const batchNumbers: (string | null)[] = [];
+        const mfgDates: (string | null)[] = [];
+        const expDates: (string | null)[] = [];
+        const locBins: (string | null)[] = [];
+
+        for (const item of data.items) {
+          const unitCost = item.unit_cost_primary ?? item.unit_cost_usd ?? 0;
+          const itemTotal = Number((item.quantity * unitCost).toFixed(2));
+          productIds.push(item.product_id);
+          variantIds.push(item.variant_id || null);
+          quantities.push(item.quantity);
+          unitCosts.push(unitCost);
+          itemTotals.push(itemTotal);
+          batchNumbers.push(item.batch_number?.trim() || null);
+          mfgDates.push(item.manufacture_date || null);
+          expDates.push(item.expiration_date || null);
+          locBins.push(item.location_bin?.trim() || null);
+        }
+
         await client.query(`
           INSERT INTO ${tenant.db_schema_name}.cxp_goods_receipt_items (
             receipt_id, product_id, variant_id, quantity, unit_cost_primary, unit_cost_usd, total_primary, total_usd,
             batch_number, manufacture_date, expiration_date, location_bin
-          ) VALUES ($1, $2, $3, $4, $5, $5, $6, $6, $7, $8, $9, $10);
+          )
+          SELECT $1, u.product_id, u.variant_id, u.quantity, u.unit_cost, u.unit_cost, u.item_total, u.item_total,
+                 u.batch_number, u.manufacture_date, u.expiration_date, u.location_bin
+          FROM UNNEST(
+            $2::uuid[], $3::uuid[], $4::numeric[], $5::numeric[], $6::numeric[],
+            $7::text[], $8::date[], $9::date[], $10::text[]
+          ) AS u(product_id, variant_id, quantity, unit_cost, item_total, batch_number, manufacture_date, expiration_date, location_bin);
         `, [
           receiptId,
-          item.product_id,
-          item.variant_id || null,
-          item.quantity,
-          unitCost,
-          itemTotal,
-          item.batch_number?.trim() || null,
-          item.manufacture_date || null,
-          item.expiration_date || null,
-          item.location_bin?.trim() || null,
+          productIds,
+          variantIds,
+          quantities,
+          unitCosts,
+          itemTotals,
+          batchNumbers,
+          mfgDates,
+          expDates,
+          locBins,
         ]);
       }
 
@@ -223,19 +304,29 @@ export async function POST(
         confirmResult = confRes.rows[0]?.result;
       }
 
-      return NextResponse.json({
-        success: true,
-        receipt_id: receiptId,
-        receipt_number: receiptNumber,
+      return {
+        status: 201,
+        idempotent_replay: false,
         confirmed: !!confirmResult,
-        confirmation: confirmResult,
-      }, { status: 201 });
+        body: {
+          success: true,
+          receipt_id: receiptId,
+          receipt_number: receiptNumber,
+          confirmed: !!confirmResult,
+          confirmation: confirmResult,
+        },
+      };
     });
-  } catch (err: unknown) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
+
+    if (!out.idempotent_replay && out.confirmed && data.with_stock_entry) {
+      invalidateTenantCache(slug, 'overlay', 'immediate', storeId);
     }
-    const message = err instanceof Error ? err.message : 'Error al registrar recepción';
-    return NextResponse.json({ error: message }, { status: 500 });
+
+    return NextResponse.json(out.body, { status: out.status });
+  } catch (err: unknown) {
+    return safeApiErrorResponse(err, 'Error al registrar recepción', {
+      defaultStatus: 500,
+      logLabel: '[cxp/receipts POST]',
+    });
   }
 }

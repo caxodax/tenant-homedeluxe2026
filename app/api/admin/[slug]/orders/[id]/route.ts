@@ -1,13 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { assertValidTenantSchema, pool, withTenantDb } from '@/lib/db';
+import type { PoolClient } from 'pg';
+import { assertValidTenantSchema, queryOptionalWithSavepoint, withTenantDb } from '@/lib/db';
 import { hasPermission } from '@/lib/auth/rbac';
-import { assertValidUuid, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertValidUuid,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
 import { deterministicFiscalUuid } from '@/lib/fiscal/crypto';
 import { DEFAULT_BILLING_POLICY } from '@/lib/fiscal/types';
 import { revalidatePath } from 'next/cache';
+import { invalidateTenantCache } from '@/lib/tenant';
 import { z } from 'zod';
-import { broadcastTenantOrderEvent } from '@/lib/realtime/tenant-orders-channel';
+import {
+  scheduleTenantKdsBroadcast,
+  scheduleTenantOrderBroadcast,
+} from '@/lib/realtime/server-broadcast';
+import { isValidTenantProofUrl } from '@/lib/r2';
+import { preserveHistoricalOrderAmounts } from '@/lib/orders/historical-amounts';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { cancelOrderInventoryAndDocsInTx } from '@/lib/orders/cancel-order';
+import {
+  assertStoreInScope,
+  canAssignDriver,
+  canAttachPaymentProof,
+  canTransitionOrderStatus,
+  isFinanceOrAdmin,
+} from '@/lib/security/rbac-policy';
 
 export const dynamic = 'force-dynamic';
 
@@ -55,60 +76,60 @@ const patchOrderSchema = z.discriminatedUnion('action', [
 ]);
 
 async function syncPluginsOnOrderProgression(
-  tenantId: string,
+  client: PoolClient,
+  activePlugins: string[],
   schema: string,
   orderId: string,
   newStatus: string,
   deliveryType?: string
-) {
-  if (!['CONFIRMED', 'PREPARING'].includes(newStatus)) return;
+): Promise<{ kdsTicketCreated: boolean }> {
+  if (!['CONFIRMED', 'PREPARING'].includes(newStatus)) return { kdsTicketCreated: false };
 
+  const safeSchema = assertValidTenantSchema(schema);
+  const activeSet = new Set(activePlugins);
+  const syncFoodService = activeSet.has('food_service');
+  const syncDeliveryFleet = deliveryType === 'DELIVERY' && activeSet.has('delivery_fleet');
+  if (!syncFoodService && !syncDeliveryFleet) return { kdsTicketCreated: false };
+
+  let kdsTicketCreated = false;
+  await client.query(`SAVEPOINT sp_sync_plugins`);
   try {
-    // 1. Food Service (KDS): Enviar comanda si el plugin está activo
-    const fsPlugin = await pool.query(
-      `SELECT is_active FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'food_service'`,
-      [tenantId]
-    );
-    if (fsPlugin.rows[0]?.is_active) {
-      const safeSchema = assertValidTenantSchema(schema);
-      const ktCheck = await pool.query(
-        `SELECT id FROM "${safeSchema}".fs_kitchen_tickets WHERE order_id = $1 LIMIT 1`,
+    if (syncFoodService) {
+      const ktCheck = await client.query(
+        `SELECT id FROM fs_kitchen_tickets WHERE order_id = $1 LIMIT 1`,
         [orderId]
       );
       if ((ktCheck.rowCount || 0) === 0) {
-        await pool.query(
+        await client.query(
           `SELECT platform.rpc_fs_send_to_kitchen($1, $2, NULL, '{}'::jsonb)`,
           [safeSchema, orderId]
         );
+        kdsTicketCreated = true;
       }
     }
 
-    // 2. Delivery Fleet: Generar ruta de despacho si el plugin está activo y es entrega a domicilio
-    if (deliveryType === 'DELIVERY') {
-      const dfPlugin = await pool.query(
-        `SELECT is_active FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'delivery_fleet'`,
-        [tenantId]
+    if (syncDeliveryFleet) {
+      const dfCheck = await client.query(
+        `SELECT id FROM df_dispatch_routes WHERE order_id = $1 LIMIT 1`,
+        [orderId]
       );
-      if (dfPlugin.rows[0]?.is_active) {
-        const safeSchema = assertValidTenantSchema(schema);
-        const dfCheck = await pool.query(
-          `SELECT id FROM "${safeSchema}".df_dispatch_routes WHERE order_id = $1 LIMIT 1`,
-          [orderId]
+      if ((dfCheck.rowCount || 0) === 0) {
+        await client.query(
+          `SELECT platform.rpc_df_create_dispatch($1, $2, $3::jsonb)`,
+          [safeSchema, orderId, JSON.stringify({ notes: 'Despacho auto-generado al confirmar orden' })]
         );
-        if ((dfCheck.rowCount || 0) === 0) {
-          await pool.query(
-            `SELECT platform.rpc_df_create_dispatch($1, $2, $3::jsonb)`,
-            [safeSchema, orderId, JSON.stringify({ notes: 'Despacho auto-generado al confirmar orden' })]
-          );
-        }
       }
     }
+    await client.query(`RELEASE SAVEPOINT sp_sync_plugins`);
+    return { kdsTicketCreated };
   } catch (err) {
+    await client.query(`ROLLBACK TO SAVEPOINT sp_sync_plugins`).catch(() => {});
     console.error('Error sincronizando plugins food_service/delivery_fleet:', err);
+    return { kdsTicketCreated: false };
   }
 }
 
-async function loadFullOrderDetail(schema: string, orderId: string) {
+async function loadFullOrderDetail(schema: string, orderId: string, activePlugins?: string[]) {
   return withTenantDb(schema, null, async (client) => {
     const orderRes = await client.query(
       `SELECT o.*, 
@@ -129,88 +150,90 @@ async function loadFullOrderDetail(schema: string, orderId: string) {
     if ((orderRes.rowCount || 0) === 0) return null;
     const order = orderRes.rows[0];
 
-    const [itemsRes, paymentsRes, auditRes, movementsRes, settingsRes, dispatchRes, fiscalDocsRes, waybillsRes] = await Promise.all([
-      client.query(
-        `SELECT oi.*, oi.unit_price_primary as unit_price_usd, oi.total_price_primary as total_price_usd, p.sku, p.image_url
-         FROM order_items oi
-         LEFT JOIN products p ON p.id = oi.product_id
-         WHERE oi.order_id = $1
-         ORDER BY oi.created_at ASC`,
-        [orderId]
-      ),
-      client.query(
-        `SELECT py.*, sp.full_name AS verified_by_name
-         FROM payments py
-         LEFT JOIN staff_profiles sp ON sp.id = py.verified_by
-         WHERE py.order_id = $1
-         ORDER BY py.created_at DESC`,
-        [orderId]
-      ),
-      client.query(
-        `SELECT id, actor_name, actor_role, action, entity, entity_id, old_data, new_data, created_at
-         FROM audit_logs
-         WHERE entity = 'order' AND entity_id = $1
-         ORDER BY created_at DESC`,
-        [orderId]
-      ),
-      client.query(
-        `SELECT im.id, im.product_id, p.name AS product_name, im.quantity_change, im.previous_quantity, im.new_quantity, im.movement_type, im.notes, im.created_at
-         FROM inventory_movements im
-         LEFT JOIN products p ON p.id = im.product_id
-         WHERE im.reference_id = $1
-         ORDER BY im.created_at DESC`,
-        [order.order_number]
-      ),
-      client.query(
-        `SELECT primary_currency, secondary_currency, exchange_rate, business_name, address, phone, whatsapp_number
-         FROM settings WHERE key = 'general' LIMIT 1`
-      ),
-      client.query(
-        `SELECT r.*, d.full_name as driver_name, d.phone as driver_phone, d.license_plate as driver_plate, d.vehicle_type as driver_vehicle
-         FROM df_dispatch_routes r
-         LEFT JOIN df_drivers d ON d.id = r.driver_id
-         WHERE r.order_id = $1
-         ORDER BY r.created_at DESC
-         LIMIT 1`,
-        [orderId]
-      ).catch(() => ({ rows: [] })),
-      client.query(
-        `SELECT id, document_type, document_number, control_code, status, edi_status, total_primary, total_secondary, converted_to_invoice_id, issue_date
-         FROM commercial_documents
-         WHERE source_order_id = $1
-         ORDER BY created_at DESC`,
-        [orderId]
-      ).catch(() => ({ rows: [] })),
-      client.query(
-        `SELECT id, waybill_number, control_code, status, edi_status, driver_name, vehicle_plate, departure_at
-         FROM dispatch_waybills
-         WHERE order_id = $1
-         ORDER BY created_at DESC`,
-        [orderId]
-      ).catch(() => ({ rows: [] })),
-    ]);
+    const itemsRes = await client.query(
+      `SELECT oi.*, oi.unit_price_primary as unit_price_usd, oi.total_price_primary as total_price_usd, p.sku, p.image_url
+       FROM order_items oi
+       LEFT JOIN products p ON p.id = oi.product_id
+       WHERE oi.order_id = $1
+       ORDER BY oi.created_at ASC`,
+      [orderId]
+    );
+    const paymentsRes = await client.query(
+      `SELECT py.*, sp.full_name AS verified_by_name
+       FROM payments py
+       LEFT JOIN staff_profiles sp ON sp.id = py.verified_by
+       WHERE py.order_id = $1
+       ORDER BY py.created_at DESC`,
+      [orderId]
+    );
+    const auditRes = await client.query(
+      `SELECT id, actor_name, actor_role, action, entity, entity_id, old_data, new_data, created_at
+       FROM audit_logs
+       WHERE entity = 'order' AND entity_id = $1
+       ORDER BY created_at DESC`,
+      [orderId]
+    );
+    const movementsRes = await client.query(
+      `SELECT im.id, im.product_id, p.name AS product_name, im.quantity_change, im.previous_quantity, im.new_quantity, im.movement_type, im.notes, im.created_at
+       FROM inventory_movements im
+       LEFT JOIN products p ON p.id = im.product_id
+       WHERE im.reference_id = $1
+       ORDER BY im.created_at DESC`,
+      [order.order_number]
+    );
+    const settingsRes = await client.query(
+      `SELECT primary_currency, secondary_currency, exchange_rate, business_name, address, phone, whatsapp_number,
+              NULLIF(trim(COALESCE(value->>'fiscal_rif', '')), '') AS tax_id
+       FROM settings WHERE key = 'general' LIMIT 1`
+    );
+
+    const hasDeliveryFleet = !activePlugins || activePlugins.includes('delivery_fleet');
+    const dispatchRes = hasDeliveryFleet
+      ? await queryOptionalWithSavepoint(
+          client,
+          'sp_order_dispatch',
+          `SELECT r.*, d.full_name as driver_name, d.phone as driver_phone, d.license_plate as driver_plate, d.vehicle_type as driver_vehicle
+           FROM df_dispatch_routes r
+           LEFT JOIN df_drivers d ON d.id = r.driver_id
+           WHERE r.order_id = $1
+           ORDER BY r.created_at DESC
+           LIMIT 1`,
+          [orderId]
+        )
+      : null;
+
+    const fiscalDocsRes = await queryOptionalWithSavepoint(
+      client,
+      'sp_order_fiscal_docs',
+      `SELECT id, document_type, document_number, control_code, status, edi_status, total_primary, total_secondary, converted_to_invoice_id, issue_date
+       FROM commercial_documents
+       WHERE source_order_id = $1
+       ORDER BY created_at DESC`,
+      [orderId]
+    );
+
+    const waybillsRes = await queryOptionalWithSavepoint(
+      client,
+      'sp_order_waybills',
+      `SELECT id, waybill_number, control_code, status, edi_status, driver_name, vehicle_plate, departure_at
+       FROM dispatch_waybills
+       WHERE order_id = $1
+       ORDER BY created_at DESC`,
+      [orderId]
+    );
 
     const settings = settingsRes.rows[0] || null;
-    const storeRate = parseFloat(settings?.exchange_rate || '0');
-    const appliedRate = parseFloat(order.exchange_rate_applied || '0');
-    const effectiveRate = appliedRate > 1.01 ? appliedRate : (storeRate > 1.01 ? storeRate : null);
-
-    if (effectiveRate && (!order.exchange_rate_applied || parseFloat(order.exchange_rate_applied) <= 1.01)) {
-      order.exchange_rate_applied = effectiveRate.toString();
-    }
-    if (effectiveRate && (!order.total_secondary || parseFloat(order.total_secondary) <= 0)) {
-      order.total_secondary = (parseFloat(order.total_primary) * effectiveRate).toFixed(2);
-    }
+    const preservedOrder = preserveHistoricalOrderAmounts(order);
 
     return {
-      order,
+      order: preservedOrder,
       items: itemsRes.rows,
       payments: paymentsRes.rows,
       audit_logs: auditRes.rows,
       inventory_movements: movementsRes.rows,
-      dispatch: dispatchRes.rows[0] || null,
-      fiscal_documents: fiscalDocsRes.rows || [],
-      waybills: waybillsRes.rows || [],
+      dispatch: dispatchRes?.rows[0] || null,
+      fiscal_documents: fiscalDocsRes?.rows || [],
+      waybills: waybillsRes?.rows || [],
       settings,
     };
   });
@@ -224,15 +247,13 @@ export async function GET(
     const { slug, id } = await params;
     assertValidUuid(id, 'ID de pedido');
     const ctx = await requireTenantStaffApi(slug, 'orders');
-    const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
+    const scope = await resolveAccessibleStoreScope(ctx);
 
-    const detail = await loadFullOrderDetail(ctx.tenant.db_schema_name, id);
+    const detail = await loadFullOrderDetail(ctx.tenant.db_schema_name, id, ctx.activePlugins);
     if (!detail) {
       return NextResponse.json({ error: 'Pedido no encontrado' }, { status: 404 });
     }
-    if (scopedStoreId && detail.order?.store_id !== scopedStoreId) {
-      return NextResponse.json({ error: 'No autorizado para consultar pedidos de otra sucursal' }, { status: 403 });
-    }
+    assertStoreInScope(scope, detail.order.store_id, 'pedido');
 
     return NextResponse.json(detail);
   } catch (error) {
@@ -253,7 +274,7 @@ export async function PATCH(
     assertValidUuid(id, 'ID de pedido');
     const ctx = await requireTenantStaffApi(slug, 'orders');
     const { tenant, staff } = ctx;
-    const scopedStoreId = await resolveOperationalStoreId(ctx, null, { allowConsolidatedForManagers: true });
+    const scope = await resolveAccessibleStoreScope(ctx);
     const body = await request.json();
     const parsed = patchOrderSchema.safeParse(body);
 
@@ -269,6 +290,8 @@ export async function PATCH(
 
     let resultingOrderStatus: string | null = null;
     let orderDeliveryType: string | null = null;
+    let orderStoreId: string | null = null;
+    let kdsTicketCreated = false;
 
     await withTenantDb(tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       const orderRes = await client.query(
@@ -276,103 +299,32 @@ export async function PATCH(
         [id]
       );
       if ((orderRes.rowCount || 0) === 0) {
-        throw new Error('Pedido no encontrado');
+        throw new TenantAuthError('Pedido no encontrado', 404);
       }
       const order = orderRes.rows[0];
-      if (scopedStoreId && order.store_id !== scopedStoreId) {
-        throw new TenantAuthError('No autorizado para modificar pedidos de otra sucursal', 403);
-      }
+      assertStoreInScope(scope, order.store_id, 'pedido');
       orderDeliveryType = order.delivery_type || null;
+      orderStoreId = order.store_id || null;
 
       if (payload.action === 'UPDATE_STATUS') {
+        const transition = canTransitionOrderStatus(
+          { role: staff.role, customPermissions: staff.custom_permissions, isSuperAdmin: ctx.isSuperAdmin },
+          order.status,
+          payload.status
+        );
+        if (!transition.allowed) {
+          throw new TenantAuthError(transition.reason, transition.statusCode);
+        }
         if (payload.status === 'CANCELLED' && order.status !== 'CANCELLED') {
-          const activeFiscalDocs = await client.query(
-            `SELECT id FROM commercial_documents
-             WHERE source_order_id = $1 AND status = 'ISSUED'
-             ORDER BY (document_type IN ('CREDIT_NOTE', 'DEBIT_NOTE', 'INVOICE')) DESC, created_at DESC`,
-            [id]
-          ).catch(() => ({ rows: [] as Array<{ id: string }> }));
-
-          for (const fd of activeFiscalDocs.rows) {
-            try {
-              await client.query(`SELECT platform.rpc_core_void_document($1, $2, $3, $4)`, [
-                tenant.db_schema_name,
-                fd.id,
-                payload.note || `Cancelación de pedido #${order.order_number}`,
-                staffUuid,
-              ]);
-            } catch (voidErr) {
-              throw new TenantAuthError(
-                voidErr instanceof Error
-                  ? voidErr.message
-                  : 'Este pedido posee documentos fiscales cerrados; emita una Nota de Crédito en Facturación.',
-                409
-              );
-            }
-          }
-
-          // F-02: Reingresar inventario neto descontado una sola vez (Products -> Variants -> Inventory)
-          const netOutRes = await client.query(
-            `SELECT im.store_id, im.product_id, im.variant_id, SUM(im.quantity_change) AS net_change
-             FROM inventory_movements im
-             JOIN products p ON p.id = im.product_id
-             WHERE im.reference_id = $1 AND p.track_inventory = true
-             GROUP BY im.store_id, im.product_id, im.variant_id
-             HAVING SUM(im.quantity_change) < -0.0005
-             ORDER BY im.product_id ASC, im.variant_id ASC NULLS FIRST`,
-            [order.order_number]
-          );
-
-          if ((netOutRes.rowCount || 0) > 0) {
-            const pIds = Array.from(new Set(netOutRes.rows.map((r) => r.product_id))).sort();
-            await client.query(`SELECT id FROM products WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`, [pIds]);
-            const vIds = Array.from(new Set(netOutRes.rows.map((r) => r.variant_id).filter(Boolean))).sort();
-            if (vIds.length > 0) {
-              await client.query(`SELECT id FROM product_variants WHERE id = ANY($1::uuid[]) ORDER BY id ASC FOR UPDATE`, [vIds]);
-            }
-
-            for (const row of netOutRes.rows) {
-              const qtyReturn = Math.abs(Number(row.net_change));
-              const invRes = await client.query(
-                `SELECT id, quantity FROM inventory
-                 WHERE store_id = $1 AND product_id = $2 AND variant_id IS NOT DISTINCT FROM $3
-                 FOR UPDATE`,
-                [row.store_id, row.product_id, row.variant_id || null]
-              );
-              if ((invRes.rowCount || 0) > 0) {
-                const prevQty = Number(invRes.rows[0].quantity);
-                const newQty = Number((prevQty + qtyReturn).toFixed(3));
-                await client.query(`UPDATE inventory SET quantity = $1, updated_at = now() WHERE id = $2`, [
-                  newQty,
-                  invRes.rows[0].id,
-                ]);
-                await client.query(
-                  `INSERT INTO inventory_movements (
-                     store_id, product_id, variant_id, quantity_change, previous_quantity,
-                     new_quantity, movement_type, reference_id, notes, created_by
-                   ) VALUES ($1, $2, $3, $4, $5, $6, 'RETURN_IN', $7, $8, $9)`,
-                  [
-                    row.store_id,
-                    row.product_id,
-                    row.variant_id || null,
-                    qtyReturn,
-                    prevQty,
-                    newQty,
-                    order.order_number,
-                    payload.note || `Reverso automático por cancelación de orden #${order.order_number}`,
-                    staffUuid,
-                  ]
-                );
-              }
-            }
-          }
-
-          if (ctx.activePlugins.includes('inventory_batches')) {
-            await client.query(
-              `SELECT platform.rpc_ib_reverse_order_batches($1, $2::uuid, NULL, NULL, 'AVAILABLE', $3::uuid, $4, 'CANCELLED')`,
-              [tenant.db_schema_name, id, staffUuid, payload.note || `Cancelación de orden #${order.order_number}`]
-            );
-          }
+          await cancelOrderInventoryAndDocsInTx(client, {
+            schemaName: tenant.db_schema_name,
+            orderId: id,
+            orderNumber: order.order_number,
+            staffId: staffUuid,
+            note: payload.note || null,
+            voidDocuments: true,
+            reverseBatches: ctx.activePlugins.includes('inventory_batches'),
+          });
         }
 
         resultingOrderStatus = payload.status;
@@ -382,20 +334,26 @@ export async function PATCH(
         );
 
         // Sincronización automática de ruta de delivery si existe
-        if (payload.status === 'EN_ROUTE') {
-          await client.query(
-            `UPDATE df_dispatch_routes 
-             SET status = 'EN_ROUTE', en_route_at = COALESCE(en_route_at, now()), updated_at = now() 
-             WHERE order_id = $1`,
-            [id]
-          ).catch(() => {});
-        } else if (payload.status === 'DELIVERED') {
-          await client.query(
-            `UPDATE df_dispatch_routes 
-             SET status = 'COMPLETED', completed_at = COALESCE(completed_at, now()), updated_at = now() 
-             WHERE order_id = $1`,
-            [id]
-          ).catch(() => {});
+        if (ctx.activePlugins.includes('delivery_fleet')) {
+          if (payload.status === 'EN_ROUTE') {
+            await queryOptionalWithSavepoint(
+              client,
+              'sp_sync_df_route_en_route',
+              `UPDATE df_dispatch_routes
+               SET status = 'EN_ROUTE', en_route_at = COALESCE(en_route_at, now()), updated_at = now()
+               WHERE order_id = $1`,
+              [id]
+            );
+          } else if (payload.status === 'DELIVERED') {
+            await queryOptionalWithSavepoint(
+              client,
+              'sp_sync_df_route_delivered',
+              `UPDATE df_dispatch_routes
+               SET status = 'COMPLETED', completed_at = COALESCE(completed_at, now()), updated_at = now()
+               WHERE order_id = $1`,
+              [id]
+            );
+          }
         }
 
         await writeTenantAuditLog(client, {
@@ -410,13 +368,23 @@ export async function PATCH(
         });
       } else if (payload.action === 'VERIFY_PAYMENT' || payload.action === 'REJECT_PAYMENT') {
         const canVerifyPayment =
-          hasPermission(staff.role, 'finance', staff.custom_permissions) ||
-          staff.role === 'CASHIER';
+          isFinanceOrAdmin({
+            role: staff.role,
+            customPermissions: staff.custom_permissions,
+            isSuperAdmin: ctx.isSuperAdmin,
+          }) ||
+          (staff.role === 'CASHIER' && hasPermission(staff.role, 'pos', staff.custom_permissions));
         if (!canVerifyPayment) {
           throw new TenantAuthError(
             'Solo Caja, Gerencia o Propietario puede aprobar o rechazar comprobantes de pago.',
             403
           );
+        }
+        if (order.status === 'CANCELLED') {
+          throw new TenantAuthError('No se pueden verificar ni rechazar pagos de un pedido anulado.', 400);
+        }
+        if (payload.action === 'REJECT_PAYMENT' && order.status === 'DELIVERED') {
+          throw new TenantAuthError('No se puede rechazar el pago de un pedido ya entregado.', 400);
         }
         const payRes = payload.payment_id
           ? await client.query(`SELECT * FROM payments WHERE id = $1 AND order_id = $2 FOR UPDATE`, [
@@ -429,7 +397,7 @@ export async function PATCH(
             );
 
         if ((payRes.rowCount || 0) === 0) {
-          throw new Error('No hay registro de pago asociado a este pedido');
+          throw new TenantAuthError('No hay registro de pago asociado a este pedido', 404);
         }
         const payment = payRes.rows[0];
 
@@ -510,6 +478,15 @@ export async function PATCH(
           });
         }
       } else if (payload.action === 'ATTACH_PAYMENT_PROOF') {
+        if (!canAttachPaymentProof({ role: staff.role, customPermissions: staff.custom_permissions, isSuperAdmin: ctx.isSuperAdmin })) {
+          throw new TenantAuthError('Tu rol no está autorizado para adjuntar o modificar comprobantes de pago.', 403);
+        }
+        if (order.status === 'CANCELLED') {
+          throw new TenantAuthError('No se pueden adjuntar comprobantes a un pedido anulado.', 400);
+        }
+        if (payload.proof_image_url && !isValidTenantProofUrl(payload.proof_image_url, slug)) {
+          throw new TenantAuthError('Ruta de comprobante inválida para este comercio.', 400);
+        }
         // Si adjunta comprobante con hash SHA-256, validar en el muro antifraude global
         if (payload.proof_file_hash && payload.proof_file_hash.trim().length > 0) {
           const refToCheck = payload.reference_number?.trim() || order.order_number;
@@ -525,7 +502,10 @@ export async function PATCH(
           );
           const fraud = fraudRes.rows[0]?.res;
           if (fraud?.is_fraud) {
-            throw new Error(fraud.message || `Comprobante rechazado: ${fraud.reason}`);
+            throw new TenantAuthError(
+              fraud.message || `Comprobante rechazado: ${fraud.reason}`,
+              400
+            );
           }
         }
 
@@ -541,6 +521,9 @@ export async function PATCH(
 
         if ((payRes.rowCount || 0) > 0) {
           const existingPay = payRes.rows[0];
+          if (existingPay.status === 'VERIFIED') {
+            throw new TenantAuthError('Un pago ya verificado no puede sobrescribirse.', 400);
+          }
           await client.query(
             `UPDATE payments
              SET method = COALESCE($1, method),
@@ -613,6 +596,12 @@ export async function PATCH(
           });
         }
       } else if (payload.action === 'ASSIGN_DRIVER') {
+        if (!canAssignDriver({ role: staff.role, customPermissions: staff.custom_permissions, isSuperAdmin: ctx.isSuperAdmin })) {
+          throw new TenantAuthError('Tu rol no está autorizado para asignar repartidores.', 403);
+        }
+        if (order.status === 'CANCELLED' || order.status === 'DELIVERED') {
+          throw new TenantAuthError('No se puede asignar repartidor a un pedido anulado o ya entregado.', 400);
+        }
         const dRes = await client.query(
           `SELECT id FROM df_dispatch_routes WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1`,
           [id]
@@ -627,7 +616,7 @@ export async function PATCH(
         }
 
         if (!dispatchId) {
-          throw new Error('No se pudo inicializar la ruta de despacho para este pedido');
+          throw new TenantAuthError('No se pudo inicializar la ruta de despacho para este pedido', 400);
         }
 
         await client.query(
@@ -691,16 +680,38 @@ export async function PATCH(
           console.warn('Web order auto fiscal doc warning:', autoErr instanceof Error ? autoErr.message : autoErr);
         }
       }
+
+      if (resultingOrderStatus && ['CONFIRMED', 'PREPARING'].includes(resultingOrderStatus)) {
+        const syncRes = await syncPluginsOnOrderProgression(
+          client,
+          ctx.activePlugins,
+          tenant.db_schema_name,
+          id,
+          resultingOrderStatus,
+          orderDeliveryType || undefined
+        );
+        kdsTicketCreated = syncRes.kdsTicketCreated;
+      }
     });
 
-    if (resultingOrderStatus && ['CONFIRMED', 'PREPARING'].includes(resultingOrderStatus)) {
-      await syncPluginsOnOrderProgression(
-        tenant.id,
-        tenant.db_schema_name,
-        id,
-        resultingOrderStatus,
-        orderDeliveryType || undefined
-      );
+    if (kdsTicketCreated) {
+      scheduleTenantKdsBroadcast(slug, {
+        type: 'TICKET_CREATED',
+        orderId: id,
+        storeId: orderStoreId,
+        status: resultingOrderStatus || undefined,
+      });
+    } else if (resultingOrderStatus === 'CANCELLED' && ctx.activePlugins.includes('food_service')) {
+      scheduleTenantKdsBroadcast(slug, {
+        type: 'TICKET_VOIDED',
+        orderId: id,
+        storeId: orderStoreId,
+        status: 'VOIDED',
+      });
+    }
+
+    if (resultingOrderStatus === 'CANCELLED') {
+      invalidateTenantCache(slug, 'overlay', 'immediate', orderStoreId);
     }
 
     try {
@@ -711,9 +722,9 @@ export async function PATCH(
       // ignore revalidate outside request context
     }
 
-    const updatedDetail = await loadFullOrderDetail(tenant.db_schema_name, id);
+    const updatedDetail = await loadFullOrderDetail(tenant.db_schema_name, id, ctx.activePlugins);
     if (updatedDetail?.order) {
-      await broadcastTenantOrderEvent(slug, {
+      scheduleTenantOrderBroadcast(slug, {
         type: 'ORDER_UPDATED',
         orderId: id,
         orderNumber: String(updatedDetail.order.order_number || ''),
@@ -726,13 +737,9 @@ export async function PATCH(
     }
     return NextResponse.json({ success: true, ...updatedDetail });
   } catch (error: unknown) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.statusCode });
-    }
-    console.error('Error updating order:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error al actualizar el pedido' },
-      { status: 400 }
-    );
+    return safeApiErrorResponse(error, 'Error al actualizar el pedido', {
+      defaultStatus: 400,
+      logLabel: '[orders/id PATCH]',
+    });
   }
 }

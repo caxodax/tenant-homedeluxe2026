@@ -43,7 +43,7 @@ export function CategorySelectionModal({
       containerClassName="p-0 sm:p-4 items-end sm:items-center"
     >
       {/* Contenedor Modal / Bottom Sheet */}
-      <div className="relative w-full max-w-md bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden z-10 flex flex-col max-h-[85vh] animate-in slide-in-from-bottom duration-200">
+      <div className="relative w-full max-w-md bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden z-10 flex flex-col max-h-[85dvh] animate-in slide-in-from-bottom duration-200">
         
         {/* Cabecera del Selector */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-stone-100 dark:border-zinc-800/80">
@@ -54,7 +54,8 @@ export function CategorySelectionModal({
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-full bg-stone-100 dark:bg-zinc-800 text-stone-500 hover:text-stone-900 dark:hover:text-white flex items-center justify-center transition cursor-pointer"
+            aria-label="Cerrar selector de categoría"
+            className="min-w-11 min-h-11 sm:min-w-8 sm:min-h-8 sm:w-8 sm:h-8 rounded-full bg-stone-100 dark:bg-zinc-800 text-stone-500 hover:text-stone-900 dark:hover:text-white flex items-center justify-center transition cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>

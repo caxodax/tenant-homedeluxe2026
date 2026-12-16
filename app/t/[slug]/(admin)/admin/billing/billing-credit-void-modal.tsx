@@ -1,22 +1,25 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { ModalPortal } from '@/components/ui/modal-portal';
+import { formatIsoDateInTimeZone } from '@/lib/reports/date-range';
 
 interface Props {
   slug: string;
   document: Record<string, unknown>;
   initialMode: 'VOID' | 'CREDIT_NOTE' | 'DEBIT_NOTE';
+  timeZone?: string | null;
   onClose: () => void;
   onDone: (result: { updatedOriginId?: string; newDocument?: Record<string, unknown>; voidedDoc?: Record<string, unknown> }) => void;
 }
 
-const INPUT_CLS = 'w-full h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/30';
+const INPUT_CLS = 'w-full min-h-11 sm:min-h-0 sm:h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-base sm:text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/30';
 
-export function BillingCreditVoidModal({ slug, document, initialMode, onClose, onDone }: Props) {
-  const isToday = String(document.issue_date || '').slice(0, 10) === new Date().toISOString().slice(0, 10);
+export function BillingCreditVoidModal({ slug, document, initialMode, timeZone, onClose, onDone }: Props) {
+  const uid = useId();
+  const isToday = String(document.issue_date || '').slice(0, 10) === formatIsoDateInTimeZone(new Date(), timeZone);
   const canVoidDirectly =
     document.edi_status !== 'ACCEPTED' &&
     !document.converted_to_invoice_id &&
@@ -37,7 +40,7 @@ export function BillingCreditVoidModal({ slug, document, initialMode, onClose, o
   useEffect(() => {
     if (mode !== 'CREDIT_NOTE') return;
     fetch(`/api/tenant/${slug}/fiscal/documents?id=${document.id}`)
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
       .then((d) => {
         if (d.success && Array.isArray(d.lines)) {
           setOrigLines(d.lines);
@@ -45,6 +48,9 @@ export function BillingCreditVoidModal({ slug, document, initialMode, onClose, o
           for (const l of d.lines) init[String(l.id)] = Math.max(0, Number(l.quantity) - Number(l.quantity_credited || 0));
           setCreditQtys(init);
         }
+      })
+      .catch(() => {
+        toast.error('No se pudieron cargar las líneas del documento');
       });
   }, [slug, document.id, mode]);
 
@@ -97,27 +103,34 @@ export function BillingCreditVoidModal({ slug, document, initialMode, onClose, o
     }
   }
 
+  const isFormDirty = Boolean(reason.trim() || debitAmount.trim());
+
   return (
-    <ModalPortal isOpen={true}>
-      <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
-        <form onSubmit={handleSubmit} className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 rounded-3xl shadow-2xl w-full max-w-xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+    <ModalPortal
+      isOpen={true}
+      onClose={() => !busy && onClose()}
+      closeOnBackdropClick={!busy}
+      closeOnEscape={!busy}
+      isDirty={isFormDirty && !busy}
+    >
+        <form onSubmit={handleSubmit} className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 rounded-3xl shadow-2xl w-full max-w-xl p-4 sm:p-6 space-y-4 max-h-[90dvh] overflow-y-auto">
           <div className="flex items-center justify-between border-b border-stone-100 dark:border-zinc-800 pb-3">
             <h2 className="text-base font-black text-stone-950 dark:text-white">Ajuste / Anulación · {String(document.document_number)}</h2>
-            <button type="button" onClick={onClose} className="p-1.5 rounded-lg text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"><X className="w-4 h-4" /></button>
+            <button type="button" onClick={onClose} aria-label="Cerrar ajuste fiscal" className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-1.5 rounded-lg text-stone-500 hover:bg-stone-100 dark:hover:bg-zinc-800 cursor-pointer"><X className="w-4 h-4" /></button>
           </div>
 
           <div className="flex flex-wrap gap-2">
             {canVoidDirectly && (
-              <button type="button" onClick={() => setMode('VOID')} className={`h-8 px-3 rounded-xl border text-xs font-bold cursor-pointer ${mode === 'VOID' ? 'bg-rose-600 border-rose-600 text-white' : 'border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-300'}`}>
+              <button type="button" onClick={() => setMode('VOID')} className={`min-h-11 sm:min-h-0 sm:h-8 px-3 rounded-xl border text-xs font-bold cursor-pointer ${mode === 'VOID' ? 'bg-rose-600 border-rose-600 text-white' : 'border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-300'}`}>
                 Anular Directo
               </button>
             )}
             {document.document_type !== 'DELIVERY_NOTE' && (
               <>
-                <button type="button" onClick={() => setMode('CREDIT_NOTE')} className={`h-8 px-3 rounded-xl border text-xs font-bold cursor-pointer ${mode === 'CREDIT_NOTE' ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-300'}`}>
+                <button type="button" onClick={() => setMode('CREDIT_NOTE')} className={`min-h-11 sm:min-h-0 sm:h-8 px-3 rounded-xl border text-xs font-bold cursor-pointer ${mode === 'CREDIT_NOTE' ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-300'}`}>
                   Nota de Crédito
                 </button>
-                <button type="button" onClick={() => setMode('DEBIT_NOTE')} className={`h-8 px-3 rounded-xl border text-xs font-bold cursor-pointer ${mode === 'DEBIT_NOTE' ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-300'}`}>
+                <button type="button" onClick={() => setMode('DEBIT_NOTE')} className={`min-h-11 sm:min-h-0 sm:h-8 px-3 rounded-xl border text-xs font-bold cursor-pointer ${mode === 'DEBIT_NOTE' ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-stone-200 dark:border-zinc-700 text-stone-700 dark:text-zinc-300'}`}>
                   Nota de Débito
                 </button>
               </>
@@ -134,21 +147,21 @@ export function BillingCreditVoidModal({ slug, document, initialMode, onClose, o
           {mode === 'CREDIT_NOTE' && (
             <div className="space-y-3 border-t border-stone-100 dark:border-zinc-800 pt-3">
               <div>
-                <label className="text-xs font-bold text-stone-700 dark:text-zinc-300">Reingreso Físico al Inventario (Kardex 3D)</label>
-                <select className={`${INPUT_CLS} mt-1`} value={restockMode} onChange={(e) => setRestockMode(e.target.value as 'NONE' | 'AVAILABLE' | 'QUARANTINE')}>
-                  <option value="AVAILABLE">Reingresar a Stock Vendible (RETURN_IN)</option>
-                  <option value="QUARANTINE">Enviar a Cuarentena por Daño (quarantine_quantity)</option>
-                  <option value="NONE">Solo Ajuste Financiero / Sin Movimiento Físico</option>
+                <label htmlFor={`${uid}-restockMode`} className="text-xs font-bold text-stone-700 dark:text-zinc-300">Reingreso Físico al Inventario</label>
+                <select id={`${uid}-restockMode`} className={`${INPUT_CLS} mt-1`} value={restockMode} onChange={(e) => setRestockMode(e.target.value as 'NONE' | 'AVAILABLE' | 'QUARANTINE')}>
+                  <option value="AVAILABLE">Reingresar a stock disponible para venta</option>
+                  <option value="QUARANTINE">Enviar a cuarentena por producto dañado</option>
+                  <option value="NONE">Solo ajuste financiero (sin movimiento de stock)</option>
                 </select>
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-stone-700 dark:text-zinc-300">Líneas a Acreditar</label>
+                <span className="text-xs font-bold text-stone-700 dark:text-zinc-300 block">Líneas a Acreditar</span>
                 {origLines.map((l) => {
                   const max = Math.max(0, Number(l.quantity) - Number(l.quantity_credited || 0));
                   return (
-                    <div key={String(l.id)} className="flex items-center justify-between gap-2 text-xs border-b border-stone-100 dark:border-zinc-800 py-1.5">
-                      <span className="flex-1">{String(l.description)} (Disp: {max})</span>
-                      <input type="number" step="0.001" min="0" max={max} className="w-24 h-8 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-2 font-mono text-xs" value={creditQtys[String(l.id)] ?? 0} onChange={(e) => setCreditQtys({ ...creditQtys, [String(l.id)]: Number(e.target.value) })} />
+                    <div key={String(l.id)} className="flex flex-wrap items-center justify-between gap-2 text-xs border-b border-stone-100 dark:border-zinc-800 py-1.5">
+                      <span className="flex-1 min-w-0">{String(l.description)} (Disp: {max})</span>
+                      <input aria-label={`Cantidad a acreditar para ${String(l.description)}`} type="number" inputMode="decimal" step="0.001" min="0" max={max} className="w-24 min-h-11 sm:min-h-0 sm:h-8 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-2 font-mono text-base sm:text-xs" value={creditQtys[String(l.id)] ?? 0} onChange={(e) => setCreditQtys({ ...creditQtys, [String(l.id)]: Number(e.target.value) })} />
                     </div>
                   );
                 })}
@@ -157,35 +170,34 @@ export function BillingCreditVoidModal({ slug, document, initialMode, onClose, o
           )}
 
           {mode === 'DEBIT_NOTE' && (
-            <div className="grid grid-cols-3 gap-2 border-t border-stone-100 dark:border-zinc-800 pt-3">
-              <div className="col-span-3">
-                <label className="text-xs font-bold text-stone-700 dark:text-zinc-300">Concepto de Cargo</label>
-                <input className={`${INPUT_CLS} mt-1`} value={debitDesc} onChange={(e) => setDebitDesc(e.target.value)} required />
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 border-t border-stone-100 dark:border-zinc-800 pt-3">
+              <div className="sm:col-span-3">
+                <label htmlFor={`${uid}-debitDesc`} className="text-xs font-bold text-stone-700 dark:text-zinc-300">Concepto de Cargo</label>
+                <input id={`${uid}-debitDesc`} className={`${INPUT_CLS} mt-1`} value={debitDesc} onChange={(e) => setDebitDesc(e.target.value)} required />
               </div>
-              <div className="col-span-2">
-                <label className="text-xs font-bold text-stone-700 dark:text-zinc-300">Monto Base ({String(document.currency)})</label>
-                <input type="number" step="0.01" min="0.01" className={`${INPUT_CLS} mt-1 font-mono`} value={debitAmount} onChange={(e) => setDebitAmount(e.target.value)} required />
+              <div className="sm:col-span-2">
+                <label htmlFor={`${uid}-debitAmount`} className="text-xs font-bold text-stone-700 dark:text-zinc-300">Monto Base ({String(document.currency)})</label>
+                <input id={`${uid}-debitAmount`} type="number" inputMode="decimal" step="0.01" min="0.01" className={`${INPUT_CLS} mt-1 font-mono`} value={debitAmount} onChange={(e) => setDebitAmount(e.target.value)} required />
               </div>
               <div>
-                <label className="text-xs font-bold text-stone-700 dark:text-zinc-300">% Impuesto</label>
-                <input type="number" step="0.01" min="0" className={`${INPUT_CLS} mt-1 font-mono`} value={debitTaxPct} onChange={(e) => setDebitTaxPct(e.target.value)} />
+                <label htmlFor={`${uid}-debitTaxPct`} className="text-xs font-bold text-stone-700 dark:text-zinc-300">% Impuesto</label>
+                <input id={`${uid}-debitTaxPct`} type="number" inputMode="decimal" step="0.01" min="0" className={`${INPUT_CLS} mt-1 font-mono`} value={debitTaxPct} onChange={(e) => setDebitTaxPct(e.target.value)} />
               </div>
             </div>
           )}
 
           <div>
-            <label className="text-xs font-bold text-stone-700 dark:text-zinc-300">Motivo Legal / Observación</label>
-            <input className={`${INPUT_CLS} mt-1`} value={reason} onChange={(e) => setReason(e.target.value)} required minLength={3} placeholder="Ej. Devolución mercancía / Error de emisión..." />
+            <label htmlFor={`${uid}-reason`} className="text-xs font-bold text-stone-700 dark:text-zinc-300">Motivo Legal / Observación</label>
+            <input id={`${uid}-reason`} className={`${INPUT_CLS} mt-1`} value={reason} onChange={(e) => setReason(e.target.value)} required minLength={3} placeholder="Ej. Devolución mercancía / Error de emisión..." />
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-stone-100 dark:border-zinc-800">
-            <button type="button" onClick={onClose} className="h-9 px-3.5 rounded-xl border border-stone-300 dark:border-zinc-700 text-xs font-bold cursor-pointer">Cancelar</button>
-            <button type="submit" disabled={busy} className={`h-9 px-4 rounded-xl text-white text-xs font-bold cursor-pointer disabled:opacity-50 ${mode === 'VOID' ? 'bg-rose-600 hover:bg-rose-500' : 'bg-emerald-600 hover:bg-emerald-500'}`}>
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2 border-t border-stone-100 dark:border-zinc-800">
+            <button type="button" onClick={onClose} className="min-h-11 sm:min-h-0 sm:h-9 px-3.5 rounded-xl border border-stone-300 dark:border-zinc-700 text-xs font-bold cursor-pointer">Cancelar</button>
+            <button type="submit" disabled={busy} className={`min-h-11 sm:min-h-0 sm:h-9 px-4 rounded-xl text-white text-xs font-bold cursor-pointer disabled:opacity-50 ${mode === 'VOID' ? 'bg-rose-600 hover:bg-rose-500' : 'bg-emerald-600 hover:bg-emerald-500'}`}>
               {busy ? 'Procesando...' : mode === 'VOID' ? 'Confirmar Anulación' : mode === 'CREDIT_NOTE' ? 'Emitir Nota de Crédito' : 'Emitir Nota de Débito'}
             </button>
           </div>
         </form>
-      </div>
     </ModalPortal>
   );
 }

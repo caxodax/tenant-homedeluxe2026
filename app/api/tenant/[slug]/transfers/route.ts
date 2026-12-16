@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
+import { extractIdempotencyKey } from '@/lib/idempotency';
+import { invalidateTenantCache } from '@/lib/tenant';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import {
   getStaffAllowedStoreIds,
   isGlobalStoreAccess,
@@ -19,6 +22,7 @@ const createTransferSchema = z.object({
   initial_status: z.enum(['REQUESTED', 'DRAFT']).optional().default('DRAFT'),
   origin_type: z.enum(['MANUAL', 'AUTO_RESUPPLY', 'BACKORDER']).optional().default('MANUAL'),
   auto_dispatch: z.boolean().optional().default(false),
+  idempotency_key: z.string().trim().uuid().optional().nullable(),
   items: z
     .array(
       z.object({
@@ -76,9 +80,19 @@ export async function GET(
       if (!UUID_REGEX.test(originStoreId)) {
         return NextResponse.json({ error: 'origin_store_id inválido' }, { status: 400 });
       }
+      const scope = await resolveAccessibleStoreScope(ctx, null, { allowConsolidated: true });
       const q = searchParams.get('q')?.trim() || '';
 
       const products = await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
+        if (scope.storeIds !== null && !scope.storeIds.includes(originStoreId)) {
+          const resupplyChk = await client.query(
+            `SELECT 1 FROM stores WHERE id = ANY($1::uuid[]) AND resupply_from_store_id = $2 AND is_active = true LIMIT 1`,
+            [scope.storeIds, originStoreId]
+          );
+          if ((resupplyChk.rowCount || 0) === 0) {
+            throw new TenantAuthError('No autorizado para consultar stock de una sucursal fuera de tu alcance.', 403);
+          }
+        }
         const stCheck = await client.query(
           `SELECT id FROM stores WHERE id = $1 AND is_active = true LIMIT 1`,
           [originStoreId]
@@ -91,7 +105,7 @@ export async function GET(
         let searchFilter = '';
         if (q) {
           paramsList.push(`%${q}%`);
-          searchFilter = `AND (p.name ILIKE $2 OR COALESCE(p.sku, '') ILIKE $2)`;
+          searchFilter = `AND (p.name ILIKE $2 OR p.sku ILIKE $2)`;
         }
 
         const res = await client.query(
@@ -142,67 +156,93 @@ export async function GET(
     });
     const allowedIds = getStaffAllowedStoreIds(ctx);
     const isGlobal = isGlobalStoreAccess(ctx, allowedIds);
+    const hasExplicitPaging = searchParams.get('page') !== null || searchParams.get('limit') !== null;
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
+    const limit = Math.min(
+      100,
+      Math.max(1, parseInt(searchParams.get('limit') || (hasExplicitPaging ? '25' : '60'), 10) || 60)
+    );
+    const offset = (page - 1) * limit;
 
     const data = await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
       const storeWhere = scope.storeIds !== null
         ? `WHERE (st.origin_store_id = ANY($1::uuid[]) OR st.destination_store_id = ANY($1::uuid[]))`
         : '';
-      const transferParams = scope.storeIds !== null ? [scope.storeIds] : [];
+      const baseParams = scope.storeIds !== null ? [scope.storeIds] : [];
+      const limitIdx = baseParams.length + 1;
+      const offsetIdx = baseParams.length + 2;
 
-      const [storesRes, transfersRes] = await Promise.all([
-        client.query(
-          `SELECT id, name, code, store_type, resupply_from_store_id, is_default
-           FROM stores
-           WHERE is_active = true
-           ORDER BY is_default DESC, name ASC`
-        ),
-        client.query(
-          `WITH target_transfers AS (
-             SELECT st.*
-             FROM stock_transfers st
-             ${storeWhere}
-             ORDER BY st.created_at DESC
-             LIMIT 60
-           ),
-           items_agg AS (
-             SELECT sti.transfer_id,
-                    jsonb_agg(jsonb_build_object(
-                      'id', sti.id,
-                      'product_id', sti.product_id,
-                      'product_name', p.name,
-                      'sku', p.sku,
-                      'variant_id', sti.variant_id,
-                      'variant_name', pv.name,
-                      'quantity_requested', sti.quantity_requested,
-                      'quantity_dispatched', sti.quantity_dispatched,
-                      'quantity_received', sti.quantity_received,
-                      'unit_cost_primary', sti.unit_cost_primary,
-                      'discrepancy_resolution', sti.discrepancy_resolution,
-                      'discrepancy_reason', sti.discrepancy_reason
-                    ) ORDER BY p.name ASC, pv.name ASC NULLS FIRST) AS items
-             FROM target_transfers tt
-             JOIN stock_transfer_items sti ON sti.transfer_id = tt.id
-             JOIN products p ON p.id = sti.product_id
-             LEFT JOIN product_variants pv ON pv.id = sti.variant_id
-             GROUP BY sti.transfer_id
-           )
-           SELECT st.*,
-                  so.name AS origin_store_name,
-                  sd.name AS destination_store_name,
-                  COALESCE(ia.items, '[]'::jsonb) AS items
-           FROM target_transfers st
-           JOIN stores so ON so.id = st.origin_store_id
-           JOIN stores sd ON sd.id = st.destination_store_id
-           LEFT JOIN items_agg ia ON ia.transfer_id = st.id
-           ORDER BY st.created_at DESC`,
-          transferParams
-        ),
-      ]);
+      const storesRes = await client.query(
+        `SELECT id, name, code, store_type, resupply_from_store_id, is_default
+         FROM stores
+         WHERE is_active = true
+         ORDER BY is_default DESC, name ASC`
+      );
+      const transfersRes = await client.query(
+        `WITH target_transfers AS (
+           SELECT st.*, COUNT(*) OVER()::int AS _total_count
+           FROM stock_transfers st
+           ${storeWhere}
+           ORDER BY st.created_at DESC
+           LIMIT $${limitIdx} OFFSET $${offsetIdx}
+         ),
+         items_agg AS (
+           SELECT sti.transfer_id,
+                  jsonb_agg(jsonb_build_object(
+                    'id', sti.id,
+                    'product_id', sti.product_id,
+                    'product_name', p.name,
+                    'sku', p.sku,
+                    'variant_id', sti.variant_id,
+                    'variant_name', pv.name,
+                    'quantity_requested', sti.quantity_requested,
+                    'quantity_dispatched', sti.quantity_dispatched,
+                    'quantity_received', sti.quantity_received,
+                    'unit_cost_primary', sti.unit_cost_primary,
+                    'discrepancy_resolution', sti.discrepancy_resolution,
+                    'discrepancy_reason', sti.discrepancy_reason
+                  ) ORDER BY p.name ASC, pv.name ASC NULLS FIRST) AS items
+           FROM target_transfers tt
+           JOIN stock_transfer_items sti ON sti.transfer_id = tt.id
+           JOIN products p ON p.id = sti.product_id
+           LEFT JOIN product_variants pv ON pv.id = sti.variant_id
+           GROUP BY sti.transfer_id
+         )
+         SELECT st.*,
+                so.name AS origin_store_name,
+                sd.name AS destination_store_name,
+                COALESCE(ia.items, '[]'::jsonb) AS items
+         FROM target_transfers st
+         JOIN stores so ON so.id = st.origin_store_id
+         JOIN stores sd ON sd.id = st.destination_store_id
+         LEFT JOIN items_agg ia ON ia.transfer_id = st.id
+         ORDER BY st.created_at DESC`,
+        [...baseParams, limit, offset]
+      );
+      let total = Number(transfersRes.rows[0]?._total_count ?? 0);
+      if (page > 1 && transfersRes.rows.length === 0) {
+        const cnt = await client.query<{ total: number }>(
+          `SELECT COUNT(*)::int AS total FROM stock_transfers st ${storeWhere}`,
+          baseParams
+        );
+        total = Number(cnt.rows[0]?.total ?? 0);
+      }
+      const transfers = transfersRes.rows.map((r: Record<string, unknown>) => {
+        const rest = { ...r };
+        delete rest._total_count;
+        return rest;
+      });
 
       return {
         stores: storesRes.rows,
         products: [],
-        transfers: transfersRes.rows,
+        transfers,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
         allowed_store_ids: isGlobal ? null : allowedIds,
       };
     });
@@ -259,7 +299,11 @@ export async function POST(
       return NextResponse.json(resupplyOut, { status: 201 });
     }
 
-    const parsed = createTransferSchema.safeParse(body);
+    const headerKey = extractIdempotencyKey(body?.idempotency_key, request.headers);
+    const parsed = createTransferSchema.safeParse({
+      ...body,
+      idempotency_key: headerKey ?? body?.idempotency_key,
+    });
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0]?.message || 'Datos inválidos' },
@@ -268,6 +312,7 @@ export async function POST(
     }
 
     const d = parsed.data;
+    const idempKey = d.idempotency_key ?? headerKey ?? null;
     if (d.origin_store_id === d.destination_store_id) {
       return NextResponse.json({ error: 'La sede origen y destino deben ser distintas' }, { status: 400 });
     }
@@ -285,7 +330,7 @@ export async function POST(
     const result = await withTenantDb(tenant.db_schema_name, staffProfileId, async (client) => {
       const reqRes = await client.query(
         `SELECT platform.rpc_core_request_transfer(
-           $1::text, $2::uuid, $3::uuid, $4::jsonb, $5::uuid, $6::text, $7::text, $8::text, NULL
+           $1::text, $2::uuid, $3::uuid, $4::jsonb, $5::uuid, $6::text, $7::text, $8::text, NULL, $9::text
          ) AS res`,
         [
           tenant.db_schema_name,
@@ -296,38 +341,51 @@ export async function POST(
           d.notes || null,
           d.origin_type,
           d.initial_status,
+          idempKey,
         ]
       );
       const reqOut = reqRes.rows[0]?.res;
       if (!reqOut?.success || !reqOut?.transfer_id) {
-        throw new Error(reqOut?.error || 'Error al registrar traslado');
+        throw new TenantAuthError(reqOut?.error || 'Error al registrar traslado', 400);
       }
 
+      const isIdempotent = Boolean(reqOut.idempotent);
       let dispatchOut: Record<string, unknown> | null = null;
-      if (d.auto_dispatch) {
+      if (!isIdempotent && d.auto_dispatch) {
         const dispRes = await client.query(
           `SELECT platform.rpc_core_dispatch_transfer($1::text, $2::uuid, $3::uuid) AS res`,
           [tenant.db_schema_name, reqOut.transfer_id, staffProfileId]
         );
         dispatchOut = dispRes.rows[0]?.res;
         if (!dispatchOut?.success) {
-          throw new Error((dispatchOut?.error as string) || 'Error al despachar traslado');
+          throw new TenantAuthError(
+            (dispatchOut?.error as string) || 'Error al despachar traslado',
+            400
+          );
         }
       }
 
       return {
-        transfer: { id: reqOut.transfer_id, transfer_number: reqOut.transfer_number, status: d.auto_dispatch ? 'DISPATCHED' : reqOut.status },
+        idempotent: isIdempotent,
+        transfer: {
+          id: reqOut.transfer_id,
+          transfer_number: reqOut.transfer_number,
+          status: !isIdempotent && d.auto_dispatch ? 'DISPATCHED' : reqOut.status,
+        },
         dispatch: dispatchOut,
       };
     });
 
-    return NextResponse.json({ success: true, ...result }, { status: 201 });
-  } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
+    if (!result.idempotent && d.auto_dispatch) {
+      invalidateTenantCache(slug, 'overlay', 'immediate', [d.origin_store_id, d.destination_store_id]);
     }
-    const message = err instanceof Error ? err.message : 'Error al procesar traslado';
-    return NextResponse.json({ error: message }, { status: 400 });
+
+    return NextResponse.json({ success: true, ...result }, { status: result.idempotent ? 200 : 201 });
+  } catch (err) {
+    return safeApiErrorResponse(err, 'Error al procesar traslado', {
+      defaultStatus: 400,
+      logLabel: '[transfers POST]',
+    });
   }
 }
 
@@ -382,6 +440,8 @@ export async function PATCH(
         }
       }
 
+      const storeIds = [transfer.origin_store_id, transfer.destination_store_id].filter(Boolean) as string[];
+
       if (d.action === 'CANCEL') {
         const res = await client.query(
           `UPDATE stock_transfers SET status = 'CANCELLED', updated_at = now()
@@ -389,9 +449,9 @@ export async function PATCH(
           [d.transfer_id]
         );
         if ((res.rowCount || 0) === 0) {
-          throw new Error('Solo se pueden cancelar traslados en estado Borrador o Solicitado');
+          throw new TenantAuthError('Solo se pueden cancelar traslados en estado Borrador o Solicitado', 400);
         }
-        return { success: true, status: 'CANCELLED' };
+        return { result: { success: true, status: 'CANCELLED' }, storeIds };
       }
 
       if (d.action === 'DISPATCH') {
@@ -400,8 +460,10 @@ export async function PATCH(
           [tenant.db_schema_name, d.transfer_id, staffProfileId]
         );
         const r = res.rows[0]?.res;
-        if (!r?.success) throw new Error(r?.error || 'No se pudo despachar el traslado');
-        return r;
+        if (!r?.success) {
+          throw new TenantAuthError(r?.error || 'No se pudo despachar el traslado', 400);
+        }
+        return { result: r, storeIds };
       }
 
       let itemsReceived = d.items_received;
@@ -419,16 +481,21 @@ export async function PATCH(
         [tenant.db_schema_name, d.transfer_id, JSON.stringify(itemsReceived), staffProfileId]
       );
       const r = res.rows[0]?.res;
-      if (!r?.success) throw new Error(r?.error || 'No se pudo recibir el traslado');
-      return r;
+      if (!r?.success) {
+        throw new TenantAuthError(r?.error || 'No se pudo recibir el traslado', 400);
+      }
+      return { result: r, storeIds };
     });
 
-    return NextResponse.json(out);
-  } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
+    if (d.action === 'DISPATCH' || d.action === 'RECEIVE') {
+      invalidateTenantCache(slug, 'overlay', 'immediate', out.storeIds);
     }
-    const message = err instanceof Error ? err.message : 'Error al procesar traslado';
-    return NextResponse.json({ error: message }, { status: 400 });
+
+    return NextResponse.json(out.result);
+  } catch (err) {
+    return safeApiErrorResponse(err, 'Error al procesar traslado', {
+      defaultStatus: 400,
+      logLabel: '[transfers PATCH]',
+    });
   }
 }

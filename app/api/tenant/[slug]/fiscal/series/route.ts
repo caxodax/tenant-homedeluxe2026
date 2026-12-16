@@ -3,6 +3,7 @@ import { withTenantDb } from '@/lib/db';
 import { hasPermission } from '@/lib/auth/rbac';
 import {
   assertValidUuid,
+  isGlobalStoreAccess,
   requireTenantStaffApi,
   resolveAccessibleStoreScope,
   TenantAuthError,
@@ -10,6 +11,8 @@ import {
 import { writeTenantAuditLog } from '@/lib/payment-methods';
 import { invalidateTenantCache } from '@/lib/tenant';
 import { DEFAULT_BILLING_POLICY } from '@/lib/fiscal/types';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -68,6 +71,16 @@ export async function GET(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug);
+    const canReadFiscal =
+      ctx.isSuperAdmin ||
+      hasPermission(ctx.staff.role, 'settings', ctx.staff.custom_permissions) ||
+      hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) ||
+      hasPermission(ctx.staff.role, 'cxc', ctx.staff.custom_permissions) ||
+      (hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions) &&
+        ctx.staff.role !== 'WAITER');
+    if (!canReadFiscal) {
+      throw new TenantAuthError('Sin permisos para consultar configuración fiscal.', 403);
+    }
     const scope = await resolveAccessibleStoreScope(ctx, request.nextUrl.searchParams.get('storeId'));
 
     return await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
@@ -75,25 +88,25 @@ export async function GET(
       const storeQueryFilter = scope.storeIds ? `AND s.id = ANY($1)` : '';
       const qParams = scope.storeIds ? [scope.storeIds] : [];
 
-      const [seriesRes, storesRes, settingsRes] = await Promise.all([
-        client.query(
-          `SELECT ds.*, s.name AS store_name, s.code AS store_code
-           FROM document_series ds
-           LEFT JOIN stores s ON s.id = ds.store_id
-           WHERE 1=1 ${storeFilter}
-           ORDER BY ds.document_type ASC, ds.is_default DESC, ds.code ASC`,
-          qParams
-        ),
-        client.query(
-          `SELECT id, name, code, address, fiscal_name, branch_fiscal_code, tax_id_type,
-                  tax_id_number, tax_regime, country_code, fiscal_address, is_default, is_active
-           FROM stores s
-           WHERE s.is_active = true ${storeQueryFilter}
-           ORDER BY s.is_default DESC, s.name ASC`,
-          qParams
-        ),
-        client.query(`SELECT value->'billing_policy' AS billing_policy FROM settings WHERE key = 'general' LIMIT 1`),
-      ]);
+      const seriesRes = await client.query(
+        `SELECT ds.*, s.name AS store_name, s.code AS store_code
+         FROM document_series ds
+         LEFT JOIN stores s ON s.id = ds.store_id
+         WHERE 1=1 ${storeFilter}
+         ORDER BY ds.document_type ASC, ds.is_default DESC, ds.code ASC`,
+        qParams
+      );
+      const storesRes = await client.query(
+        `SELECT id, name, code, address, timezone, fiscal_name, branch_fiscal_code, tax_id_type,
+                tax_id_number, tax_regime, country_code, fiscal_address, is_default, is_active
+         FROM stores s
+         WHERE s.is_active = true ${storeQueryFilter}
+         ORDER BY s.is_default DESC, s.name ASC`,
+        qParams
+      );
+      const settingsRes = await client.query(
+        `SELECT value->'billing_policy' AS billing_policy FROM settings WHERE key = 'general' LIMIT 1`
+      );
 
       return NextResponse.json({
         success: true,
@@ -103,10 +116,10 @@ export async function GET(
       });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error listando series' }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error listando series', {
+      defaultStatus: 500,
+      logLabel: '[fiscal/series GET]',
+    });
   }
 }
 
@@ -132,8 +145,20 @@ export async function POST(
     }
 
     const data = parsed.data;
+    const scope = await resolveAccessibleStoreScope(ctx);
+    const isGlobal = isGlobalStoreAccess(ctx);
+
     return await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
       if (data.action === 'UPDATE_BILLING_POLICY') {
+        if (
+          !isGlobal ||
+          (!ctx.isSuperAdmin && !hasPermission(ctx.staff.role, 'settings', ctx.staff.custom_permissions))
+        ) {
+          throw new TenantAuthError(
+            'Solo Propietario o Gerencia con permiso global de Configuración puede cambiar la política fiscal.',
+            403
+          );
+        }
         const policy = {
           pos_default_document: data.pos_default_document,
           pos_allow_cashier_switch: data.pos_allow_cashier_switch,
@@ -162,6 +187,7 @@ export async function POST(
 
       if (data.action === 'UPDATE_STORE_FISCAL') {
         assertValidUuid(data.store_id, 'store_id');
+        assertStoreInScope(scope, data.store_id, 'sucursal');
         const up = await client.query(
           `UPDATE stores
            SET fiscal_name = $1,
@@ -196,6 +222,18 @@ export async function POST(
           newData: up.rows[0],
         });
         return NextResponse.json({ success: true, store: up.rows[0] });
+      }
+
+      assertStoreInScope(scope, data.store_id, 'series fiscales', { allowNullForGlobalOnly: true });
+      if (data.id) {
+        const curSer = await client.query<{ id: string; store_id: string | null }>(
+          `SELECT id, store_id FROM document_series WHERE id = $1 FOR UPDATE`,
+          [data.id]
+        );
+        if ((curSer.rowCount || 0) === 0) throw new TenantAuthError('Serie no encontrada', 404);
+        assertStoreInScope(scope, curSer.rows[0].store_id, 'serie fiscal existente', {
+          allowNullForGlobalOnly: true,
+        });
       }
 
       if (data.is_default) {
@@ -283,9 +321,9 @@ export async function POST(
       return NextResponse.json({ success: true, series: row }, { status: data.id ? 200 : 201 });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error guardando serie' }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error guardando serie', {
+      defaultStatus: 400,
+      logLabel: '[fiscal/series POST]',
+    });
   }
 }

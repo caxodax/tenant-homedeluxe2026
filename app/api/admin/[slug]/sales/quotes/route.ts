@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { assertCanAccessSalesQuote, requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertCanAccessSalesQuote,
+  assertQuoteStoreScope,
+  assertValidUuid,
+  readPersistedAdminStoreId,
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+} from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -35,11 +43,17 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff } = await requireTenantStaffApi(slug, 'quotes', 'sales_team');
+    const ctx = await requireTenantStaffApi(slug, 'quotes', 'sales_team');
+    const { tenant, staff } = ctx;
     const { searchParams } = new URL(request.url);
+    const requestedStoreId = await readPersistedAdminStoreId(ctx, searchParams.get('store_id'));
+    const scope = await resolveAccessibleStoreScope(ctx, requestedStoreId);
 
     const status = searchParams.get('status') || 'ALL';
     const repId = searchParams.get('rep_id') || 'ALL';
+    if (repId !== 'ALL') {
+      assertValidUuid(repId, 'rep_id');
+    }
     const search = searchParams.get('search') || '';
     const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10));
     const pageSize = Math.min(50, Math.max(1, parseInt(searchParams.get('pageSize') || '15', 10)));
@@ -91,6 +105,12 @@ export async function GET(
       `;
       const queryParams: unknown[] = [];
       let pIdx = 1;
+
+      if (scope.storeIds !== null) {
+        query += ` AND (o.store_id = ANY($${pIdx}::uuid[]) OR (o.id IS NULL AND (sp.assigned_store_id = ANY($${pIdx}::uuid[]) OR COALESCE(sp.accessible_store_ids, '{}'::uuid[]) && $${pIdx}::uuid[])))`;
+        queryParams.push(scope.storeIds);
+        pIdx++;
+      }
 
       // Si es rol SALES_REP sin permiso de ver las ajenas, filtrar solo las suyas
       if (staff.role === 'SALES_REP') {
@@ -148,14 +168,10 @@ export async function GET(
       });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    console.error('Error fetching quotes:', err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Error interno al consultar cotizaciones' },
-      { status: 500 }
-    );
+    return safeApiErrorResponse(err, 'Error interno al consultar cotizaciones', {
+      defaultStatus: 500,
+      logLabel: '[sales/quotes GET]',
+    });
   }
 }
 
@@ -165,9 +181,13 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant, staff, staffProfileId } = await requireTenantStaffApi(slug, 'quotes', 'sales_team');
+    const ctx = await requireTenantStaffApi(slug, 'quotes', 'sales_team');
+    const { tenant, staff, staffProfileId } = ctx;
+    const scope = await resolveAccessibleStoreScope(ctx);
     const json = await request.json();
     const data = saveQuoteSchema.parse(json);
+    if (data.id) assertValidUuid(data.id, 'quote_id');
+    if (data.sales_rep_id) assertValidUuid(data.sales_rep_id, 'sales_rep_id');
 
     return await withTenantDb(tenant.db_schema_name, null, async (client) => {
       let actorId = staffProfileId;
@@ -180,14 +200,18 @@ export async function POST(
 
       if (data.id) {
         const curQuote = await client.query(
-          `SELECT sales_rep_id FROM "${tenant.db_schema_name}".sales_quotes WHERE id = $1 LIMIT 1`,
+          `SELECT sales_rep_id, converted_order_id FROM "${tenant.db_schema_name}".sales_quotes WHERE id = $1 LIMIT 1`,
           [data.id]
         );
         if ((curQuote.rowCount || 0) > 0) {
+          await assertQuoteStoreScope(client, scope, curQuote.rows[0]);
           await assertCanAccessSalesQuote(client, staff, curQuote.rows[0].sales_rep_id, 'edit');
         }
-      } else if (staff.role === 'SALES_REP' && data.sales_rep_id && data.sales_rep_id !== actorId) {
-        await assertCanAccessSalesQuote(client, staff, data.sales_rep_id, 'edit');
+      } else if (data.sales_rep_id && data.sales_rep_id !== actorId) {
+        await assertQuoteStoreScope(client, scope, { sales_rep_id: data.sales_rep_id });
+        if (staff.role === 'SALES_REP') {
+          await assertCanAccessSalesQuote(client, staff, data.sales_rep_id, 'edit');
+        }
       }
 
       if (!data.sales_rep_id && actorId) {
@@ -207,16 +231,9 @@ export async function POST(
       return NextResponse.json(res.rows[0]?.result);
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    if (err instanceof z.ZodError) {
-      return NextResponse.json({ error: (err as z.ZodError).issues?.[0]?.message || 'Datos inválidos' }, { status: 400 });
-    }
-    console.error('Error saving quote:', err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Error al guardar la cotización' },
-      { status: 400 }
-    );
+    return safeApiErrorResponse(err, 'Error al guardar la cotización', {
+      defaultStatus: 400,
+      logLabel: '[sales/quotes POST]',
+    });
   }
 }

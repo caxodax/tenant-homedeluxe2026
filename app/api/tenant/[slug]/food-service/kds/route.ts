@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import { withTenantDb } from '@/lib/db';
+import {
+  requireTenantStaffApi,
+  resolveAccessibleStoreScope,
+  resolveOperationalStoreId,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
+import { scheduleTenantKdsBroadcast } from '@/lib/realtime/server-broadcast';
 import {
   getActiveKitchenTickets,
-  sendToKitchen,
   FsSendToKitchenInputSchema,
 } from '@/lib/plugins/food-service';
 
@@ -40,7 +47,7 @@ export async function POST(
 ) {
   try {
     const { slug } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'pos', 'food_service');
+    const ctx = await requireTenantStaffApi(slug, 'pos', 'food_service');
     const body = await request.json();
 
     const parsed = FsSendToKitchenInputSchema.safeParse(body);
@@ -51,14 +58,70 @@ export async function POST(
       );
     }
 
-    const result = await sendToKitchen(
-      tenant.db_schema_name,
-      parsed.data.order_id,
-      parsed.data.ticket_id || null,
-      parsed.data.prep_notes || {}
+    const result = await withTenantDb(
+      ctx.tenant.db_schema_name,
+      ctx.staffProfileId,
+      async (client) => {
+        const scope = await resolveAccessibleStoreScope(ctx, undefined, { client });
+        const ordRes = await client.query<{ id: string; store_id: string | null }>(
+          `SELECT id, store_id FROM orders WHERE id = $1 LIMIT 1`,
+          [parsed.data.order_id]
+        );
+        if (ordRes.rowCount === 0) {
+          throw new TenantAuthError('Pedido no encontrado.', 404);
+        }
+        assertStoreInScope(scope, ordRes.rows[0].store_id, 'pedido', {
+          allowNullForGlobalOnly: true,
+        });
+
+        if (parsed.data.ticket_id) {
+          const tkRes = await client.query<{ id: string; store_id: string | null }>(
+            `SELECT tk.id, COALESCE(t.store_id, z.store_id) AS store_id
+             FROM fs_table_tickets tk
+             JOIN fs_tables t ON t.id = tk.table_id
+             LEFT JOIN fs_zones z ON z.id = t.zone_id
+             WHERE tk.id = $1 LIMIT 1`,
+            [parsed.data.ticket_id]
+          );
+          if (tkRes.rowCount === 0) {
+            throw new TenantAuthError('Comanda de mesa no encontrada.', 404);
+          }
+          assertStoreInScope(scope, tkRes.rows[0].store_id, 'comanda de mesa', {
+            allowNullForGlobalOnly: true,
+          });
+          if (
+            ordRes.rows[0].store_id &&
+            tkRes.rows[0].store_id &&
+            ordRes.rows[0].store_id !== tkRes.rows[0].store_id
+          ) {
+            throw new TenantAuthError(
+              'La comanda y el pedido pertenecen a sucursales distintas.',
+              403
+            );
+          }
+        }
+
+        const r = await client.query(
+          `SELECT platform.rpc_fs_send_to_kitchen($1, $2, $3, $4::jsonb) AS result`,
+          [
+            ctx.tenant.db_schema_name,
+            parsed.data.order_id,
+            parsed.data.ticket_id || null,
+            JSON.stringify(parsed.data.prep_notes || {}),
+          ]
+        );
+        return { result: r.rows[0]?.result, storeId: ordRes.rows[0].store_id };
+      }
     );
 
-    return NextResponse.json({ success: true, result });
+    scheduleTenantKdsBroadcast(slug, {
+      type: 'TICKET_CREATED',
+      ticketId: result.result?.kitchen_ticket_id || undefined,
+      orderId: parsed.data.order_id,
+      storeId: result.storeId,
+    });
+
+    return NextResponse.json({ success: true, result: result.result });
   } catch (error) {
     if (error instanceof TenantAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.statusCode });

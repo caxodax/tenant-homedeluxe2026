@@ -1,3 +1,4 @@
+import { Suspense } from 'react';
 import { requireTenantStaff } from '@/lib/auth/tenant-guard';
 import { withTenantDb } from '@/lib/db';
 import { Card, CardContent } from '@/components/ui/card';
@@ -10,7 +11,7 @@ export default async function PosAccessPage({ params }: { params: Promise<{ slug
   const { slug } = await params;
   const { tenant } = await requireTenantStaff(slug, 'pos');
 
-  const [shifts, unassignedStats] = await withTenantDb(
+  const [shifts, unassignedStats, primaryCurrency, storeTimeZone] = await withTenantDb(
     tenant.db_schema_name,
     null,
     async (client) => {
@@ -35,7 +36,19 @@ export default async function PosAccessPage({ params }: { params: Promise<{ slug
               AND (cs.closed_at IS NULL OR o.created_at <= cs.closed_at)
           )
       `);
-      return [sRes.rows as ShiftHistoryRow[], uRes.rows[0]];
+      const cfgRes = await client.query<{ primary_currency: string | null }>(
+        `SELECT COALESCE(NULLIF(upper(trim(primary_currency)), ''), 'USD') AS primary_currency
+         FROM settings WHERE key = 'general' LIMIT 1`
+      );
+      const tzRes = await client.query<{ timezone: string | null }>(
+        `SELECT timezone FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`
+      );
+      return [
+        sRes.rows as ShiftHistoryRow[],
+        uRes.rows[0],
+        cfgRes.rows[0]?.primary_currency || 'USD',
+        tzRes.rows[0]?.timezone || null,
+      ] as const;
     }
   );
 
@@ -62,13 +75,13 @@ export default async function PosAccessPage({ params }: { params: Promise<{ slug
             <p className="text-sm text-slate-700 dark:text-zinc-300 mb-6 max-w-sm">
               Inicia la sesión de ventas en mostrador, abre o cierra tu turno de caja e imprime tickets térmicos.
             </p>
-            <Link href={`/t/${slug}/pos`} target="_blank">
+            <Link href={`/t/${slug}/pos`}>
               <Button
                 style={{
                   backgroundColor: 'var(--tenant-primary)',
                   color: 'var(--tenant-primary-fg)',
                 }}
-                className="font-bold px-6 py-2.5"
+                className="min-h-11 font-bold px-6 py-2.5"
               >
                 <Play className="w-4 h-4 mr-2 fill-current" />
                 Iniciar POS Mostrador
@@ -83,25 +96,29 @@ export default async function PosAccessPage({ params }: { params: Promise<{ slug
               <Wifi className="w-8 h-8 text-slate-600 dark:text-zinc-300" />
             </div>
             <h2 className="text-xl font-bold text-slate-950 dark:text-white mb-2">
-              Operación Híbrida Offline-First
+              Cobro Continuo Sin Conexión
             </h2>
             <p className="text-sm text-slate-700 dark:text-zinc-300 mb-6 max-w-sm">
-              El catálogo y las ventas operan con persistencia local en IndexedDB (Dexie.js) y sincronizan automáticamente al volver la red.
+              Registra ventas aunque falle el internet y sincronízalas automáticamente al recuperar conexión.
             </p>
-            <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20 text-xs font-mono font-bold">
+            <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20 text-xs font-bold">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span>Catálogo + Cola Offline Activos</span>
+              <span>Respaldo sin conexión activo</span>
             </div>
           </CardContent>
         </Card>
       </div>
 
       {/* Historial de Turnos y Arqueos con Paginación Reactiva */}
-      <ShiftsHistoryTable 
-        shifts={shifts} 
-        slug={slug} 
-        unassignedStats={unassignedStats} 
-      />
+      <Suspense fallback={null}>
+        <ShiftsHistoryTable
+          shifts={shifts}
+          slug={slug}
+          unassignedStats={unassignedStats}
+          primaryCurrency={primaryCurrency}
+          timeZone={storeTimeZone}
+        />
+      </Suspense>
     </div>
   );
 }

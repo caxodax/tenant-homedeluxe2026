@@ -1,29 +1,45 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { 
-  FileText, 
-  Search, 
-  Check, 
-  X, 
-  User, 
-  Phone, 
-  Clock, 
-  Calendar,
-  ArrowRight,
-  AlertCircle
-} from 'lucide-react';
+import { FileText, Search, ArrowRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { ModalPortal } from '@/components/ui/modal-portal';
 import { toast } from 'sonner';
 
+interface PreorderQuote {
+  id: string;
+  quote_number: string;
+  status: string;
+  customer_name: string;
+  customer_whatsapp: string;
+  sales_rep_id?: string | null;
+  sales_rep_name?: string | null;
+  customer_id_number?: string | null;
+  customer_notes?: string | null;
+  internal_notes?: string | null;
+  additional_services_primary?: number | string | null;
+  additional_services_note?: string | null;
+  discount_primary?: number | string | null;
+  total_primary: number | string;
+  items_count?: number;
+}
+
+interface PreorderQuoteItem {
+  product_id: string;
+  product_name: string;
+  sku?: string | null;
+  unit_price_primary?: number | string | null;
+  quantity?: number | string | null;
+  notes?: string | null;
+}
+
 interface PosPreordersModalProps {
   slug: string;
   isOpen: boolean;
   onClose: () => void;
-  onLoadQuote: (quote: any, items: any[]) => void;
+  onLoadQuote: (quote: PreorderQuote, items: PreorderQuoteItem[]) => void;
   primaryCurrency: string;
 }
 
@@ -34,28 +50,35 @@ export function PosPreordersModal({
   onLoadQuote,
   primaryCurrency,
 }: PosPreordersModalProps) {
-  const [quotes, setQuotes] = useState<any[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [quotes, setQuotes] = useState<PreorderQuote[]>([]);
+  const [loading, setLoading] = useState(isOpen);
   const [search, setSearch] = useState('');
   const [loadingQuoteId, setLoadingQuoteId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
-    setLoading(true);
-    fetch(`/api/admin/${slug}/sales/quotes?pageSize=30`)
-      .then((res) => res.json())
-      .then((data) => {
-        // Excluir las ya convertidas o rechazadas
-        const active = (data.quotes || []).filter(
-          (q: any) => q.status !== 'CONVERTED' && q.status !== 'REJECTED'
-        );
-        setQuotes(active);
-      })
-      .catch((err) => {
+    let active = true;
+    (async () => {
+      await Promise.resolve();
+      if (!active) return;
+      setLoading(true);
+      try {
+        const res = await fetch(`/api/admin/${slug}/sales/quotes?pageSize=30`);
+        const data = await res.json();
+        if (!active) return;
+        const list: PreorderQuote[] = Array.isArray(data.quotes) ? data.quotes : [];
+        setQuotes(list.filter((q) => q.status !== 'CONVERTED' && q.status !== 'REJECTED'));
+      } catch (err) {
+        if (!active) return;
         console.error('Error fetching preorders in POS:', err);
         toast.error('No se pudieron cargar las preórdenes');
-      })
-      .finally(() => setLoading(false));
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, [isOpen, slug]);
 
   if (!isOpen) return null;
@@ -70,7 +93,7 @@ export function PosPreordersModal({
     );
   });
 
-  const handleSelectQuote = async (quote: any) => {
+  const handleSelectQuote = async (quote: PreorderQuote) => {
     setLoadingQuoteId(quote.id);
     try {
       const res = await fetch(`/api/admin/${slug}/sales/quotes/${quote.id}`);
@@ -121,7 +144,7 @@ export function PosPreordersModal({
               placeholder="Buscar por correlativo COT-, cliente o WhatsApp..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="pl-9 text-xs"
+              className="pl-9 sm:text-xs"
               autoFocus
             />
           </div>

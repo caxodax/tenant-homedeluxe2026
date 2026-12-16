@@ -5,13 +5,16 @@ import {
   assertValidUuid,
   requireTenantStaffApi,
   resolveAccessibleStoreScope,
+  resolveOperationalStoreId,
   TenantAuthError,
 } from '@/lib/auth/tenant-guard';
+import { hasPermission } from '@/lib/auth/rbac';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
 import {
   mapAppointmentSqlError,
   resolveAppointmentsActorId,
 } from '@/lib/plugins/appointments-server';
-import { broadcastTenantAppointmentEvent } from '@/lib/realtime/tenant-appointments-channel';
+import { scheduleTenantAppointmentBroadcast } from '@/lib/realtime/server-broadcast';
 
 export const dynamic = 'force-dynamic';
 
@@ -66,7 +69,7 @@ export async function PATCH(
     const result = await withTenantDb(ctx.tenant.db_schema_name, null, async (client) => {
       // Guard multisucursal + restricción SPECIALIST
       const checkRes = await client.query(
-        `SELECT b.id, b.store_id, r.staff_id AS primary_staff_id
+        `SELECT b.id, b.store_id, b.primary_resource_id, r.staff_id AS primary_staff_id
          FROM appt_bookings b
          JOIN appt_resources r ON r.id = b.primary_resource_id
          WHERE b.id = $1 LIMIT 1`,
@@ -77,7 +80,8 @@ export async function PATCH(
       if (scope.storeIds !== null && !scope.storeIds.includes(bkMeta.store_id)) {
         throw new TenantAuthError('No tienes acceso a esta sucursal', 403);
       }
-      if (ctx.staff.role === 'SPECIALIST' && !ctx.isSuperAdmin && bkMeta.primary_staff_id !== ctx.staffProfileId) {
+      const isSpecialist = ctx.staff.role === 'SPECIALIST' && !ctx.isSuperAdmin;
+      if (isSpecialist && bkMeta.primary_staff_id !== ctx.staffProfileId) {
         throw new TenantAuthError('Solo puedes gestionar citas asignadas a tu agenda.', 403);
       }
 
@@ -93,6 +97,25 @@ export async function PATCH(
       }
 
       if (payload.action === 'ISSUE_INVOICE') {
+        const canIssueDoc =
+          ctx.isSuperAdmin ||
+          hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) ||
+          hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions);
+        if (!canIssueDoc) {
+          throw new TenantAuthError('Sin permisos para emitir documentos fiscales de citas.', 403);
+        }
+        if (payload.series_id) {
+          const serRes = await client.query<{ store_id: string | null }>(
+            `SELECT store_id FROM document_series WHERE id = $1 LIMIT 1`,
+            [payload.series_id]
+          );
+          if ((serRes.rowCount || 0) === 0) throw new TenantAuthError('Serie fiscal no encontrada.', 404);
+          if (serRes.rows[0].store_id && serRes.rows[0].store_id !== bkMeta.store_id) {
+            throw new TenantAuthError('La serie fiscal no pertenece a la sucursal de la cita.', 403);
+          }
+          assertStoreInScope(scope, serRes.rows[0].store_id, 'serie fiscal');
+        }
+
         const inv = await client.query(
           `SELECT platform.rpc_appt_issue_invoice($1, $2, $3::jsonb, $4) AS res`,
           [
@@ -109,6 +132,20 @@ export async function PATCH(
         return inv.rows[0].res;
       }
 
+      if (payload.action === 'RESCHEDULE') {
+        if (payload.store_id) {
+          await resolveOperationalStoreId(ctx, payload.store_id, { client });
+        }
+        if (isSpecialist) {
+          if (payload.ignore_schedule || payload.allow_time_override) {
+            throw new TenantAuthError('Un especialista no puede omitir horario ni forzar sobreventa.', 403);
+          }
+          if (payload.primary_resource_id && payload.primary_resource_id !== bkMeta.primary_resource_id) {
+            throw new TenantAuthError('Un especialista no puede reasignar citas a otro profesional.', 403);
+          }
+        }
+      }
+
       const trRes = await client.query(
         `SELECT platform.rpc_appt_transition_status($1, $2, $3, $4::jsonb, $5) AS res`,
         [ctx.tenant.db_schema_name, id, payload.action, JSON.stringify(payload), actorId]
@@ -117,7 +154,7 @@ export async function PATCH(
     });
 
     if (payload.action !== 'MARK_WHATSAPP_SENT') {
-      void broadcastTenantAppointmentEvent(ctx.tenant.slug, {
+      scheduleTenantAppointmentBroadcast(ctx.tenant.slug, {
         type: payload.action === 'CHECK_IN' ? 'CHECKED_IN' : 'STATUS_CHANGED',
         bookingId: result.booking?.id || id,
         bookingCode: result.booking?.booking_code,

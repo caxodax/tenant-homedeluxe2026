@@ -1,23 +1,41 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { assertTenantPlanQuota, requireTenantStaffApi, resolveOperationalStoreId, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertGlobalStoreAccess,
+  assertTenantPlanQuota,
+  requireTenantStaffApi,
+  resolveOperationalStoreId,
+} from '@/lib/auth/tenant-guard';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { writeTenantAuditLog } from '@/lib/payment-methods';
+import { extractIdempotencyKey } from '@/lib/idempotency';
 import { invalidateTenantCache } from '@/lib/tenant';
 import { slugify } from '@/lib/utils';
+import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
 
-interface BulkProductRow {
-  name: string;
-  category_name?: string;
-  price_primary?: number;
-  price_usd?: number;
-  current_stock?: number;
-  min_stock_alert?: number;
-  sku?: string;
-  barcode?: string;
-  is_tax_exempt?: boolean;
-  description?: string;
-}
+const bulkProductItemSchema = z.object({
+  name: z.string().max(240).optional().default(''),
+  category_name: z.string().max(120).optional().nullable(),
+  price_primary: z.coerce.number().finite().min(0).optional(),
+  price_usd: z.coerce.number().finite().min(0).optional(),
+  current_stock: z.coerce.number().finite().min(0).optional(),
+  min_stock_alert: z.coerce.number().finite().min(0).optional(),
+  sku: z.string().max(100).optional().nullable(),
+  barcode: z.string().max(100).optional().nullable(),
+  is_tax_exempt: z.boolean().optional(),
+  description: z.string().max(2000).optional().nullable(),
+});
+
+const bulkImportSchema = z.object({
+  store_id: z.string().uuid().optional().nullable(),
+  idempotency_key: z.string().trim().min(4).max(120).optional().nullable(),
+  products: z
+    .array(bulkProductItemSchema)
+    .min(1, 'No se enviaron productos para importar')
+    .max(500, 'Máximo 500 productos permitidos por importación masiva'),
+});
 
 export async function POST(
   request: NextRequest,
@@ -26,59 +44,96 @@ export async function POST(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug, 'inventory');
+    assertGlobalStoreAccess(ctx, 'importación masiva de productos en catálogo global');
     const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const body = await request.json();
 
-    const items: BulkProductRow[] = Array.isArray(body.products) ? body.products : [];
-
-    if (items.length === 0) {
-      return NextResponse.json({ error: 'No se enviaron productos para importar' }, { status: 400 });
+    const headerKey = extractIdempotencyKey(body?.idempotency_key, request.headers);
+    const parsed = bulkImportSchema.safeParse({
+      ...body,
+      idempotency_key: headerKey ?? body?.idempotency_key,
+    });
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || 'Datos de importación masiva inválidos' },
+        { status: 400 }
+      );
     }
 
-    const validItems = items.filter((item) => Boolean((item.name || '').trim()));
+    const validItems = parsed.data.products.filter((item) => Boolean((item.name || '').trim()));
     if (validItems.length === 0) {
       return NextResponse.json({ error: 'No se enviaron productos válidos para importar' }, { status: 400 });
     }
 
-    const storeId = await resolveOperationalStoreId(ctx, typeof body.store_id === 'string' ? body.store_id : null);
+    const idempKey = parsed.data.idempotency_key ?? headerKey ?? null;
+    const storeId = await resolveOperationalStoreId(ctx, parsed.data.store_id ?? null);
 
-    const insertedCount = await withTenantDb(schema, null, async (client) => {
+    const out = await withTenantDb(schema, ctx.staffProfileId, async (client) => {
+      if (idempKey) {
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`products_bulk:${idempKey}`]);
+        const prev = await client.query(
+          `SELECT new_data FROM audit_logs
+           WHERE action = 'PRODUCTS_BULK_IMPORT' AND entity = 'products_bulk' AND entity_id = $1
+           LIMIT 1`,
+          [idempKey]
+        );
+        if ((prev.rowCount || 0) > 0) {
+          const prevData = (prev.rows[0]?.new_data || {}) as { count?: number };
+          return { count: Number(prevData.count || 0), idempotent: true };
+        }
+      }
+
       await assertTenantPlanQuota(client, tenant.id, 'products', validItems.length);
 
-      // 1. Precargar categorías y slugs existentes en 1 sola ronda paralela (0 N+1)
-      const [catRes, slugRes] = await Promise.all([
-        client.query(`SELECT id, lower(name) as name_lower FROM categories WHERE deleted_at IS NULL`),
-        client.query(`SELECT slug FROM products WHERE deleted_at IS NULL`),
-      ]);
+      // 1. Precargar categorías y slugs existentes secuencialmente sobre PoolClient único (0 N+1)
+      const catRes = await client.query(`SELECT id, lower(name) as name_lower, slug FROM categories WHERE deleted_at IS NULL`);
+      const slugRes = await client.query(`SELECT slug FROM products WHERE deleted_at IS NULL`);
       const catMap = new Map<string, string>();
+      const catBySlug = new Map<string, string>();
       for (const row of catRes.rows) {
         catMap.set(row.name_lower, row.id);
+        if (row.slug) catBySlug.set(String(row.slug), row.id);
       }
       const existingSlugs = new Set<string>(slugRes.rows.map((r: { slug: string }) => r.slug));
 
-      // 2. Crear categorías faltantes en 1 solo batch UNNEST
+      // 2. Crear categorías faltantes en 1 solo batch UNNEST (sin sobrescribir existentes)
       const missingCats = new Map<string, { name: string; slug: string }>();
       for (const item of validItems) {
         const catName = (item.category_name || '').trim();
         if (!catName) continue;
         const lower = catName.toLowerCase();
-        if (!catMap.has(lower) && !missingCats.has(lower)) {
-          missingCats.set(lower, { name: catName, slug: slugify(catName) || `cat-${Date.now()}-${missingCats.size}` });
+        const catSlug = slugify(catName) || `cat-${Date.now()}-${missingCats.size}`;
+        if (!catMap.has(lower) && !catBySlug.has(catSlug) && !missingCats.has(lower)) {
+          missingCats.set(lower, { name: catName, slug: catSlug });
+        } else if (!catMap.has(lower) && catBySlug.has(catSlug)) {
+          catMap.set(lower, catBySlug.get(catSlug)!);
         }
       }
       if (missingCats.size > 0) {
         const catNames = Array.from(missingCats.values()).map((c) => c.name);
         const catSlugs = Array.from(missingCats.values()).map((c) => c.slug);
-        const insCats = await client.query(
+        await client.query(
           `INSERT INTO categories (name, slug, sort_order, is_active)
            SELECT n, s, 0, true FROM UNNEST($1::text[], $2::text[]) AS t(n, s)
-           ON CONFLICT (slug) WHERE deleted_at IS NULL DO UPDATE SET name = EXCLUDED.name
-           RETURNING id, lower(name) as name_lower`,
+           ON CONFLICT (slug) WHERE deleted_at IS NULL DO NOTHING`,
           [catNames, catSlugs]
         );
-        for (const row of insCats.rows) {
+        const resolvedCats = await client.query(
+          `SELECT id, lower(name) AS name_lower, slug
+           FROM categories
+           WHERE deleted_at IS NULL AND slug = ANY($1::text[])`,
+          [catSlugs]
+        );
+        for (const row of resolvedCats.rows) {
           catMap.set(row.name_lower, row.id);
+          if (row.slug) catBySlug.set(String(row.slug), row.id);
+        }
+        for (const c of missingCats.values()) {
+          const cid = catBySlug.get(c.slug);
+          if (cid && !catMap.has(c.name.toLowerCase())) {
+            catMap.set(c.name.toLowerCase(), cid);
+          }
         }
       }
 
@@ -132,7 +187,7 @@ export async function POST(
         [names, slugs, categoryIds, prices, stocks, minAlerts, skus, barcodes, taxExempts, descriptions]
       );
 
-      // 5. Registrar inventario de la sucursal en 1 solo batch UNNEST
+      // 5. Registrar inventario de la sucursal y Kardex INITIAL_STOCK en batches UNNEST
       if (storeId && insertedRes.rows.length > 0) {
         const prodIds = insertedRes.rows.map((r: { id: string }) => r.id);
         await client.query(
@@ -143,24 +198,46 @@ export async function POST(
            DO UPDATE SET quantity = EXCLUDED.quantity, min_quantity = EXCLUDED.min_quantity, updated_at = now()`,
           [storeId, prodIds, stocks, minAlerts]
         );
+        await client.query(
+          `INSERT INTO inventory_movements (
+             store_id, product_id, variant_id, quantity_change, previous_quantity,
+             new_quantity, movement_type, reference_id, notes, created_by
+           )
+           SELECT $1::uuid, pid, NULL, qty, 0.000, qty, 'INITIAL_STOCK', 'BULK_IMPORT',
+                  'Carga inicial por importación masiva', $4::uuid
+           FROM UNNEST($2::uuid[], $3::numeric[]) AS t(pid, qty)
+           WHERE qty > 0.0005`,
+          [storeId, prodIds, stocks, ctx.staffProfileId]
+        );
       }
 
-      return insertedRes.rows.length;
+      if (idempKey) {
+        await writeTenantAuditLog(client, {
+          actorId: ctx.staffProfileId,
+          actorName: ctx.staff.full_name,
+          actorRole: ctx.staff.role,
+          action: 'PRODUCTS_BULK_IMPORT',
+          entity: 'products_bulk',
+          entityId: idempKey,
+          newData: { count: insertedRes.rows.length },
+        });
+      }
+
+      return { count: insertedRes.rows.length, idempotent: false };
     });
 
-    invalidateTenantCache(slug, 'catalog');
-    return NextResponse.json({ success: true, count: insertedCount });
-  } catch (error) {
-    if (error instanceof TenantAuthError) {
-      return NextResponse.json(
-        { error: error.message, ...(error.code ? { code: error.code } : {}) },
-        { status: error.statusCode }
-      );
+    if (!out.idempotent) {
+      invalidateTenantCache(slug, 'catalog');
     }
-    console.error('Error in bulk import:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error al importar productos masivamente' },
-      { status: 500 }
-    );
+    return NextResponse.json({
+      success: true,
+      count: out.count,
+      ...(out.idempotent ? { idempotent: true } : {}),
+    });
+  } catch (error) {
+    return safeApiErrorResponse(error, 'Error al importar productos masivamente', {
+      defaultStatus: 500,
+      logLabel: '[products/bulk POST]',
+    });
   }
 }

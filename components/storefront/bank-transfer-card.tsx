@@ -2,14 +2,16 @@
 
 import React, { useState } from 'react';
 import { Building2, Copy, Check, ShieldCheck, Wallet } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { cn, getCurrencySymbol } from '@/lib/utils';
 import type { BankTransferConfig, PaymentFieldDetail } from '@/lib/payment-methods';
 import { parseBankTransferFromDetails } from '@/lib/payment-methods';
 
 export interface BankTransferCardProps {
   data?: BankTransferConfig;
   details?: PaymentFieldDetail[];
-  currency?: string; // 'VES' | 'USD'
+  currency?: string; // 'VES' | 'USD' | 'COP' | ...
+  primaryCurrency?: string;
+  secondaryCurrency?: string | null;
   amountBs?: number | null;
   amountUsd?: number;
   exchangeRate?: number;
@@ -20,7 +22,9 @@ export interface BankTransferCardProps {
 export function BankTransferCard({
   data,
   details = [],
-  currency = 'USD',
+  currency,
+  primaryCurrency = 'USD',
+  secondaryCurrency = null,
   amountBs,
   amountUsd,
   exchangeRate,
@@ -35,7 +39,14 @@ export function BankTransferCard({
       ? data
       : parseBankTransferFromDetails(details);
 
-  const isVes = currency === 'VES';
+  const priCurr = (primaryCurrency || 'USD').toUpperCase();
+  const secCurr = (secondaryCurrency || '').toUpperCase();
+  const curr = (currency || priCurr).toUpperCase();
+  const currSym = getCurrencySymbol(curr);
+  const isVes = curr === 'VES';
+  const isSecondaryMethod = Boolean(
+    curr !== priCurr && ((secCurr && curr === secCurr) || isVes) && amountBs && amountBs > 0
+  );
   const cleanAccount = (resolved.account_number || '').replace(/\D/g, '');
   const cleanIdDoc = (resolved.id_doc || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 
@@ -90,7 +101,7 @@ export function BankTransferCard({
               Datos para Transferencia Bancaria
             </span>
             <span className="text-[10px] text-slate-500 dark:text-zinc-400 font-medium">
-              {isVes ? 'Transferencia nacional en Bolívares' : 'Transferencia bancaria en Dólares (USD)'}
+              {isVes ? 'Transferencia nacional en Bolívares' : `Transferencia bancaria en ${curr}`}
             </span>
           </div>
         </div>
@@ -104,7 +115,7 @@ export function BankTransferCard({
                 : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-400'
             )}
           >
-            {isVes ? 'VES (Bs.)' : 'USD ($)'}
+            {isVes ? 'VES (Bs.)' : `${curr} (${currSym})`}
           </span>
           {resolved.bank_name && (
             <span className="hidden sm:inline-block text-[10px] bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 font-bold px-2 py-1 rounded-lg">
@@ -115,24 +126,28 @@ export function BankTransferCard({
       </div>
 
       {/* Bloque Destacado de Monto a Transferir */}
-      {isVes && amountBs ? (
+      {isSecondaryMethod && amountBs ? (
         <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-1.5">
               <span className="text-[10px] uppercase font-black tracking-wider text-amber-900 dark:text-amber-200">
-                Monto Exacto a Transferir en Bolívares
+                {isVes
+                  ? 'Monto Exacto a Transferir en Bolívares'
+                  : `Monto Exacto a Transferir (${curr})`}
               </span>
-              <span className="text-[9px] bg-amber-500/20 text-amber-800 dark:text-amber-300 px-1.5 py-0.5 rounded font-bold">
-                Tasa BCV
-              </span>
+              {isVes && (
+                <span className="text-[9px] bg-amber-500/20 text-amber-800 dark:text-amber-300 px-1.5 py-0.5 rounded font-bold">
+                  Tasa BCV
+                </span>
+              )}
             </div>
             <div className="flex items-baseline gap-2 mt-0.5">
               <span className="text-xl sm:text-2xl font-black font-mono text-slate-950 dark:text-white">
-                Bs. {amountBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                {currSym} {amountBs.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
               {exchangeRate && exchangeRate > 0 && (
                 <span className="text-[11px] font-mono text-slate-500 dark:text-zinc-400">
-                  (1 USD = {exchangeRate.toFixed(2)} Bs.)
+                  (1 {priCurr} = {exchangeRate.toFixed(2)} {currSym})
                 </span>
               )}
             </div>
@@ -141,9 +156,9 @@ export function BankTransferCard({
           <button
             type="button"
             onClick={() => handleCopy(amountBs.toFixed(2), 'amount')}
-            title="Copiar monto en Bs. para la banca en línea"
+            title={`Copiar monto en ${curr} para la banca en línea`}
             className={cn(
-              'px-3 py-2 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0',
+              'min-h-11 sm:min-h-0 px-3 py-2 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0',
               copiedField === 'amount'
                 ? 'bg-emerald-600 text-white shadow-xs'
                 : 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold shadow-xs'
@@ -157,7 +172,7 @@ export function BankTransferCard({
             ) : (
               <>
                 <Copy className="w-3.5 h-3.5" />
-                <span>Copiar Monto Bs.</span>
+                <span>{isVes ? 'Copiar Monto Bs.' : `Copiar Monto ${curr}`}</span>
               </>
             )}
           </button>
@@ -166,19 +181,19 @@ export function BankTransferCard({
         <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <span className="text-[10px] uppercase font-black tracking-wider text-emerald-900 dark:text-emerald-200 block">
-              Monto Exacto a Transferir en Dólares
+              Monto Exacto a Transferir ({curr})
             </span>
             <span className="text-xl sm:text-2xl font-black font-mono text-slate-950 dark:text-white mt-0.5 block">
-              ${amountUsd.toFixed(2)} USD
+              {currSym}{amountUsd.toFixed(2)} {curr}
             </span>
           </div>
 
           <button
             type="button"
             onClick={() => handleCopy(amountUsd.toFixed(2), 'amount')}
-            title="Copiar monto en USD"
+            title={`Copiar monto en ${curr}`}
             className={cn(
-              'px-3 py-2 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0',
+              'min-h-11 sm:min-h-0 px-3 py-2 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0',
               copiedField === 'amount'
                 ? 'bg-emerald-600 text-white shadow-xs'
                 : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold shadow-xs'
@@ -192,7 +207,7 @@ export function BankTransferCard({
             ) : (
               <>
                 <Copy className="w-3.5 h-3.5" />
-                <span>Copiar Monto $</span>
+                <span>Copiar Monto</span>
               </>
             )}
           </button>
@@ -231,11 +246,11 @@ export function BankTransferCard({
           <Wallet className="w-4 h-4 text-slate-400 shrink-0" />
         </div>
 
-        {/* Número de Cuenta (20 dígitos con copia limpia) */}
+        {/* Número de Cuenta */}
         <div className="sm:col-span-2 p-3 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-2">
           <div className="min-w-0">
             <span className="text-[10px] uppercase font-bold text-slate-500 dark:text-zinc-400 block tracking-wider">
-              Número de Cuenta (20 Dígitos)
+              {isVes ? 'Número de Cuenta (20 Dígitos)' : 'Número de Cuenta / IBAN / CLABE'}
             </span>
             <span className="font-mono font-black text-xs sm:text-sm text-slate-950 dark:text-white truncate block tracking-wide">
               {formatAccountDisplay(resolved.account_number || 'N/A')}
@@ -245,9 +260,9 @@ export function BankTransferCard({
             <button
               type="button"
               onClick={() => handleCopy(cleanAccount, 'account')}
-              title="Copiar los 20 dígitos seguidos sin guiones"
+              title="Copiar número de cuenta sin guiones"
               className={cn(
-                'px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
+                'min-h-11 sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
                 copiedField === 'account'
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'bg-white dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 border border-slate-300 dark:border-zinc-700'
@@ -268,11 +283,11 @@ export function BankTransferCard({
           )}
         </div>
 
-        {/* Documento de Identidad (Cédula o RIF, copia limpia) */}
+        {/* Documento de Identidad */}
         <div className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-2">
           <div className="min-w-0">
             <span className="text-[10px] uppercase font-bold text-slate-500 dark:text-zinc-400 block tracking-wider">
-              Cédula / RIF del Titular
+              {isVes ? 'Cédula / RIF del Titular' : 'Documento / ID Fiscal del Titular'}
             </span>
             <span className="font-mono font-black text-xs text-slate-950 dark:text-white truncate block">
               {formatDocDisplay(resolved.id_doc || 'N/A')}
@@ -284,7 +299,7 @@ export function BankTransferCard({
               onClick={() => handleCopy(cleanIdDoc, 'id_doc')}
               title="Copiar documento limpio para la banca en línea"
               className={cn(
-                'px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
+                'min-h-11 sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
                 copiedField === 'id_doc'
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'bg-white dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 border border-slate-300 dark:border-zinc-700'
@@ -321,7 +336,7 @@ export function BankTransferCard({
               onClick={() => handleCopy(resolved.beneficiary, 'beneficiary')}
               title="Copiar nombre del titular"
               className={cn(
-                'px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
+                'min-h-11 sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shrink-0',
                 copiedField === 'beneficiary'
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'bg-white dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 border border-slate-300 dark:border-zinc-700'

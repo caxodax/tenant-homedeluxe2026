@@ -5,10 +5,14 @@ import {
   assertValidUuid,
   requireTenantStaffApi,
   resolveAccessibleStoreScope,
+  resolveOperationalStoreId,
   TenantAuthError,
 } from '@/lib/auth/tenant-guard';
 import { writeTenantAuditLog } from '@/lib/payment-methods';
 import { tryAutoDispatchEntity } from '@/lib/fiscal/edi-dispatcher';
+import { scheduleAfterResponse } from '@/lib/realtime/server-broadcast';
+import { safeApiErrorResponse } from '@/lib/security/http-sanitize';
+import { assertStoreInScope } from '@/lib/security/rbac-policy';
 import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
@@ -140,10 +144,10 @@ export async function GET(
       return NextResponse.json({ success: true, waybills: res.rows });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error listando guías' }, { status: 500 });
+    return safeApiErrorResponse(err, 'Error listando guías', {
+      defaultStatus: 500,
+      logLabel: '[fiscal/waybills GET]',
+    });
   }
 }
 
@@ -156,7 +160,6 @@ export async function POST(
     const ctx = await requireTenantStaffApi(slug);
     if (
       !ctx.isSuperAdmin &&
-      !hasPermission(ctx.staff.role, 'orders', ctx.staff.custom_permissions) &&
       !hasPermission(ctx.staff.role, 'inventory', ctx.staff.custom_permissions) &&
       !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions)
     ) {
@@ -169,8 +172,35 @@ export async function POST(
     }
     const schema = ctx.tenant.db_schema_name;
     const data = parsed.data;
+    const scope = await resolveAccessibleStoreScope(ctx);
+    data.origin_store_id = await resolveOperationalStoreId(ctx, data.origin_store_id);
+    assertStoreInScope(scope, data.origin_store_id, 'sucursal origen', { allowNullForGlobalOnly: true });
 
     const out = await withTenantDb(schema, ctx.staffProfileId, async (client) => {
+      if (data.order_id) {
+        const ordRes = await client.query<{ store_id: string }>(`SELECT store_id FROM orders WHERE id = $1 LIMIT 1`, [
+          data.order_id,
+        ]);
+        if ((ordRes.rowCount || 0) === 0) throw new TenantAuthError('Pedido asociado no encontrado.', 404);
+        assertStoreInScope(scope, ordRes.rows[0].store_id, 'pedido', { allowNullForGlobalOnly: true });
+      }
+      if (data.stock_transfer_id) {
+        const trRes = await client.query<{ origin_store_id: string }>(
+          `SELECT origin_store_id FROM stock_transfers WHERE id = $1 LIMIT 1`,
+          [data.stock_transfer_id]
+        );
+        if ((trRes.rowCount || 0) === 0) throw new TenantAuthError('Traslado asociado no encontrado.', 404);
+        assertStoreInScope(scope, trRes.rows[0].origin_store_id, 'traslado', { allowNullForGlobalOnly: true });
+      }
+      if (data.document_id) {
+        const docRes = await client.query<{ store_id: string }>(
+          `SELECT store_id FROM commercial_documents WHERE id = $1 LIMIT 1`,
+          [data.document_id]
+        );
+        if ((docRes.rowCount || 0) === 0) throw new TenantAuthError('Documento fiscal asociado no encontrado.', 404);
+        assertStoreInScope(scope, docRes.rows[0].store_id, 'documento fiscal', { allowNullForGlobalOnly: true });
+      }
+
       const res = await client.query(`SELECT platform.rpc_core_issue_waybill($1, $2::jsonb, $3) AS res`, [
         schema,
         JSON.stringify(data),
@@ -190,15 +220,21 @@ export async function POST(
     });
 
     if (out?.waybill?.id && out.waybill.edi_status === 'PENDING_SEND') {
-      await tryAutoDispatchEntity(schema, slug, 'WAYBILL', out.waybill.id);
+      const waybillId = out.waybill.id;
+      scheduleAfterResponse(() =>
+        tryAutoDispatchEntity(schema, slug, 'WAYBILL', waybillId).catch((err) => {
+          console.error('[fiscal/waybills after EDI dispatch]', err);
+          return null;
+        })
+      );
     }
 
     return NextResponse.json(out, { status: 201 });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error emitiendo guía' }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error emitiendo guía', {
+      defaultStatus: 400,
+      logLabel: '[fiscal/waybills POST]',
+    });
   }
 }
 
@@ -209,11 +245,41 @@ export async function PATCH(
   try {
     const { slug } = await params;
     const ctx = await requireTenantStaffApi(slug);
+    if (
+      !ctx.isSuperAdmin &&
+      !hasPermission(ctx.staff.role, 'inventory', ctx.staff.custom_permissions) &&
+      !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions)
+    ) {
+      throw new TenantAuthError('Sin permisos para actualizar guías de despacho.', 403);
+    }
+
     const parsed = patchWaybillSchema.safeParse(await request.json());
     if (!parsed.success) {
       return NextResponse.json({ error: 'Datos inválidos' }, { status: 400 });
     }
+    if (
+      parsed.data.status === 'VOIDED' &&
+      !ctx.isSuperAdmin &&
+      !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions)
+    ) {
+      throw new TenantAuthError('Solo Finanzas o Gerencia puede anular guías de despacho.', 403);
+    }
+
+    const scope = await resolveAccessibleStoreScope(ctx);
     return await withTenantDb(ctx.tenant.db_schema_name, ctx.staffProfileId, async (client) => {
+      const cur = await client.query<{ id: string; status: string; origin_store_id: string | null }>(
+        `SELECT id, status, origin_store_id FROM dispatch_waybills WHERE id = $1 FOR UPDATE`,
+        [parsed.data.id]
+      );
+      if ((cur.rowCount || 0) === 0) {
+        return NextResponse.json({ error: 'Guía no encontrada' }, { status: 404 });
+      }
+      const existing = cur.rows[0];
+      assertStoreInScope(scope, existing.origin_store_id, 'guía de despacho', { allowNullForGlobalOnly: true });
+      if (existing.status === 'VOIDED' || existing.status === 'DELIVERED') {
+        throw new TenantAuthError('Una guía finalizada o anulada no puede cambiar de estado.', 400);
+      }
+
       const up = await client.query(
         `UPDATE dispatch_waybills
          SET status = $1,
@@ -223,13 +289,22 @@ export async function PATCH(
          RETURNING *`,
         [parsed.data.status, parsed.data.id]
       );
-      if ((up.rowCount || 0) === 0) return NextResponse.json({ error: 'Guía no encontrada' }, { status: 404 });
+      await writeTenantAuditLog(client, {
+        actorId: ctx.staff.id,
+        actorName: ctx.staff.full_name,
+        actorRole: ctx.staff.role,
+        action: 'WAYBILL_STATUS_UPDATED',
+        entity: 'dispatch_waybill',
+        entityId: parsed.data.id,
+        oldData: { status: existing.status },
+        newData: { status: parsed.data.status },
+      });
       return NextResponse.json({ success: true, waybill: up.rows[0] });
     });
   } catch (err) {
-    if (err instanceof TenantAuthError) {
-      return NextResponse.json({ error: err.message }, { status: err.statusCode });
-    }
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Error actualizando guía' }, { status: 400 });
+    return safeApiErrorResponse(err, 'Error actualizando guía', {
+      defaultStatus: 400,
+      logLabel: '[fiscal/waybills PATCH]',
+    });
   }
 }

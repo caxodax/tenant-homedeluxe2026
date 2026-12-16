@@ -31,15 +31,18 @@ export function PosBatchPickerModal({
   useEffect(() => {
     if (!product) return;
     let cancelled = false;
-    setLoading(true);
-    setError(null);
     const qs = new URLSearchParams({ mode: 'pos_picker', product_id: product.id });
     if (storeId) qs.set('store_id', storeId);
     if (product.variant_id) qs.set('variant_id', product.variant_id);
 
-    fetch(`/api/tenant/${slug}/inventory/batches?${qs}`, { cache: 'no-store' })
-      .then((r) => r.json())
-      .then((data) => {
+    (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const r = await fetch(`/api/tenant/${slug}/inventory/batches?${qs}`, { cache: 'no-store' });
+        const data = await r.json();
         if (cancelled) return;
         if (!data.success) throw new Error(data.error || 'Error cargando lotes');
         setBatches(
@@ -50,13 +53,12 @@ export function PosBatchPickerModal({
             expiration_date: b.expiration_date ? String(b.expiration_date) : null,
           }))
         );
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : 'Sin conexión');
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setLoading(false);
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;

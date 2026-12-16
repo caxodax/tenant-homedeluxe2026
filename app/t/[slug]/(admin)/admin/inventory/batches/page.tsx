@@ -1,8 +1,9 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useState } from 'react';
-import { useParams } from 'next/navigation';
+import { Suspense, useCallback, useEffect, useState } from 'react';
+import { useParams, useSearchParams } from 'next/navigation';
+import { parseEnumParam, useUrlQuerySync } from '@/lib/ui/use-url-query-state';
 import { AlertTriangle, Layers, PackageCheck, Plus, ShieldAlert, TrendingUp, WifiOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { BatchesTables, type BatchTabKey } from './batches-tables';
@@ -10,11 +11,18 @@ import type { BatchProductOption, BatchStoreOption } from './batch-create-modal'
 
 const BatchCreateModal = dynamic(() => import('./batch-create-modal').then((m) => m.BatchCreateModal));
 
-export default function InventoryBatchesPage() {
+function InventoryBatchesInner() {
   const { slug } = useParams<{ slug: string }>();
-  const [tab, setTab] = useState<BatchTabKey>('VALUATION');
-  const [storeId, setStoreId] = useState('ALL');
-  const [searchBatch, setSearchBatch] = useState('');
+  const searchParams = useSearchParams();
+  const [tab, setTab] = useState<BatchTabKey>(() =>
+    parseEnumParam(searchParams.get('tab'), ['VALUATION', 'ALERTS', 'MARGINS', 'TRACEABILITY', 'OFFLINE'] as const, 'VALUATION')
+  );
+  const [storeId, setStoreId] = useState(() => searchParams.get('store_id') || 'ALL');
+  const [searchBatch, setSearchBatch] = useState(() => searchParams.get('q') ?? '');
+  useUrlQuerySync(
+    { tab, store_id: storeId, q: searchBatch.trim() },
+    { tab: 'VALUATION', store_id: 'ALL', q: '' }
+  );
   const [report, setReport] = useState<Record<string, unknown>>({});
   const [stores, setStores] = useState<BatchStoreOption[]>([]);
   const [products, setProducts] = useState<BatchProductOption[]>([]);
@@ -24,6 +32,7 @@ export default function InventoryBatchesPage() {
   }>>([]);
   const [currency, setCurrency] = useState('USD');
   const [createOpen, setCreateOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   const loadData = useCallback(async () => {
     try {
@@ -40,11 +49,19 @@ export default function InventoryBatchesPage() {
       setCurrency(data.settings?.primary_currency || 'USD');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Error cargando centro de lotes');
+    } finally {
+      setLoading(false);
     }
   }, [slug, storeId, searchBatch]);
 
   useEffect(() => {
-    loadData();
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadData();
+    });
+    return () => {
+      active = false;
+    };
   }, [loadData]);
 
   const summary = (report.summary as Record<string, unknown>) || {};
@@ -60,7 +77,7 @@ export default function InventoryBatchesPage() {
             Lotes, Vencimientos & Valuación PEPS
           </h1>
           <p className="text-xs text-stone-600 dark:text-zinc-400">
-            Kardex valorizado por lote real, alertas FEFO, margen bruto contra Fase 22 y trazabilidad proveedor ↔ cliente.
+            Kardex valorizado por lote real, alertas FEFO, margen bruto real y trazabilidad proveedor ↔ cliente.
           </p>
         </div>
 
@@ -68,7 +85,8 @@ export default function InventoryBatchesPage() {
           <select
             value={storeId}
             onChange={(e) => setStoreId(e.target.value)}
-            className="h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-xs font-bold text-stone-800 dark:text-zinc-200"
+            aria-label="Filtrar por sucursal"
+            className="min-h-11 sm:min-h-9 sm:h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-base sm:text-xs font-bold text-stone-800 dark:text-zinc-200"
           >
             {stores.length > 1 && <option value="ALL">Todas las sucursales</option>}
             {stores.map((s) => (
@@ -78,13 +96,20 @@ export default function InventoryBatchesPage() {
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
-            className="h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
+            className="min-h-11 sm:min-h-9 sm:h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
           >
             <Plus className="w-3.5 h-3.5" /> Nuevo Lote
           </button>
         </div>
       </div>
 
+      {loading ? (
+        <div role="status" aria-busy="true" aria-label="Cargando lotes y valuación" className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div key={i} className="h-24 rounded-2xl bg-stone-200/70 dark:bg-zinc-800/70 animate-pulse" />
+          ))}
+        </div>
+      ) : (
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {[
           {
@@ -126,6 +151,7 @@ export default function InventoryBatchesPage() {
           </div>
         ))}
       </div>
+      )}
 
       <div className="inline-flex flex-wrap gap-1 p-1 rounded-2xl bg-stone-200/70 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800">
         {([
@@ -139,7 +165,7 @@ export default function InventoryBatchesPage() {
             key={k}
             type="button"
             onClick={() => setTab(k)}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+            className={`min-h-11 sm:min-h-0 px-3.5 py-2 sm:py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
               tab === k ? 'bg-white dark:bg-zinc-800 text-stone-950 dark:text-white shadow-xs' : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white'
             }`}
           >
@@ -172,5 +198,13 @@ export default function InventoryBatchesPage() {
         />
       )}
     </div>
+  );
+}
+
+export default function InventoryBatchesPage() {
+  return (
+    <Suspense fallback={null}>
+      <InventoryBatchesInner />
+    </Suspense>
   );
 }

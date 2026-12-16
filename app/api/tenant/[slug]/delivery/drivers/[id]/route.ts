@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantDb } from '@/lib/db';
-import { requireTenantStaffApi, TenantAuthError } from '@/lib/auth/tenant-guard';
+import {
+  assertGlobalStoreAccess,
+  assertValidUuid,
+  requireTenantStaffApi,
+  TenantAuthError,
+} from '@/lib/auth/tenant-guard';
 import { DeliveryDriverInputSchema } from '@/lib/plugins/delivery-fleet';
+import { getErrorCode } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,7 +17,10 @@ export async function PATCH(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertValidUuid(id, 'ID de motorizado');
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertGlobalStoreAccess(ctx, 'gestión de flota de repartidores');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
     const body = await request.json();
 
@@ -24,7 +33,7 @@ export async function PATCH(
     }
 
     const updates: string[] = [];
-    const values: any[] = [];
+    const values: unknown[] = [];
     let idx = 1;
 
     for (const [key, val] of Object.entries(parsed.data)) {
@@ -60,11 +69,11 @@ export async function PATCH(
       success: true,
       driver: updatedDriver,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     if (error instanceof TenantAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.statusCode });
     }
-    if (error.code === '23505') {
+    if (getErrorCode(error) === '23505') {
       return NextResponse.json(
         { error: 'Ya existe un repartidor con ese documento de identidad' },
         { status: 409 }
@@ -81,7 +90,10 @@ export async function DELETE(
 ) {
   try {
     const { slug, id } = await params;
-    const { tenant } = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertValidUuid(id, 'ID de motorizado');
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'delivery_fleet');
+    assertGlobalStoreAccess(ctx, 'gestión de flota de repartidores');
+    const { tenant } = ctx;
     const schema = tenant.db_schema_name;
 
     await withTenantDb(schema, null, async (client) => {

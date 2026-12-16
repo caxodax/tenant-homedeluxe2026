@@ -1,3 +1,4 @@
+import { Suspense } from 'react';
 import { requireTenantStaff } from '@/lib/auth/tenant-guard';
 import { withTenantDb } from '@/lib/db';
 import { QuotesManager } from './quotes-manager';
@@ -10,16 +11,12 @@ export default async function SalesQuotesPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const { tenant, staff } = await requireTenantStaff(slug, 'quotes', 'sales_team');
+  const { tenant, staff, activePlugins } = await requireTenantStaff(slug, 'quotes', 'sales_team');
+  const isPluginActive = activePlugins.includes('sales_team');
+  const defaultSecondary = activePlugins.includes('local_venezuela') ? 'VES' : '';
 
-  const { isPluginActive, reps, primaryCurrency, secondaryCurrency, exchangeRate } =
+  const { reps, businessName, primaryCurrency, secondaryCurrency, exchangeRate } =
     await withTenantDb(tenant.db_schema_name, null, async (client) => {
-      // Verificar si sales_team está activo
-      const pRes = await client.query(`
-        SELECT 1 FROM platform.tenant_plugins 
-        WHERE tenant_id = $1 AND plugin_id IN ('sales_team', 'sales_commission') AND is_active = true
-      `, [tenant.id]);
-
       // Lazy check de quotes expiradas
       await client.query(`
         UPDATE ${tenant.db_schema_name}.sales_quotes
@@ -36,34 +33,37 @@ export default async function SalesQuotesPage({
         ORDER BY full_name ASC
       `);
 
-      // Configuración de monedas
+      // Configuración de monedas y marca
       const sRes = await client.query(`
-        SELECT primary_currency, secondary_currency, exchange_rate 
+        SELECT business_name, primary_currency, secondary_currency, exchange_rate 
         FROM ${tenant.db_schema_name}.settings 
         WHERE key = 'general' LIMIT 1
       `);
       const s = sRes.rows[0];
 
       return {
-        isPluginActive: pRes.rows.length > 0,
         reps: repsRes.rows,
+        businessName: s?.business_name || tenant.name || 'Nuestro comercio',
         primaryCurrency: s?.primary_currency || 'USD',
-        secondaryCurrency: s?.secondary_currency || 'BS',
-        exchangeRate: parseFloat(s?.exchange_rate || '1.0000'),
+        secondaryCurrency: s?.secondary_currency || defaultSecondary,
+        exchangeRate: s?.exchange_rate ? parseFloat(s.exchange_rate) : 0,
       };
     });
 
   return (
     <div className="space-y-6">
-      <QuotesManager
-        slug={slug}
-        currentUser={staff}
-        isPluginActive={isPluginActive}
-        salesReps={reps}
-        primaryCurrency={primaryCurrency}
-        secondaryCurrency={secondaryCurrency}
-        exchangeRate={exchangeRate}
-      />
+      <Suspense fallback={null}>
+        <QuotesManager
+          slug={slug}
+          currentUser={staff}
+          isPluginActive={isPluginActive}
+          salesReps={reps}
+          businessName={businessName}
+          primaryCurrency={primaryCurrency}
+          secondaryCurrency={secondaryCurrency}
+          exchangeRate={exchangeRate}
+        />
+      </Suspense>
     </div>
   );
 }

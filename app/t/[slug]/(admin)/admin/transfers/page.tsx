@@ -1,12 +1,33 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { generateIdempotencyKey } from '@/lib/idempotency';
 import { useParams } from 'next/navigation';
 import { toast } from 'sonner';
-import { ArrowLeftRight, Plus, Send, PackageCheck, Truck, X, Trash2, Sparkles } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeftRight,
+  Plus,
+  Send,
+  PackageCheck,
+  RefreshCw,
+  Search,
+  Truck,
+  X,
+  Trash2,
+  Sparkles,
+} from 'lucide-react';
+import { getCurrencySymbol } from '@/lib/utils';
+import {
+  DISCREPANCY_RESOLUTION_LABELS,
+  formatAdminEnum,
+} from '@/lib/admin/enum-labels';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { ModalPortal } from '@/components/ui/modal-portal';
+import { TablePaginationBar } from '@/components/ui/table';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { TransferReceiveModal } from './transfer-receive-modal';
 
 const WaybillIssueModal = dynamic(() =>
@@ -76,7 +97,7 @@ const STATUS_BADGE: Record<TransferStatus, { label: string; cls: string }> = {
   RECEIVED_PARTIAL: { label: 'Recibido Parcial', cls: 'bg-orange-500/10 text-orange-600' },
   RECEIVED: { label: 'Recibido', cls: 'bg-emerald-500/10 text-emerald-600' },
   REJECTED: { label: 'Rechazado', cls: 'bg-rose-500/10 text-rose-600' },
-  CANCELLED: { label: 'Cancelado', cls: 'bg-muted text-muted-foreground' },
+  CANCELLED: { label: 'Cancelado', cls: 'bg-stone-100 dark:bg-zinc-800 text-stone-600 dark:text-zinc-400' },
 };
 
 export default function TransfersAdminPage() {
@@ -88,11 +109,27 @@ export default function TransfersAdminPage() {
   const [originProducts, setOriginProducts] = useState<OriginProductOption[]>([]);
   const [loadingOriginStock, setLoadingOriginStock] = useState(false);
   const [transfers, setTransfers] = useState<TransferRow[]>([]);
+  const [primaryCurrency, setPrimaryCurrency] = useState('USD');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | TransferStatus>('ALL');
+  const [searchQ, setSearchQ] = useState('');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [pagination, setPagination] = useState({ total: 0, totalPages: 1 });
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
   const [receivingTransfer, setReceivingTransfer] = useState<TransferRow | null>(null);
   const [waybillTransfer, setWaybillTransfer] = useState<TransferRow | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [busyTransferId, setBusyTransferId] = useState<string | null>(null);
+  const [confirmCancelTransfer, setConfirmCancelTransfer] = useState<TransferRow | null>(null);
+  const createIdempotencyKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!modalOpen) {
+      createIdempotencyKeyRef.current = null;
+    }
+  }, [modalOpen]);
 
   const [originId, setOriginId] = useState('');
   const [destId, setDestId] = useState('');
@@ -100,34 +137,57 @@ export default function TransfersAdminPage() {
   const [items, setItems] = useState<Array<{ product_id: string; variant_id: string; quantity: number }>>([
     { product_id: '', variant_id: '', quantity: 1 },
   ]);
+  const initializedStoresRef = useRef(false);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const canOperateStore = (storeId: string) =>
     allowedStoreIds === null || allowedStoreIds.includes(storeId);
 
   const loadData = useCallback(async () => {
     if (!slug) return;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     setLoading(true);
+    setLoadError(null);
     try {
-      const res = await fetch(`/api/tenant/${slug}/transfers`);
+      const res = await fetch(`/api/tenant/${slug}/transfers?page=${page}&limit=${pageSize}`, {
+        signal: controller.signal,
+      });
       const data = await res.json();
-      if (data.success) {
-        setStores(data.stores || []);
-        setAllowedStoreIds(data.allowed_store_ids ?? null);
-        setTransfers(data.transfers || []);
-        if (data.stores?.length >= 2 && !originId) {
-          const hub = data.stores.find((s: StoreOption) => s.store_type === 'WAREHOUSE_HUB');
-          const firstOrigin = hub || data.stores[0];
-          const firstDest = data.stores.find((s: StoreOption) => s.id !== firstOrigin.id) || data.stores[1];
-          setOriginId(firstOrigin.id);
-          setDestId(firstDest.id);
-        }
+      if (controller.signal.aborted) return;
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'No se pudieron cargar los traslados');
       }
-    } catch {
-      toast.error('Error al cargar traslados');
+      setStores(data.stores || []);
+      setAllowedStoreIds(data.allowed_store_ids ?? null);
+      setTransfers(data.transfers || []);
+      if (data.primary_currency) setPrimaryCurrency(String(data.primary_currency));
+      setPagination({
+        total: data.pagination?.total ?? (data.transfers?.length || 0),
+        totalPages: data.pagination?.totalPages ?? 1,
+      });
+      if (data.stores?.length >= 2 && !initializedStoresRef.current) {
+        initializedStoresRef.current = true;
+        const hub = data.stores.find((s: StoreOption) => s.store_type === 'WAREHOUSE_HUB');
+        const firstOrigin = hub || data.stores[0];
+        const firstDest = data.stores.find((s: StoreOption) => s.id !== firstOrigin.id) || data.stores[1];
+        setOriginId(firstOrigin.id);
+        setDestId(firstDest.id);
+      }
+    } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Error al cargar traslados';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  }, [slug, originId]);
+  }, [slug, page, pageSize]);
 
   const loadOriginStock = useCallback(async (targetOriginId: string) => {
     if (!slug || !targetOriginId) return;
@@ -148,16 +208,26 @@ export default function TransfersAdminPage() {
   }, [slug]);
 
   useEffect(() => {
-    loadData();
+    const id = window.setTimeout(() => {
+      void loadData();
+    }, 0);
+    return () => {
+      window.clearTimeout(id);
+      loadAbortRef.current?.abort();
+    };
   }, [loadData]);
 
   useEffect(() => {
-    if (modalOpen && originId) {
-      loadOriginStock(originId);
-    }
+    if (!modalOpen || !originId) return;
+    const id = window.setTimeout(() => {
+      void loadOriginStock(originId);
+    }, 0);
+    return () => window.clearTimeout(id);
   }, [modalOpen, originId, loadOriginStock]);
 
   const handleAction = async (transferId: string, action: 'DISPATCH' | 'CANCEL') => {
+    if (busyTransferId === transferId) return;
+    setBusyTransferId(transferId);
     try {
       const res = await fetch(`/api/tenant/${slug}/transfers`, {
         method: 'PATCH',
@@ -174,9 +244,12 @@ export default function TransfersAdminPage() {
           ? 'Mercancía despachada hacia Tránsito'
           : 'Traslado cancelado'
       );
+      if (action === 'CANCEL') setConfirmCancelTransfer(null);
       loadData();
     } catch {
       toast.error('Error de conexión');
+    } finally {
+      setBusyTransferId(null);
     }
   };
 
@@ -223,6 +296,9 @@ export default function TransfersAdminPage() {
 
     setSubmitting(true);
     try {
+      const idempotencyKey =
+        createIdempotencyKeyRef.current ??
+        (createIdempotencyKeyRef.current = generateIdempotencyKey());
       const res = await fetch(`/api/tenant/${slug}/transfers`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -232,6 +308,7 @@ export default function TransfersAdminPage() {
           notes: notes || null,
           initial_status: mode === 'REQUESTED' ? 'REQUESTED' : 'DRAFT',
           auto_dispatch: mode === 'DISPATCH_NOW',
+          idempotency_key: idempotencyKey,
           items: validItems.map((i) => ({
             product_id: i.product_id,
             variant_id: i.variant_id || null,
@@ -239,6 +316,9 @@ export default function TransfersAdminPage() {
           })),
         }),
       });
+      if (res.ok || res.status < 500) {
+        createIdempotencyKeyRef.current = null;
+      }
       const data = await res.json();
       if (!res.ok) {
         toast.error(data.error || 'Error al crear traslado');
@@ -263,16 +343,28 @@ export default function TransfersAdminPage() {
   };
 
   const hasResupplyConfigured = stores.some((s) => Boolean(s.resupply_from_store_id));
+  const priSym = getCurrencySymbol(primaryCurrency);
+  const filteredTransfers = transfers.filter((tr) => {
+    if (statusFilter !== 'ALL' && tr.status !== statusFilter) return false;
+    const q = searchQ.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      tr.transfer_number.toLowerCase().includes(q) ||
+      tr.origin_store_name.toLowerCase().includes(q) ||
+      tr.destination_store_name.toLowerCase().includes(q)
+    );
+  });
+  const isModalDirty = Boolean(notes.trim() || items.some((i) => Boolean(i.product_id)));
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
-            <ArrowLeftRight className="h-6 w-6 text-primary" />
+            <ArrowLeftRight className="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
             Traslados y Tránsito entre Sedes
           </h1>
-          <p className="text-sm text-muted-foreground mt-1">
+          <p className="text-sm text-stone-500 dark:text-zinc-400 mt-1">
             Solicitudes Pull, despacho valorizado en tránsito, backorders y mermas en ruta.
           </p>
         </div>
@@ -283,7 +375,7 @@ export default function TransfersAdminPage() {
               variant="outline"
               onClick={handleSmartPull}
               disabled={submitting || stores.length < 2}
-              className="gap-2"
+              className="min-h-11 sm:min-h-0 sm:h-9 gap-2"
             >
               <Sparkles className="h-4 w-4 text-sky-600" />
               Auto-Reabastecer (Pull)
@@ -292,7 +384,7 @@ export default function TransfersAdminPage() {
           <Button
             onClick={() => setModalOpen(true)}
             disabled={stores.length < 2}
-            className="gap-2"
+            className="min-h-11 sm:min-h-0 sm:h-9 gap-2"
           >
             <Plus className="h-4 w-4" />
             {stores.length < 2 ? 'Requiere 2+ sucursales' : 'Nuevo Traslado'}
@@ -300,19 +392,66 @@ export default function TransfersAdminPage() {
         </div>
       </div>
 
+      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+        <div className="relative flex-1 sm:max-w-xs">
+          <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <Input
+            type="text"
+            aria-label="Buscar traslado"
+            placeholder="Buscar número o sede..."
+            value={searchQ}
+            onChange={(e) => setSearchQ(e.target.value)}
+            className="pl-9 min-h-11 sm:min-h-0 sm:h-9 text-base sm:text-xs"
+          />
+        </div>
+        <select
+          aria-label="Filtrar traslados por estado"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value as 'ALL' | TransferStatus)}
+          className="min-h-11 sm:min-h-0 sm:h-9 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-base sm:text-xs font-medium text-stone-900 dark:text-zinc-100"
+        >
+          <option value="ALL">Todos los estados</option>
+          {(Object.entries(STATUS_BADGE) as Array<[TransferStatus, { label: string; cls: string }]>).map(
+            ([key, val]) => (
+              <option key={key} value={key}>
+                {val.label}
+              </option>
+            )
+          )}
+        </select>
+      </div>
+
       {loading ? (
-        <div className="space-y-3">
+        <div className="space-y-3" aria-busy="true" aria-label="Cargando traslados">
           {[1, 2].map((i) => (
             <div key={i} className="h-28 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-[#141416] animate-pulse" />
           ))}
         </div>
-      ) : transfers.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-stone-300 dark:border-zinc-700 bg-white/60 dark:bg-[#141416]/60 p-12 text-center text-muted-foreground">
-          No hay traslados de mercancía registrados aún.
+      ) : loadError ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50/40 dark:bg-rose-950/20 p-6 text-center space-y-3"
+        >
+          <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
+          <div>
+            <p className="font-bold text-sm text-stone-900 dark:text-white">No se pudieron cargar los traslados</p>
+            <p className="text-xs text-stone-500 dark:text-zinc-400 mt-1">{loadError}</p>
+          </div>
+          <Button
+            type="button"
+            onClick={() => void loadData()}
+            className="min-h-11 sm:min-h-9 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Reintentar
+          </Button>
+        </div>
+      ) : filteredTransfers.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-stone-300 dark:border-zinc-700 bg-white/60 dark:bg-[#141416]/60 p-12 text-center text-stone-500 dark:text-zinc-400">
+          No hay traslados de mercancía que coincidan con el filtro.
         </div>
       ) : (
         <div className="space-y-3">
-          {transfers.map((tr) => {
+          {filteredTransfers.map((tr) => {
             const badge = STATUS_BADGE[tr.status] || STATUS_BADGE.DRAFT;
             const totalCost = Number(tr.total_cost_primary || 0);
             const canDispatch =
@@ -341,8 +480,8 @@ export default function TransfersAdminPage() {
                       </span>
                     )}
                     {totalCost > 0 && (
-                      <span className="text-xs font-mono text-muted-foreground">
-                        Costo: {totalCost.toFixed(2)}
+                      <span className="text-xs font-mono text-stone-500 dark:text-zinc-400">
+                        Costo: {priSym}{totalCost.toFixed(2)}
                       </span>
                     )}
                   </div>
@@ -351,18 +490,18 @@ export default function TransfersAdminPage() {
                   </div>
                 </div>
 
-                <div className="text-xs text-muted-foreground space-y-1">
+                <div className="text-xs text-stone-500 dark:text-zinc-400 space-y-1">
                   {tr.items.map((it) => (
-                    <div key={it.id} className="flex justify-between gap-2 border-b border-border/40 py-1 last:border-0">
+                    <div key={it.id} className="flex justify-between gap-2 border-b border-stone-200/70 dark:border-zinc-800/70 py-1 last:border-0">
                       <span>
                         {it.product_name} {it.variant_name ? `(${it.variant_name})` : ''}
                         {it.discrepancy_resolution && it.discrepancy_resolution !== 'NONE' && (
                           <span className="ml-2 text-[11px] text-amber-600 font-medium">
-                            [{it.discrepancy_resolution}]
+                            [{formatAdminEnum(DISCREPANCY_RESOLUTION_LABELS, it.discrepancy_resolution)}]
                           </span>
                         )}
                       </span>
-                      <span className="font-mono font-medium text-foreground shrink-0">
+                      <span className="font-mono font-medium text-stone-950 dark:text-white shrink-0">
                         {Number(it.quantity_dispatched)} und
                         {it.quantity_received !== null && ` (Recibido: ${Number(it.quantity_received)})`}
                       </span>
@@ -370,24 +509,35 @@ export default function TransfersAdminPage() {
                   ))}
                 </div>
 
-                <div className="flex justify-end gap-2 pt-1">
+                <div className="flex flex-wrap justify-end gap-2 pt-1">
                   {canCancel && (
-                    <Button size="sm" variant="ghost" onClick={() => handleAction(tr.id, 'CANCEL')}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busyTransferId === tr.id}
+                      onClick={() => setConfirmCancelTransfer(tr)}
+                      className="min-h-11 sm:min-h-8"
+                    >
                       Cancelar
                     </Button>
                   )}
                   {canDispatch && (
-                    <Button size="sm" onClick={() => handleAction(tr.id, 'DISPATCH')} className="gap-1.5">
+                    <Button
+                      size="sm"
+                      disabled={busyTransferId === tr.id}
+                      onClick={() => handleAction(tr.id, 'DISPATCH')}
+                      className="min-h-11 sm:min-h-8 gap-1.5"
+                    >
                       <Send className="h-3.5 w-3.5" /> Despachar
                     </Button>
                   )}
                   {canReceive && (
-                    <Button size="sm" onClick={() => setReceivingTransfer(tr)} className="gap-1.5">
+                    <Button size="sm" onClick={() => setReceivingTransfer(tr)} className="min-h-11 sm:min-h-8 gap-1.5">
                       <PackageCheck className="h-3.5 w-3.5" /> Confirmar Recepción
                     </Button>
                   )}
                   {['DISPATCHED', 'RECEIVED_PARTIAL', 'RECEIVED'].includes(tr.status) && (
-                    <Button size="sm" variant="outline" onClick={() => setWaybillTransfer(tr)} className="gap-1.5">
+                    <Button size="sm" variant="outline" onClick={() => setWaybillTransfer(tr)} className="min-h-11 sm:min-h-8 gap-1.5">
                       <Truck className="h-3.5 w-3.5" /> Emitir Guía
                     </Button>
                   )}
@@ -396,6 +546,22 @@ export default function TransfersAdminPage() {
             );
           })}
         </div>
+      )}
+
+      {(pagination.total > 0 || transfers.length > 0) && (
+        <TablePaginationBar
+          page={page}
+          totalPages={pagination.totalPages}
+          totalItems={pagination.total}
+          pageSize={pageSize}
+          onPageChange={setPage}
+          onPageSizeChange={(size) => {
+            setPageSize(size);
+            setPage(1);
+          }}
+          itemLabel="traslados"
+          isLoading={loading}
+        />
       )}
 
       {receivingTransfer && (
@@ -421,20 +587,28 @@ export default function TransfersAdminPage() {
       )}
 
       {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 text-stone-950 dark:text-zinc-100 rounded-2xl w-full max-w-lg p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
+        <ModalPortal
+          isOpen={modalOpen}
+          onClose={() => !submitting && setModalOpen(false)}
+          closeOnBackdropClick={!submitting}
+          closeOnEscape={!submitting}
+          isDirty={isModalDirty}
+          ariaLabel="Nueva Guía de Traslado"
+        >
+          <div className="bg-white dark:bg-[#141416] border border-stone-200 dark:border-zinc-800 text-stone-950 dark:text-zinc-100 rounded-2xl w-full max-w-lg p-6 space-y-4 shadow-2xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-semibold">Nueva Guía de Traslado</h2>
-              <button onClick={() => setModalOpen(false)} className="text-muted-foreground hover:text-foreground">
+              <button type="button" onClick={() => setModalOpen(false)} aria-label="Cerrar guía de traslado" className="min-w-11 min-h-11 sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center text-stone-500 dark:text-zinc-400 hover:text-stone-950 dark:hover:text-white cursor-pointer">
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="text-xs font-medium">Sede Origen</label>
+                <label htmlFor="transfer-origin" className="text-xs font-medium block mb-1">Sede Origen</label>
                 <select
-                  className="w-full h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-sm"
+                  id="transfer-origin"
+                  className="w-full min-h-11 sm:min-h-0 sm:h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-base sm:text-sm"
                   value={originId}
                   onChange={(e) => setOriginId(e.target.value)}
                 >
@@ -444,9 +618,10 @@ export default function TransfersAdminPage() {
                 </select>
               </div>
               <div>
-                <label className="text-xs font-medium">Sede Destino</label>
+                <label htmlFor="transfer-dest" className="text-xs font-medium block mb-1">Sede Destino</label>
                 <select
-                  className="w-full h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-sm"
+                  id="transfer-dest"
+                  className="w-full min-h-11 sm:min-h-0 sm:h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-base sm:text-sm"
                   value={destId}
                   onChange={(e) => setDestId(e.target.value)}
                 >
@@ -467,6 +642,7 @@ export default function TransfersAdminPage() {
                   size="sm"
                   variant="ghost"
                   onClick={() => setItems([...items, { product_id: '', variant_id: '', quantity: 1 }])}
+                  className="min-h-11 sm:min-h-8"
                 >
                   + Agregar ítem
                 </Button>
@@ -479,9 +655,12 @@ export default function TransfersAdminPage() {
               {items.map((it, idx) => {
                 const prod = originProducts.find((p) => p.id === it.product_id);
                 return (
-                  <div key={idx} className="flex gap-2 items-center">
+                  <div
+                    key={idx}
+                    className="grid grid-cols-1 sm:flex gap-2 sm:items-center p-2.5 sm:p-0 rounded-xl sm:rounded-none border sm:border-0 border-stone-200/80 dark:border-zinc-800/80 bg-stone-50/50 sm:bg-transparent dark:bg-zinc-900/40 sm:dark:bg-transparent"
+                  >
                     <select
-                      className="flex-1 h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-sm"
+                      className="w-full sm:flex-1 min-h-11 sm:min-h-0 sm:h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-base sm:text-sm"
                       value={it.product_id}
                       onChange={(e) => {
                         const next = [...items];
@@ -499,7 +678,7 @@ export default function TransfersAdminPage() {
 
                     {prod && prod.variants.length > 0 && (
                       <select
-                        className="w-36 h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-sm"
+                        className="w-full sm:w-36 min-h-11 sm:min-h-0 sm:h-9 rounded-md border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-base sm:text-sm"
                         value={it.variant_id}
                         onChange={(e) => {
                           const next = [...items];
@@ -516,58 +695,80 @@ export default function TransfersAdminPage() {
                       </select>
                     )}
 
-                    <Input
-                      type="number"
-                      min={0.001}
-                      step="any"
-                      className="w-20"
-                      value={it.quantity}
-                      onChange={(e) => {
-                        const next = [...items];
-                        next[idx] = { ...next[idx], quantity: Number(e.target.value) };
-                        setItems(next);
-                      }}
-                    />
+                    <div className="flex items-center gap-2 sm:contents">
+                      <Input
+                        type="number"
+                        min={0.001}
+                        step="any"
+                        className="flex-1 sm:w-20 min-h-11 sm:min-h-0 text-base sm:text-sm"
+                        value={it.quantity}
+                        onChange={(e) => {
+                          const next = [...items];
+                          next[idx] = { ...next[idx], quantity: Number(e.target.value) };
+                          setItems(next);
+                        }}
+                      />
 
-                    {items.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setItems(items.filter((_, i) => i !== idx))}
-                        className="text-muted-foreground hover:text-destructive"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    )}
+                      {items.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setItems(items.filter((_, i) => i !== idx))}
+                          aria-label="Quitar ítem"
+                          className="min-h-11 min-w-11 sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center rounded-lg text-stone-500 dark:text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}
             </div>
 
             <div>
-              <label className="text-xs font-medium">Notas (Opcional)</label>
-              <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Motivo del traslado..." />
+              <label htmlFor="transfer-notes" className="text-xs font-medium block mb-1">Notas (Opcional)</label>
+              <Input id="transfer-notes" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Motivo del traslado..." className="min-h-11 sm:min-h-0" />
             </div>
 
             <div className="flex flex-wrap justify-end gap-2 pt-2">
               {canOperateStore(destId) && (
-                <Button type="button" variant="outline" disabled={submitting} onClick={() => handleCreate('REQUESTED')}>
+                <Button type="button" variant="outline" disabled={submitting} onClick={() => handleCreate('REQUESTED')} className="min-h-11 sm:min-h-9">
                   Solicitar (Pull)
                 </Button>
               )}
               {canOperateStore(originId) && (
                 <>
-                  <Button type="button" variant="outline" disabled={submitting} onClick={() => handleCreate('DRAFT')}>
+                  <Button type="button" variant="outline" disabled={submitting} onClick={() => handleCreate('DRAFT')} className="min-h-11 sm:min-h-9">
                     Guardar Borrador
                   </Button>
-                  <Button type="button" disabled={submitting} onClick={() => handleCreate('DISPATCH_NOW')}>
+                  <Button type="button" disabled={submitting} onClick={() => handleCreate('DISPATCH_NOW')} className="min-h-11 sm:min-h-9">
                     {submitting ? 'Procesando...' : 'Despachar Ahora'}
                   </Button>
                 </>
               )}
             </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
+
+      <ConfirmDialog
+        isOpen={Boolean(confirmCancelTransfer)}
+        title="Cancelar traslado entre sedes"
+        description={
+          confirmCancelTransfer
+            ? `¿Seguro que deseas cancelar el traslado ${confirmCancelTransfer.transfer_number} (${confirmCancelTransfer.origin_store_name} → ${confirmCancelTransfer.destination_store_name})?`
+            : ''
+        }
+        confirmLabel="Sí, cancelar traslado"
+        variant="danger"
+        busy={Boolean(confirmCancelTransfer && busyTransferId === confirmCancelTransfer.id)}
+        onConfirm={() => {
+          if (confirmCancelTransfer) void handleAction(confirmCancelTransfer.id, 'CANCEL');
+        }}
+        onCancel={() => {
+          if (!busyTransferId) setConfirmCancelTransfer(null);
+        }}
+      />
     </div>
   );
 }
