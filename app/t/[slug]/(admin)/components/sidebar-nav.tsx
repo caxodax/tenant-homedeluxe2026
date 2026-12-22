@@ -105,14 +105,7 @@ export function SidebarNav({
       <div className="space-y-4">
         {sections.map((section) => {
           const visibleItems = section.items;
-<<<<<<< ours
-          const hasActiveChild = visibleItems.some((item) =>
-            isNavItemActive(pathname, basePath, item.href, allVisibleHrefs)
-          );
-          const isExpanded = !collapsedSections[section.title] || hasActiveChild;
-=======
           const isExpanded = !collapsedSections[section.title];
->>>>>>> theirs
 
           return (
             <div key={section.title} className="space-y-1">

@@ -335,8 +335,6 @@ function RatesAdminPageInner() {
         liveUsdt={liveUsdt}
         onOpenManualModal={() => setIsManualModalOpen(true)}
       />
-<<<<<<< ours
-=======
 
       {missingRateLabels.length > 0 && (
         <div
@@ -353,7 +351,6 @@ function RatesAdminPageInner() {
           </div>
         </div>
       )}
->>>>>>> theirs
 
       {/* ========================================================================= */}
       {/* 3. HISTÓRICO DE TASAS DIARIAS                                            */}

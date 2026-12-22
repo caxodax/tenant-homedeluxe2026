@@ -40,10 +40,7 @@ import { ROLE_LABELS_ES, type StaffRole } from '@/lib/auth/rbac';
 import { getCurrencySymbol } from '@/lib/utils';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
-<<<<<<< ours
-=======
 import { ResponsiveDataView } from '@/components/ui/responsive-data-view';
->>>>>>> theirs
 
 export interface QuoteItemRow {
   id: string;
@@ -417,93 +414,6 @@ export function QuotesManager({
         </div>
       ) : (
         <div className="space-y-3">
-<<<<<<< ours
-          {/* Vista Tabla Desktop */}
-          <div className="hidden md:block rounded-2xl border border-stone-200/80 dark:border-zinc-800/80 bg-white dark:bg-[#141416] overflow-hidden shadow-xs">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-stone-200/80 dark:border-zinc-800/80 bg-stone-50/50 dark:bg-zinc-900/40 text-[11px] font-extrabold uppercase text-stone-500 dark:text-zinc-400 tracking-wider">
-                    <th className="py-3 px-4">Correlativo</th>
-                    <th className="py-3 px-4">Cliente</th>
-                    <th className="py-3 px-4">Vendedor</th>
-                    <th className="py-3 px-4">Estado</th>
-                    <th className="py-3 px-4 text-right">Total ({primaryCurrency})</th>
-                    <th className="py-3 px-4">Validez / Creado</th>
-                    <th className="py-3 px-4 text-right">Acciones</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 dark:divide-zinc-800/60 text-xs">
-                  {quotes.map((q) => {
-                    const total = parseFloat(String(q.total_primary)).toFixed(2);
-                    const st = STATUS_MAP[q.status] || { label: q.status, className: '' };
-                    const isClosed = q.status === 'CONVERTED' || q.status === 'REJECTED' || q.status === 'EXPIRED';
-
-                    return (
-                      <tr key={q.id} className="hover:bg-stone-50/50 dark:hover:bg-zinc-900/30 transition-colors">
-                        <td className="py-3 px-4">
-                          <Link
-                            href={`/t/${slug}/admin/sales/quotes/${q.id}`}
-                            className="font-mono font-black text-stone-950 dark:text-white hover:text-emerald-600 dark:hover:text-emerald-400 transition"
-                          >
-                            {q.quote_number}
-                          </Link>
-                          <span className="block text-[10px] text-stone-400 font-medium">
-                            {q.items_count} producto(s)
-                          </span>
-                        </td>
-
-                        <td className="py-3 px-4">
-                          <p className="font-bold text-stone-900 dark:text-zinc-100">{q.customer_name}</p>
-                          <p className="text-[11px] text-stone-500 dark:text-zinc-400 flex items-center gap-1 mt-0.5">
-                            <Phone className="w-3 h-3 text-emerald-600 shrink-0" />
-                            {q.customer_whatsapp}
-                          </p>
-                        </td>
-
-                        <td className="py-3 px-4 text-stone-600 dark:text-zinc-300 font-medium">
-                          {q.sales_rep_name || 'Venta Directa'}
-                        </td>
-
-                        <td className="py-3 px-4">
-                          <span className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-bold border ${st.className}`}>
-                            {st.label}
-                          </span>
-                          {q.converted_order_number && (
-                            <span className="block text-[10px] text-purple-600 dark:text-purple-400 font-mono font-semibold mt-0.5">
-                              {q.converted_order_number}
-                            </span>
-                          )}
-                        </td>
-
-                        <td className="py-3 px-4 text-right font-mono font-black text-sm text-stone-950 dark:text-white">
-                          {getCurrencySymbol(primaryCurrency)}{total}
-                          {parseFloat(String(q.discount_primary)) > 0 && (
-                            <span className="block text-[10px] text-emerald-600 font-semibold">
-                              Desc: -{getCurrencySymbol(primaryCurrency)}{parseFloat(String(q.discount_primary)).toFixed(2)}
-                            </span>
-                          )}
-                        </td>
-
-                        <td className="py-3 px-4 text-stone-500 dark:text-zinc-400 text-[11px]">
-                          <div>Creado: {new Date(q.created_at).toLocaleDateString('es-ES')}</div>
-                          {q.expires_at && (
-                            <div className="text-[10px] text-amber-600 dark:text-amber-400 font-medium">
-                              Expira: {new Date(q.expires_at).toLocaleDateString('es-ES')}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="py-3 px-4 text-right">
-                          <div className="flex items-center justify-end gap-1">
-                            <Link href={`/t/${slug}/admin/sales/quotes/${q.id}`}>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                className="w-8 h-8 p-0 text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-zinc-800"
-                                title="Ver Comprobante"
-                                aria-label="Ver Comprobante"
-=======
           <ResponsiveDataView
             items={quotes}
             getKey={(q) => q.id}
@@ -535,7 +445,6 @@ export function QuotesManager({
                               <Link
                                 href={`/t/${slug}/admin/sales/quotes/${q.id}`}
                                 className="font-mono font-black text-stone-950 dark:text-white hover:text-emerald-600 dark:hover:text-emerald-400 transition"
->>>>>>> theirs
                               >
                                 {q.quote_number}
                               </Link>
@@ -627,56 +536,13 @@ export function QuotesManager({
                                 <Button
                                   variant="outline"
                                   size="sm"
-<<<<<<< ours
-                                  className="w-8 h-8 p-0 text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/40"
-                                  title="Editar Cotización"
-                                  aria-label="Editar Cotización"
-=======
                                   onClick={() => handleDuplicate(q.id)}
                                   className="w-8 h-8 p-0 text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white"
                                   title="Duplicar Cotización"
                                   aria-label="Duplicar Cotización"
->>>>>>> theirs
                                 >
                                   <Copy className="w-4 h-4" />
                                 </Button>
-<<<<<<< ours
-                              </Link>
-                            )}
-
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => handleDuplicate(q.id)}
-                              className="w-8 h-8 p-0 text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white"
-                              title="Duplicar Cotización"
-                              aria-label="Duplicar Cotización"
-                            >
-                              <Copy className="w-4 h-4" />
-                            </Button>
-
-                            {!isClosed && (
-                              <Button
-                                size="sm"
-                                onClick={() => handleConvertToOrder(q.id, q.quote_number)}
-                                className="w-8 h-8 p-0 bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 text-purple-700 dark:text-purple-300 hover:bg-purple-600 hover:text-white transition"
-                                title="Convertir a Pedido"
-                                aria-label="Convertir a Pedido"
-                              >
-                                <ShoppingBag className="w-4 h-4" />
-                              </Button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-=======
->>>>>>> theirs
 
                                 {!isClosed && (
                                   <Button

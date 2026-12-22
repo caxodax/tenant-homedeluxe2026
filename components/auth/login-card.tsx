@@ -88,13 +88,8 @@ export function LoginCard({
             className="min-h-11 sm:min-h-9 text-xs font-bold text-stone-700 dark:text-zinc-300 hover:text-stone-950 dark:hover:text-white px-3 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200/70 dark:bg-zinc-800/80 dark:hover:bg-zinc-700/80 border border-stone-200/80 dark:border-zinc-700/80 transition-colors inline-flex items-center gap-1.5"
           >
             <Store className="w-3.5 h-3.5" />
-<<<<<<< ours
-            <span className="hidden sm:inline">Ir a Vitrina</span>
-            <span className="sm:hidden">Vitrina</span>
-=======
             <span className="hidden sm:inline">Ir al Catálogo</span>
             <span className="sm:hidden">Catálogo</span>
->>>>>>> theirs
           </Link>
         )}
         <ThemeToggle />

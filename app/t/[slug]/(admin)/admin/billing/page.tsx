@@ -3,19 +3,6 @@
 import dynamic from 'next/dynamic';
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
-<<<<<<< ours
-import {
-  parseEnumParam,
-  parsePositiveIntParam,
-  useUrlQuerySync,
-} from '@/lib/ui/use-url-query-state';
-import {
-  parseSortParam,
-  toggleSort,
-  type SortState,
-} from '@/lib/ui/table-helpers';
-=======
->>>>>>> theirs
 import {
   parseEnumParam,
   parsePositiveIntParam,
@@ -33,11 +20,8 @@ import {
 import { toast } from 'sonner';
 import { DEFAULT_BILLING_POLICY, type TenantBillingPolicy } from '@/lib/fiscal/types';
 import { BillingTables, type DocSortKey } from './billing-tables';
-<<<<<<< ours
-=======
 import { FiscalBooksExportBar, type FiscalBooksStoreOption } from './fiscal-books-export-bar';
 import type { BillingIssueSeriesOption } from './billing-issue-modal';
->>>>>>> theirs
 
 const BillingIssueModal = dynamic(() => import('./billing-issue-modal').then((m) => m.BillingIssueModal));
 const BillingCreditVoidModal = dynamic(() => import('./billing-credit-void-modal').then((m) => m.BillingCreditVoidModal));
@@ -124,10 +108,6 @@ function AdminBillingPageInner() {
     if (sumR.success) setSummary(sumR.summary || {});
   }, [slug]);
 
-<<<<<<< ours
-  const loadCatalog = useCallback(async () => {
-    const [serR, taxR] = await Promise.all([
-=======
   const loadPendingContingencies = useCallback(async () => {
     try {
       const res = await fetch(`/api/tenant/${slug}/fiscal/documents?contingency_pending=true&limit=50`, { cache: 'no-store' });
@@ -142,7 +122,6 @@ function AdminBillingPageInner() {
 
   const loadCatalog = useCallback(async () => {
     const [serR, taxR, pmR] = await Promise.all([
->>>>>>> theirs
       fetch(`/api/tenant/${slug}/fiscal/series`, { cache: 'no-store' }).then((r) => r.json()),
       fetch(`/api/tenant/${slug}/fiscal/taxes`, { cache: 'no-store' }).then((r) => r.json()),
       fetch(`/api/admin/${slug}/payment-methods`, { cache: 'no-store' }).then((r) => r.json()).catch(() => null),
@@ -166,12 +145,9 @@ function AdminBillingPageInner() {
       setTaxRates(taxR.tax_rates || []);
       setConcepts(taxR.withholding_concepts || []);
     }
-<<<<<<< ours
-=======
     if (typeof serR.is_local_venezuela !== 'boolean' && pmR && Array.isArray(pmR.active_plugins)) {
       setIsLocalVenezuela(pmR.active_plugins.includes('local_venezuela'));
     }
->>>>>>> theirs
   }, [slug]);
 
   const loadDocuments = useCallback(async () => {
@@ -214,16 +190,10 @@ function AdminBillingPageInner() {
   useEffect(() => {
     const id = window.setTimeout(() => {
       void loadCatalog();
-<<<<<<< ours
-    }, 0);
-    return () => window.clearTimeout(id);
-  }, [loadCatalog]);
-=======
       void loadPendingContingencies();
     }, 0);
     return () => window.clearTimeout(id);
   }, [loadCatalog, loadPendingContingencies]);
->>>>>>> theirs
 
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -316,31 +286,6 @@ function AdminBillingPageInner() {
             Facturas fiscales, notas de entrega, retenciones y libros del período
           </p>
         </div>
-<<<<<<< ours
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setWhtOpen(true)}
-            className="min-h-11 sm:min-h-0 sm:h-9 px-3 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-          >
-            <Receipt className="w-3.5 h-3.5" /> Retención
-          </button>
-          <button
-            type="button"
-            onClick={() => setWbOpen(true)}
-            className="min-h-11 sm:min-h-0 sm:h-9 px-3 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-stone-800 dark:text-zinc-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-          >
-            <Truck className="w-3.5 h-3.5" /> Guía
-          </button>
-          <button
-            type="button"
-            onClick={() => setIssueOpen(true)}
-            className="min-h-11 sm:min-h-0 sm:h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs"
-          >
-            <Plus className="w-3.5 h-3.5" /> Emitir Doc.
-          </button>
-        </div>
-=======
         {canWriteFiscal && (
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -366,7 +311,6 @@ function AdminBillingPageInner() {
             </button>
           </div>
         )}
->>>>>>> theirs
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-stone-200/80 dark:divide-zinc-800 rounded-xl bg-white dark:bg-[#141416] border border-stone-200/80 dark:border-zinc-800">
@@ -390,10 +334,6 @@ function AdminBillingPageInner() {
         ))}
       </div>
 
-<<<<<<< ours
-      <div className="flex w-full sm:w-auto sm:inline-flex overflow-x-auto flex-nowrap gap-1 p-1 rounded-2xl bg-stone-200/70 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800">
-        {(['DOCUMENTS', 'WITHHOLDINGS', 'WAYBILLS', 'SETTINGS'] as TabKey[]).map((k) => (
-=======
       {isLocalVenezuela && (
         <FiscalBooksExportBar slug={slug} stores={stores as unknown as FiscalBooksStoreOption[]} />
       )}
@@ -482,16 +422,11 @@ function AdminBillingPageInner() {
 
       <div className="border-b border-stone-200 dark:border-zinc-800 flex overflow-x-auto flex-nowrap gap-5">
         {(['DOCUMENTS', 'WITHHOLDINGS', 'WAYBILLS', ...(canManageSettings ? ['SETTINGS'] : [])] as TabKey[]).map((k) => (
->>>>>>> theirs
           <button
             key={k}
             type="button"
             onClick={() => setTab(k)}
-<<<<<<< ours
-            className={`shrink-0 whitespace-nowrap min-h-11 sm:min-h-0 px-3.5 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
-=======
             className={`shrink-0 whitespace-nowrap min-h-11 sm:min-h-0 pb-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
->>>>>>> theirs
               tab === k
                 ? 'border-stone-950 dark:border-white text-stone-950 dark:text-white'
                 : 'border-transparent text-stone-500 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white'
@@ -506,11 +441,7 @@ function AdminBillingPageInner() {
         <div className="rounded-xl bg-white dark:bg-[#141416] border border-stone-200/80 dark:border-zinc-800 overflow-hidden">
           <div className="flex flex-wrap items-center gap-2.5 px-4 py-3 border-b border-stone-200/80 dark:border-zinc-800 bg-stone-50/40 dark:bg-zinc-900/30">
             <select
-<<<<<<< ours
-              className="min-h-11 sm:min-h-0 sm:h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-base sm:text-xs font-bold text-stone-800 dark:text-zinc-200"
-=======
               className="min-h-11 sm:min-h-0 sm:h-9 rounded-lg border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-base sm:text-xs font-medium text-stone-800 dark:text-zinc-200"
->>>>>>> theirs
               value={docTypeFilter}
               onChange={(e) => {
                 setDocTypeFilter(e.target.value);
@@ -527,13 +458,8 @@ function AdminBillingPageInner() {
               <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
               <input
                 aria-label="Buscar documento fiscal"
-<<<<<<< ours
-                className="w-full min-h-11 sm:min-h-0 sm:h-9 pl-8 pr-3 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 text-base sm:text-xs text-stone-900 dark:text-white placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                placeholder="Buscar N°, cliente o ID fiscal..."
-=======
                 className="w-full min-h-11 sm:min-h-0 sm:h-9 pl-8 pr-3 rounded-lg border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-base sm:text-xs text-stone-900 dark:text-white placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-stone-400/30"
                 placeholder="Buscar por número, cliente o RIF"
->>>>>>> theirs
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
@@ -541,15 +467,9 @@ function AdminBillingPageInner() {
           </div>
 
           {loadingDocs ? (
-<<<<<<< ours
-            <div role="status" aria-busy="true" aria-label="Cargando documentos fiscales" className="space-y-2">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <div key={i} className="h-14 rounded-2xl bg-stone-200/70 dark:bg-zinc-800/70 animate-pulse" />
-=======
             <div role="status" aria-busy="true" aria-label="Cargando documentos fiscales" className="p-4 space-y-2">
               {Array.from({ length: 4 }).map((_, i) => (
                 <div key={i} className="h-12 rounded-lg bg-stone-100 dark:bg-zinc-800/60" />
->>>>>>> theirs
               ))}
             </div>
           ) : (
@@ -576,12 +496,9 @@ function AdminBillingPageInner() {
               onPrint={setPrintTarget}
               onConvertDeliveryNote={convertDeliveryNote}
               onAdjust={setAdjustTarget}
-<<<<<<< ours
-=======
               readOnly={!canWriteFiscal}
               embedded
               onIssue={() => setIssueOpen(true)}
->>>>>>> theirs
             />
           )}
         </div>
@@ -591,21 +508,14 @@ function AdminBillingPageInner() {
         <BillingTables tab={tab} docs={docs} vouchers={vouchers} waybills={waybills} onPrint={setPrintTarget} onConvertDeliveryNote={convertDeliveryNote} onAdjust={setAdjustTarget} />
       )}
 
-<<<<<<< ours
-      {tab === 'SETTINGS' && (
-=======
       {tab === 'SETTINGS' && canManageSettings && (
->>>>>>> theirs
         <BillingSettingsTab
           slug={slug}
           stores={stores}
           series={series}
           taxRates={taxRates}
           billingPolicy={billingPolicy}
-<<<<<<< ours
-=======
           readOnly={!canManageSettings}
->>>>>>> theirs
           onPolicySaved={setBillingPolicy}
           onRefresh={() => {
             void loadCatalog();

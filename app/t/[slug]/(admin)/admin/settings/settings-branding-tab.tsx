@@ -47,11 +47,7 @@ export function SettingsBrandingTab({ slug, form }: SettingsBrandingTabProps) {
                 maxSize={2}
               />
               <p className="text-[10px] text-slate-400">
-<<<<<<< ours
-                Aparecerá en el encabezado de la vitrina digital, el panel admin y los tickets de
-=======
                 Aparecerá en el encabezado del catálogo digital, el panel admin y los tickets de
->>>>>>> theirs
                 venta.
               </p>
             </div>
@@ -84,11 +80,7 @@ export function SettingsBrandingTab({ slug, form }: SettingsBrandingTabProps) {
                 Estilo de Visualización del Banner en Vitrina
               </Label>
               <p className="text-xs text-slate-500 dark:text-zinc-400">
-<<<<<<< ours
-                Define cómo se presentará el banner en la cabecera de la vitrina digital de tus
-=======
                 Define cómo se presentará el banner en la cabecera del catálogo digital de tus
->>>>>>> theirs
                 clientes.
               </p>
             </div>

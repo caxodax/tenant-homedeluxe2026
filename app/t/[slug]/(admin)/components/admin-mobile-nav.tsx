@@ -343,17 +343,8 @@ export function AdminMobileNav({
               </p>
             ) : (
               filteredSections.map((section) => {
-<<<<<<< ours
-                const hasActiveChild = section.items.some((item) =>
-                  isNavItemActive(pathname, basePath, item.href, allVisibleHrefs)
-                );
                 const isExpanded =
                   Boolean(searchQuery.trim()) ||
-                  hasActiveChild ||
-=======
-                const isExpanded =
-                  Boolean(searchQuery.trim()) ||
->>>>>>> theirs
                   !collapsedSections[section.title];
 
                 return (
@@ -492,11 +483,7 @@ export function AdminMobileNav({
                   className="flex items-center justify-center gap-1.5 w-full min-h-11 px-3 rounded-xl bg-stone-100 hover:bg-stone-200 dark:bg-zinc-800/80 dark:hover:bg-zinc-700 text-stone-800 dark:text-zinc-200 font-bold text-xs border border-stone-200 dark:border-zinc-700 transition"
                 >
                   <ExternalLink className="w-3.5 h-3.5 text-stone-600 dark:text-zinc-400 shrink-0" />
-<<<<<<< ours
-                  <span>Vitrina ↗</span>
-=======
                   <span>Catálogo ↗</span>
->>>>>>> theirs
                 </Link>
               )}
               <LogoutButton

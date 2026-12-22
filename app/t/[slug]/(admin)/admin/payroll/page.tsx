@@ -231,24 +231,6 @@ export default async function PayrollPage({
 
   return (
     <Suspense fallback={null}>
-<<<<<<< ours
-      <PayrollManager
-        slug={slug}
-        businessName={businessName}
-        staffRole={staff.role}
-        isPluginActive={isPluginActive}
-        initialEmployees={employees}
-        initialPeriods={periods}
-        initialRuns={runs}
-        initialAdvances={advances}
-        initialConcepts={concepts}
-        paymentAccounts={paymentAccounts}
-        staffProfiles={staffProfiles}
-        primaryCurrency={primaryCurrency}
-        secondaryCurrency={secondaryCurrency}
-        currentExchangeRate={exchangeRate}
-      />
-=======
       <div className="space-y-6">
         <PayrollManager
           slug={slug}
@@ -268,7 +250,6 @@ export default async function PayrollPage({
         />
         <PayrollReportSummary slug={slug} primaryCurrency={primaryCurrency} />
       </div>
->>>>>>> theirs
     </Suspense>
   );
 }

@@ -763,17 +763,11 @@ export async function POST(
             await client.query(
               `INSERT INTO inventory_movements (
                  store_id, product_id, variant_id, quantity_change, previous_quantity,
-<<<<<<< ours
-                 new_quantity, movement_type, reference_id, notes, created_by
-               )
-               SELECT $1::uuid, $2::uuid, u.vid, u.qty, 0.000, u.qty, 'INITIAL_STOCK', $3, u.notes, $4::uuid
-=======
                  new_quantity, movement_type, reference_id, notes, created_by,
                  unit_cost_primary, exchange_rate_applied
                )
                SELECT $1::uuid, $2::uuid, u.vid, u.qty, 0.000, u.qty, 'INITIAL_STOCK', $3, u.notes, $4::uuid,
                       $8::numeric(14,4), $9::numeric(12,4)
->>>>>>> theirs
                FROM unnest($5::uuid[], $6::numeric[], $7::text[]) AS u(vid, qty, notes)`,
               [
                 targetStoreId,
@@ -783,11 +777,8 @@ export async function POST(
                 movIds,
                 movQtys,
                 movNotes,
-<<<<<<< ours
-=======
                 unitCostPrimary,
                 activeRate,
->>>>>>> theirs
               ]
             );
           }
@@ -832,32 +823,6 @@ export async function POST(
            ON CONFLICT ON CONSTRAINT uq_inventory_store_product_variant
            DO UPDATE SET quantity = EXCLUDED.quantity, min_quantity = EXCLUDED.min_quantity, updated_at = now()`,
           [targetStoreId, inserted.id, initQty, data.min_stock_alert ?? 5]
-<<<<<<< ours
-        );
-        if (initQty > 0.0005) {
-          await client.query(
-            `INSERT INTO inventory_movements (
-               store_id, product_id, variant_id, quantity_change, previous_quantity,
-               new_quantity, movement_type, reference_id, notes, created_by
-             ) VALUES ($1, $2, NULL, $3, 0.000, $3, 'INITIAL_STOCK', $4, $5, $6)`,
-            [
-              targetStoreId,
-              inserted.id,
-              initQty,
-              `PRODUCT_CREATE:${inserted.id}`,
-              'Stock inicial al crear producto',
-              ctx.staffProfileId,
-            ]
-          );
-        }
-      }
-
-      if (targetStoreId) {
-        const syncedRes = await client.query<{ current_stock: string }>(
-          `SELECT current_stock FROM products WHERE id = $1 LIMIT 1`,
-          [inserted.id]
-        );
-=======
         );
         if (initQty > 0.0005) {
           await client.query(
@@ -885,7 +850,6 @@ export async function POST(
           `SELECT current_stock FROM products WHERE id = $1 LIMIT 1`,
           [inserted.id]
         );
->>>>>>> theirs
         if (syncedRes.rows[0]) {
           inserted.current_stock = syncedRes.rows[0].current_stock;
         }

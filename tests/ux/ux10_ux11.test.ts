@@ -115,12 +115,5 @@ test('UX-11 (3): Skeletons editoriales, cero jerga técnica en UI y copy neutro 
   assert.doesNotMatch(cxp, /(taller|fabricante|sheraton|fabiana|carpinter)/i);
 
   const catalog = read('app/t/[slug]/(storefront)/components/storefront-catalog.tsx');
-<<<<<<< ours
-  assert.match(
-    catalog,
-    /isFoodServiceActive\s*\?\s*'Menú Digital & Pedidos Directos'\s*:\s*'Catálogo Digital & Pedidos Directos'/
-  );
-=======
->>>>>>> theirs
   assert.match(catalog, /isFoodServiceActive[\s\S]{0,200}ingredientes/);
 });

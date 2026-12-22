@@ -154,9 +154,6 @@ export function BillingPrintDrawer({ slug, target, onClose }: Props) {
                 </button>
               </div>
             </div>
-<<<<<<< ours
-            <div className="flex items-center gap-2">
-=======
             <div className="flex flex-wrap items-center gap-2">
               {pdfDownloadUrl && (
                 <a
@@ -169,7 +166,6 @@ export function BillingPrintDrawer({ slug, target, onClose }: Props) {
                   <Download className="w-3.5 h-3.5 text-emerald-700" /> Descargar PDF Fiscal
                 </a>
               )}
->>>>>>> theirs
               <button type="button" onClick={() => window.print()} disabled={loading || !doc} className="min-h-11 sm:min-h-0 sm:h-8 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
                 <Printer className="w-3.5 h-3.5" /> Imprimir / PDF
               </button>

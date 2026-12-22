@@ -509,11 +509,7 @@ export default function SettingsPage() {
                         )
                       }
                     >
-<<<<<<< ours
-                      <SelectTrigger className="bg-slate-50 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-white sm:text-xs h-10">
-=======
                       <SelectTrigger className="bg-slate-50 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-white text-base sm:text-xs min-h-11 sm:min-h-0 sm:h-10">
->>>>>>> theirs
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent className="bg-white dark:bg-[#141416] border-slate-200 dark:border-zinc-800 text-xs">
@@ -546,11 +542,7 @@ export default function SettingsPage() {
                       type="number"
                       min="0"
                       {...form.register('offline_safety_buffer', { valueAsNumber: true })}
-<<<<<<< ours
-                      className="bg-slate-50 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-white sm:text-xs h-10 w-32 font-mono"
-=======
                       className="bg-slate-50 dark:bg-zinc-900 border-slate-200 dark:border-zinc-800 text-slate-900 dark:text-white text-base sm:text-xs min-h-11 sm:min-h-0 sm:h-10 w-32 font-mono"
->>>>>>> theirs
                     />
                     <p className="text-[10px] text-slate-400">
                       Unidades restadas automáticamente del catálogo web durante contingencia para

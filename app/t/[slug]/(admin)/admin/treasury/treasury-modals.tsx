@@ -280,13 +280,8 @@ export function TreasuryModals({
                 <input id="treasury-tr-rate" type="number" step="0.0001" min="0.0001" value={fRate} onChange={(e) => setFRate(e.target.value)} placeholder="1.0000" className="w-full min-h-11 sm:min-h-0 sm:h-9 px-2.5 rounded-xl border border-stone-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-stone-950 dark:text-white font-mono text-base sm:text-xs" />
               </div>
             </div>
-<<<<<<< ours
-            <label htmlFor="treasury-tr-autoconfirm" className="flex items-center gap-2 font-semibold min-h-10 cursor-pointer">
-              <input id="treasury-tr-autoconfirm" type="checkbox" checked={fAutoConfirm} onChange={(e) => setFAutoConfirm(e.target.checked)} className="w-4 h-4" /> Confirmar recepción inmediata (FX/Banco)
-=======
             <label htmlFor="treasury-tr-autoconfirm" className="flex items-center gap-2.5 font-semibold min-h-11 cursor-pointer">
               <input id="treasury-tr-autoconfirm" type="checkbox" checked={fAutoConfirm} onChange={(e) => setFAutoConfirm(e.target.checked)} className="h-5 w-5 sm:h-4 sm:w-4 rounded accent-emerald-600 cursor-pointer shrink-0" /> Confirmar recepción inmediata (FX/Banco)
->>>>>>> theirs
             </label>
             {fAutoConfirm && (
               <div>

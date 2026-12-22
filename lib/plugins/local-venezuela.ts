@@ -548,8 +548,6 @@ export function sanitizeCsvCell(value: unknown): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-<<<<<<< ours
-=======
 function extractTaxBucketsSec(
   doc: CommercialDocForLedger,
   rate: number,
@@ -589,7 +587,6 @@ function extractTaxBucketsSec(
   return out;
 }
 
->>>>>>> theirs
 export function generateLedgerCsvFromCommercialDocs(options: {
   direction: 'SALE' | 'PURCHASE';
   docs: CommercialDocForLedger[];
@@ -609,11 +606,6 @@ export function generateLedgerCsvFromCommercialDocs(options: {
     `"PERIODO:",${sanitizeCsvCell(periodLabel)}`,
     '',
     [
-<<<<<<< ours
-      'Nro Operación', 'Fecha', 'RIF Tercero', 'Nombre / Razón Social', 'Tipo Doc.',
-      'Nro Documento', 'Nro Control', 'Doc. Afectado', 'Estado',
-      'Exento (Bs.)', 'Base Imponible (Bs.)', 'IVA (Bs.)', 'IGTF (Bs.)', 'Total (Bs.)', 'Total Divisa', 'Tasa',
-=======
       'Nro Operación', 'Fecha', 'RIF Tercero', 'Nombre / Razón Social', 'Condición Fiscal', 'Tipo Doc.',
       'Nro Documento', 'Nro Control', 'Marca Contingencia', 'Doc. Afectado', 'Estado',
       'Exento / No Sujeto (Bs.)', 'Exportaciones (Bs.)',
@@ -624,7 +616,6 @@ export function generateLedgerCsvFromCommercialDocs(options: {
       'Base Imponible Total (Bs.)', 'IVA Total (Bs.)', 'IGTF 3% (Bs.)',
       'IVA Retenido (Bs.)', 'Comprobante Ret. IVA', 'Fecha Comprobante Ret.',
       'Total (Bs.)', 'Total Divisa', 'Tasa',
->>>>>>> theirs
     ].map((h) => sanitizeCsvCell(h)).join(','),
   ];
 
@@ -661,17 +652,11 @@ export function generateLedgerCsvFromCommercialDocs(options: {
       sanitizeCsvCell(toIsoDate(d.issue_date)),
       sanitizeCsvCell(partyDoc),
       sanitizeCsvCell(d.party_name || ''),
-<<<<<<< ours
-      sanitizeCsvCell(docTag),
-      sanitizeCsvCell(d.document_number),
-      sanitizeCsvCell(d.control_code || ''),
-=======
       sanitizeCsvCell(contribLabel),
       sanitizeCsvCell(docTag),
       sanitizeCsvCell(d.document_number),
       sanitizeCsvCell(d.control_code || ''),
       sanitizeCsvCell(d.is_contingency ? 'CONTINGENCIA' : 'NORMAL'),
->>>>>>> theirs
       sanitizeCsvCell(d.origin_document_number || ''),
       sanitizeCsvCell(d.status),
       exemptSec.toFixed(2),

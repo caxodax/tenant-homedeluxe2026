@@ -83,13 +83,6 @@ async function adjustBranchInventoryWithKardex(
   }
 
   if (shouldApplyQty && targetQty !== undefined) {
-<<<<<<< ours
-    await client.query(
-      `INSERT INTO inventory_movements (
-         store_id, product_id, variant_id, quantity_change, previous_quantity,
-         new_quantity, movement_type, reference_id, notes, created_by
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-=======
     let sealUnitCost: number | null = null;
     let sealRate: number | null = null;
     if (delta > 0) {
@@ -111,7 +104,6 @@ async function adjustBranchInventoryWithKardex(
          new_quantity, movement_type, reference_id, notes, created_by,
          unit_cost_primary, exchange_rate_applied
        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
->>>>>>> theirs
       [
         params.storeId,
         params.productId,
@@ -123,11 +115,8 @@ async function adjustBranchInventoryWithKardex(
         `PRODUCT_EDIT:${params.productId}`,
         params.movementNotes,
         params.createdBy,
-<<<<<<< ours
-=======
         sealUnitCost,
         sealRate,
->>>>>>> theirs
       ]
     );
   }
@@ -385,24 +374,14 @@ export async function PATCH(
     }
 
     // No pisar el acumulado global products.current_stock con el stock de 1 sola sede: lo recalcula trg_sync_product_stock
-<<<<<<< ours
-    if (targetStoreId && (requestedBranchStock !== undefined || hasVariants)) {
-=======
     if (requestedBranchStock !== undefined || hasVariants) {
->>>>>>> theirs
       delete productFields.current_stock;
     }
     if (targetStoreId && !isGlobalStoreAccess(ctx)) {
       delete productFields.min_stock_alert;
     }
 
-<<<<<<< ours
-    const fields: string[] = [];
-    const values: unknown[] = [];
-    let paramIndex = 1;
-=======
     const isBatchesActive = ctx.activePlugins.includes('inventory_batches');
->>>>>>> theirs
 
     await withTenantDb(schema, ctx.staffProfileId, async (client) => {
       // Jerarquía global de locks (C-06): products -> product_variants -> inventory
@@ -439,20 +418,6 @@ export async function PATCH(
 
       values.push(id);
 
-<<<<<<< ours
-    await withTenantDb(schema, ctx.staffProfileId, async (client) => {
-      // Jerarquía global de locks (C-06): products -> product_variants -> inventory
-      const prodLock = await client.query<{ id: string; price_primary: string | number }>(
-        `SELECT id, price_primary FROM products WHERE id = $1 FOR UPDATE`,
-        [id]
-      );
-      if ((prodLock.rowCount || 0) === 0) {
-        throw new TenantAuthError('Producto no encontrado', 404);
-      }
-      const existingPricePrimary = Number(prodLock.rows[0].price_primary ?? 0);
-
-=======
->>>>>>> theirs
       let isBatchTrackedSku = false;
       if (isBatchesActive) {
         const ibCfg = await queryOptionalWithSavepoint<{ is_batch_tracked: boolean }>(

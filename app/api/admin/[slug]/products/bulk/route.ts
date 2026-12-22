@@ -20,10 +20,7 @@ const bulkProductItemSchema = z.object({
   category_name: z.string().max(120).optional().nullable(),
   price_primary: z.coerce.number().finite().min(0).optional(),
   price_usd: z.coerce.number().finite().min(0).optional(),
-<<<<<<< ours
-=======
   cost_price: z.coerce.number().finite().min(0).optional(),
->>>>>>> theirs
   current_stock: z.coerce.number().finite().min(0).optional(),
   min_stock_alert: z.coerce.number().finite().min(0).optional(),
   sku: z.string().max(100).optional().nullable(),
@@ -211,15 +208,6 @@ export async function POST(
         await client.query(
           `INSERT INTO inventory_movements (
              store_id, product_id, variant_id, quantity_change, previous_quantity,
-<<<<<<< ours
-             new_quantity, movement_type, reference_id, notes, created_by
-           )
-           SELECT $1::uuid, pid, NULL, qty, 0.000, qty, 'INITIAL_STOCK', 'BULK_IMPORT',
-                  'Carga inicial por importación masiva', $4::uuid
-           FROM UNNEST($2::uuid[], $3::numeric[]) AS t(pid, qty)
-           WHERE qty > 0.0005`,
-          [storeId, prodIds, stocks, ctx.staffProfileId]
-=======
              new_quantity, movement_type, reference_id, notes, created_by,
              unit_cost_primary, exchange_rate_applied
            )
@@ -229,7 +217,6 @@ export async function POST(
            FROM UNNEST($2::uuid[], $3::numeric[], $5::numeric[]) AS t(pid, qty, cp)
            WHERE qty > 0.0005`,
           [storeId, prodIds, stocks, ctx.staffProfileId, costs, activeRate]
->>>>>>> theirs
         );
       }
 

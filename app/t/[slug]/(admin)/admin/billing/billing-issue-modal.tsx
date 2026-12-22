@@ -1,12 +1,7 @@
 'use client';
 
-<<<<<<< ours
-import { useId, useState } from 'react';
-import { FileCheck2, Plus, Trash2, X } from 'lucide-react';
-=======
 import { useId, useMemo, useState } from 'react';
 import { AlertTriangle, FileCheck2, Plus, Trash2, X } from 'lucide-react';
->>>>>>> theirs
 import { toast } from 'sonner';
 import { ModalPortal } from '@/components/ui/modal-portal';
 
@@ -34,11 +29,7 @@ interface Props {
 
 const FIELD_CLS = 'w-full min-h-11 sm:min-h-0 sm:h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-base sm:text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/30';
 
-<<<<<<< ours
-export function BillingIssueModal({ slug, stores, taxRates, onClose, onIssued }: Props) {
-=======
 export function BillingIssueModal({ slug, stores, series = [], taxRates, onClose, onIssued }: Props) {
->>>>>>> theirs
   const uid = useId();
   const lineTaxes = taxRates.filter((t) => t.tax_scope === 'LINE_TAX');
   const defaultTax = lineTaxes.find((t) => t.is_default) || lineTaxes[0];
@@ -141,12 +132,9 @@ export function BillingIssueModal({ slug, stores, series = [], taxRates, onClose
   }
 
   const isFormDirty = Boolean(
-<<<<<<< ours
-=======
     seriesId ||
     controlCode.trim() ||
     contingencyReason.trim() ||
->>>>>>> theirs
     sourceOrderId.trim() ||
     partyName.trim() ||
     taxIdNum.trim() ||
@@ -179,9 +167,6 @@ export function BillingIssueModal({ slug, stores, series = [], taxRates, onClose
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label htmlFor={`${uid}-docType`} className="text-[11px] font-bold uppercase tracking-wider text-stone-500 dark:text-zinc-400">Tipo</label>
-<<<<<<< ours
-              <select id={`${uid}-docType`} className={`${FIELD_CLS} mt-1 font-bold`} value={docType} onChange={(e) => setDocType(e.target.value as 'INVOICE' | 'DELIVERY_NOTE')}>
-=======
               <select
                 id={`${uid}-docType`}
                 className={`${FIELD_CLS} mt-1 font-bold`}
@@ -191,16 +176,12 @@ export function BillingIssueModal({ slug, stores, series = [], taxRates, onClose
                   setSeriesId('');
                 }}
               >
->>>>>>> theirs
                 <option value="INVOICE">Factura Fiscal</option>
                 <option value="DELIVERY_NOTE">Nota de Entrega (0% IVA)</option>
               </select>
             </div>
             <div>
               <label htmlFor={`${uid}-store`} className="text-[11px] font-bold uppercase tracking-wider text-stone-500 dark:text-zinc-400">Sucursal</label>
-<<<<<<< ours
-              <select id={`${uid}-store`} className={`${FIELD_CLS} mt-1`} value={storeId} onChange={(e) => setStoreId(e.target.value)}>
-=======
               <select
                 id={`${uid}-store`}
                 className={`${FIELD_CLS} mt-1`}
@@ -210,7 +191,6 @@ export function BillingIssueModal({ slug, stores, series = [], taxRates, onClose
                   setSeriesId('');
                 }}
               >
->>>>>>> theirs
                 {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
             </div>

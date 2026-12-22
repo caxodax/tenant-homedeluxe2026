@@ -1,10 +1,6 @@
 'use client';
 
-<<<<<<< ours
-import { useState, useEffect, useCallback } from 'react';
-=======
 import { useState, useEffect, useCallback, useRef } from 'react';
->>>>>>> theirs
 import {
   AlertCircle,
   CheckCircle2,
@@ -12,20 +8,12 @@ import {
   RefreshCw,
   Lock,
   Unlock,
-<<<<<<< ours
-=======
   Layers,
->>>>>>> theirs
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-<<<<<<< ours
-import { ModalPortal } from '@/components/ui/modal-portal';
-import { getBnplLabel, getCurrencySymbol } from '@/lib/utils';
-import { sanitizeIntegerInput } from '@/lib/utils/input-sanitizers';
-=======
 import { Label } from '@/components/ui/label';
 import { ModalPortal } from '@/components/ui/modal-portal';
 import { generateIdempotencyKey } from '@/lib/idempotency';
@@ -35,7 +23,6 @@ import {
   sanitizeDecimalInput,
   sanitizeIntegerInput,
 } from '@/lib/utils/input-sanitizers';
->>>>>>> theirs
 import type {
   CxcAccountRow,
   CxcPaymentRow,
@@ -86,8 +73,6 @@ export function AccountDetailModal({
   const [cancelPenalty, setCancelPenalty] = useState('15');
   const [cancelReason, setCancelReason] = useState('Incumplimiento de plazo acordado');
 
-<<<<<<< ours
-=======
   const [settlingTrancheId, setSettlingTrancheId] = useState<string | null>(null);
   const [trancheSettledAmount, setTrancheSettledAmount] = useState('');
   const [trancheFeeAmount, setTrancheFeeAmount] = useState('0');
@@ -96,7 +81,6 @@ export function AccountDetailModal({
   const [settlingBusy, setSettlingBusy] = useState(false);
   const trancheIdempKeyRef = useRef<string | null>(null);
 
->>>>>>> theirs
   const loadDetail = useCallback(async () => {
     setIsLoading(true);
     setLoadError(null);
@@ -147,8 +131,6 @@ export function AccountDetailModal({
     }
   };
 
-<<<<<<< ours
-=======
   const openSettleTranche = (t: CxcTrancheRow) => {
     const expected = Number(t.expected_amount_primary ?? t.expected_amount_usd ?? 0);
     const settled = Number(t.settled_amount_primary ?? t.settled_amount_usd ?? 0);
@@ -218,7 +200,6 @@ export function AccountDetailModal({
     }
   };
 
->>>>>>> theirs
   if (isLoading && !data) {
     return (
       <ModalPortal isOpen={true} onClose={onClose}>
@@ -262,30 +243,19 @@ export function AccountDetailModal({
 
   const { account, tranches, payments } = data;
   const isSettled = account.status === 'SETTLED' || Number(account.balance_usd) <= 0;
-<<<<<<< ours
-  const isFormDirty =
-=======
   const isBusy = actionLoading || settlingBusy;
   const isFormDirty =
     Boolean(settlingTrancheId) ||
->>>>>>> theirs
     (showExtend && extendDays !== '15') ||
     (showCancel && (cancelPenalty !== '15' || cancelReason !== 'Incumplimiento de plazo acordado'));
 
   return (
     <ModalPortal
       isOpen={true}
-<<<<<<< ours
-      onClose={() => !actionLoading && onClose()}
-      closeOnBackdropClick={!actionLoading}
-      closeOnEscape={!actionLoading}
-      isDirty={isFormDirty && !actionLoading}
-=======
       onClose={() => !isBusy && onClose()}
       closeOnBackdropClick={!isBusy}
       closeOnEscape={!isBusy}
       isDirty={isFormDirty && !isBusy}
->>>>>>> theirs
     >
       <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-3xl w-full max-w-2xl overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-150 my-0 sm:my-6">
         <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-2">
@@ -468,37 +438,6 @@ export function AccountDetailModal({
                 Bloques de Desembolso {getBnplLabel(isLocalVenezuela)}
               </h4>
               <div className="space-y-2">
-<<<<<<< ours
-                {tranches.map((t) => (
-                  <div
-                    key={t.id}
-                    className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-950 border flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <div>
-                      <div className="font-bold text-slate-900 dark:text-white">
-                        {t.tranche_name}
-                      </div>
-                      <div className="text-[10px] text-slate-400 font-mono">
-                        Vencimiento: {new Date(t.expected_date).toLocaleDateString('es-ES')}
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="font-mono font-bold text-slate-900 dark:text-white">
-                        {primarySymbol}{Number(t.expected_amount_usd).toFixed(2)}
-                      </div>
-                      <Badge
-                        className={`text-[9px] font-bold ${
-                          t.status === 'SETTLED'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-amber-100 text-amber-800'
-                        }`}
-                      >
-                        {t.status === 'SETTLED' ? 'Liquidado' : 'Pendiente Banco'}
-                      </Badge>
-                    </div>
-                  </div>
-                ))}
-=======
                 {tranches.map((t) => {
                   const expected = Number(t.expected_amount_primary ?? t.expected_amount_usd ?? 0);
                   const settled = Number(t.settled_amount_primary ?? t.settled_amount_usd ?? 0);
@@ -659,7 +598,6 @@ export function AccountDetailModal({
                     </div>
                   );
                 })}
->>>>>>> theirs
               </div>
             </div>
           )}

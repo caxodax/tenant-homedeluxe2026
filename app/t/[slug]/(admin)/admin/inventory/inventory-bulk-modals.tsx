@@ -12,10 +12,7 @@ import {
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { ModalPortal } from '@/components/ui/modal-portal';
-<<<<<<< ours
-=======
 import { ResponsiveDataView } from '@/components/ui/responsive-data-view';
->>>>>>> theirs
 import type { Product } from './inventory-types';
 
 export function downloadInventoryTemplateCsv(slug: string): void {
@@ -232,37 +229,6 @@ export function InventoryImportModal({
           <p className="text-xs font-bold text-stone-700 dark:text-zinc-300">
             Previsualización de las primeras filas:
           </p>
-<<<<<<< ours
-          <div className="max-h-56 overflow-x-auto overflow-y-auto rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900">
-            <table className="w-full text-[11px] text-left">
-              <thead className="bg-stone-100 dark:bg-zinc-800 text-stone-600 dark:text-zinc-300 font-bold border-b border-stone-200 dark:border-zinc-700">
-                <tr>
-                  <th className="py-2 px-3">Producto</th>
-                  <th className="py-2 px-3">Categoría</th>
-                  <th className="py-2 px-3">Precio USD</th>
-                  <th className="py-2 px-3">Stock</th>
-                  <th className="py-2 px-3">SKU</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-200/60 dark:divide-zinc-800 font-mono">
-                {importRows.slice(0, 5).map((row, idx) => (
-                  <tr key={idx}>
-                    <td className="py-1.5 px-3 font-sans font-bold text-stone-800 dark:text-zinc-200">
-                      {String(row.name)}
-                    </td>
-                    <td className="py-1.5 px-3 font-sans text-stone-500">
-                      {String(row.category_name || 'Sin categoría')}
-                    </td>
-                    <td className="py-1.5 px-3 text-emerald-600 font-bold">
-                      ${Number(row.price_usd).toFixed(2)}
-                    </td>
-                    <td className="py-1.5 px-3">{String(row.current_stock)}</td>
-                    <td className="py-1.5 px-3 text-stone-400">{String(row.sku || '-')}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-=======
           <div className="max-h-56 overflow-y-auto">
             <ResponsiveDataView
               items={importRows.slice(0, 5)}
@@ -322,7 +288,6 @@ export function InventoryImportModal({
                 </div>
               )}
             />
->>>>>>> theirs
           </div>
           {importRows.length > 5 && (
             <p className="text-[11px] text-stone-400 text-right italic">
@@ -341,21 +306,13 @@ export function InventoryImportModal({
           </p>
         </div>
 
-<<<<<<< ours
-        <div className="p-4 sm:p-5 pt-3 border-t border-stone-200/80 dark:border-zinc-800 flex items-center justify-end gap-2">
-=======
         <div className="p-4 sm:p-5 pt-3 border-t border-stone-200/80 dark:border-zinc-800 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2">
->>>>>>> theirs
           <Button
             type="button"
             variant="ghost"
             onClick={onClose}
             disabled={isImporting}
-<<<<<<< ours
-            className="h-10 text-xs px-4 rounded-xl cursor-pointer"
-=======
             className="min-h-11 sm:min-h-10 sm:h-10 text-xs px-4 rounded-xl cursor-pointer"
->>>>>>> theirs
           >
             Cancelar
           </Button>
@@ -363,11 +320,7 @@ export function InventoryImportModal({
             type="button"
             onClick={handleConfirmImport}
             disabled={isImporting}
-<<<<<<< ours
-            className="h-10 px-5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs cursor-pointer flex items-center gap-1.5"
-=======
             className="min-h-11 sm:min-h-10 sm:h-10 px-5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs cursor-pointer flex items-center justify-center gap-1.5"
->>>>>>> theirs
           >
             {isImporting ? (
               <>
@@ -455,21 +408,13 @@ export function InventoryDeleteModal({
           </p>
         </div>
 
-<<<<<<< ours
-        <div className="pt-3 border-t border-stone-200/80 dark:border-zinc-800 flex items-center justify-end gap-2">
-=======
         <div className="pt-3 border-t border-stone-200/80 dark:border-zinc-800 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2">
->>>>>>> theirs
           <Button
             type="button"
             variant="ghost"
             onClick={onClose}
             disabled={isDeleting}
-<<<<<<< ours
-            className="h-10 text-xs px-4 rounded-xl cursor-pointer"
-=======
             className="min-h-11 sm:min-h-10 sm:h-10 text-xs px-4 rounded-xl cursor-pointer"
->>>>>>> theirs
           >
             Cancelar
           </Button>
@@ -477,11 +422,7 @@ export function InventoryDeleteModal({
             type="button"
             onClick={handleConfirmDelete}
             disabled={isDeleting}
-<<<<<<< ours
-            className="h-10 px-5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow-xs cursor-pointer flex items-center gap-1.5"
-=======
             className="min-h-11 sm:min-h-10 sm:h-10 px-5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow-xs cursor-pointer flex items-center justify-center gap-1.5"
->>>>>>> theirs
           >
             {isDeleting ? (
               <>

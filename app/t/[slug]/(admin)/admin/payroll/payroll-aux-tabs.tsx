@@ -52,16 +52,6 @@ const PayrollEmployeeRow = memo(function PayrollEmployeeRow({
 }) {
   return (
     <tr className="hover:bg-stone-50/50 dark:hover:bg-zinc-800/30 transition">
-<<<<<<< ours
-      <td className="w-10 py-3.5 px-3">
-        <input
-          type="checkbox"
-          aria-label={`Seleccionar a ${emp.first_name} ${emp.last_name}`}
-          checked={selected}
-          onChange={() => onToggleSelect(emp.id)}
-          className="h-4 w-4 rounded border-stone-300 dark:border-zinc-600 accent-rose-600 cursor-pointer"
-        />
-=======
       <td className="w-11 py-1.5 px-2">
         <label className="inline-flex min-h-11 min-w-11 items-center justify-center cursor-pointer">
           <input
@@ -72,7 +62,6 @@ const PayrollEmployeeRow = memo(function PayrollEmployeeRow({
             className="h-4 w-4 rounded border-stone-300 dark:border-zinc-600 accent-rose-600 cursor-pointer"
           />
         </label>
->>>>>>> theirs
       </td>
       <td className="py-3.5 px-4 font-semibold text-stone-900 dark:text-white">
         <div className="flex items-center gap-2.5">

@@ -238,8 +238,6 @@ export async function cancelOrderInventoryAndDocsInTx(
     );
   }
 
-<<<<<<< ours
-=======
   const consumedRecipes = await queryOptionalWithSavepoint<{
     raw_material_id: string;
     net_consumed: string | number;
@@ -294,7 +292,6 @@ export async function cancelOrderInventoryAndDocsInTx(
     );
   }
 
->>>>>>> theirs
   if (reverseBatches) {
     await client.query(
       `SELECT platform.rpc_ib_reverse_order_batches($1, $2::uuid, NULL, NULL, 'AVAILABLE', $3::uuid, $4, 'CANCELLED')`,

@@ -293,16 +293,6 @@ const InventoryDesktopRow = memo(function InventoryDesktopRow({
           : ''
       )}
     >
-<<<<<<< ours
-      <td className="w-10 py-3 px-3">
-        <input
-          type="checkbox"
-          aria-label={`Seleccionar ${prod.name}`}
-          checked={selected}
-          onChange={() => onToggleSelect(prod.id)}
-          className="h-4 w-4 rounded border-stone-300 dark:border-zinc-600 accent-emerald-600 cursor-pointer"
-        />
-=======
       <td className="w-11 py-1.5 px-2">
         <label className="inline-flex min-h-11 min-w-11 items-center justify-center cursor-pointer">
           <input
@@ -313,7 +303,6 @@ const InventoryDesktopRow = memo(function InventoryDesktopRow({
             className="h-4 w-4 rounded border-stone-300 dark:border-zinc-600 accent-emerald-600 cursor-pointer"
           />
         </label>
->>>>>>> theirs
       </td>
       <td className="py-3 px-4">
         <div className="w-10 h-10 rounded-xl bg-stone-100 dark:bg-zinc-800 border border-stone-200 dark:border-zinc-700 overflow-hidden flex items-center justify-center shrink-0">

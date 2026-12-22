@@ -147,12 +147,6 @@ export function BillingCreditVoidModal({ slug, document, initialMode, timeZone, 
           {mode === 'CREDIT_NOTE' && (
             <div className="space-y-3 border-t border-stone-100 dark:border-zinc-800 pt-3">
               <div>
-<<<<<<< ours
-                <label htmlFor={`${uid}-restockMode`} className="text-xs font-bold text-stone-700 dark:text-zinc-300">Reingreso Físico al Inventario</label>
-                <select id={`${uid}-restockMode`} className={`${INPUT_CLS} mt-1`} value={restockMode} onChange={(e) => setRestockMode(e.target.value as 'NONE' | 'AVAILABLE' | 'QUARANTINE')}>
-                  <option value="AVAILABLE">Reingresar a stock disponible para venta</option>
-                  <option value="QUARANTINE">Enviar a cuarentena por producto dañado</option>
-=======
                 <label htmlFor={`${uid}-restockMode`} className="text-xs font-bold text-stone-700 dark:text-zinc-300">
                   {document.direction === 'PURCHASE'
                     ? 'Rebaja Física del Inventario (Devolución a Proveedor)'
@@ -169,7 +163,6 @@ export function BillingCreditVoidModal({ slug, document, initialMode, timeZone, 
                       ? 'Rebajar de cuarentena (mercancía devuelta desde cuarentena)'
                       : 'Enviar a cuarentena por producto dañado'}
                   </option>
->>>>>>> theirs
                   <option value="NONE">Solo ajuste financiero (sin movimiento de stock)</option>
                 </select>
               </div>

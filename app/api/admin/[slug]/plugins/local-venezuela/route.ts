@@ -4,10 +4,7 @@ import { hasPermission } from '@/lib/auth/rbac';
 import {
   assertCanManageTenantPlugin,
   assertGlobalStoreAccess,
-<<<<<<< ours
-=======
   isGlobalStoreAccess,
->>>>>>> theirs
   readPersistedAdminStoreId,
   requireTenantStaffApi,
   resolveAccessibleStoreScope,
@@ -16,10 +13,7 @@ import {
 import { invalidateTenantCache } from '@/lib/tenant';
 import { formatIsoDateInTimeZone } from '@/lib/reports/date-range';
 import { FISCAL_PERIOD_REGEX } from '@/lib/security/http-sanitize';
-<<<<<<< ours
-=======
 import { buildAccountingBridgeXlsx, buildArt177InventoryXlsx } from '@/lib/fiscal/xlsx-lite';
->>>>>>> theirs
 import {
   fetchOfficialBcvRate,
   generateAccountingBridgeCsv,
@@ -30,10 +24,7 @@ import {
   generateSeniatIslrWithholdingXml,
   calculateEffectiveRate,
   getCaracasIsoDate,
-<<<<<<< ours
-=======
   type AccountingBridgeResult,
->>>>>>> theirs
   type BcvRegimeMode,
   type CommercialDocForLedger,
   type InventoryValuationLedgerResult,
@@ -160,35 +151,6 @@ export async function GET(
           };
         }
 
-<<<<<<< ours
-    // 1. Exportaciones regulatorias en streaming desde núcleo universal commercial_documents & tax_withholding_vouchers
-    const requestedPeriod = request.nextUrl.searchParams.get('period')?.trim() || '';
-    if (format === 'csv' || format === 'sales_csv' || format === 'purchases_csv' || format === 'iva_txt' || format === 'islr_xml') {
-      if (requestedPeriod && !FISCAL_PERIOD_REGEX.test(requestedPeriod)) {
-        return NextResponse.json(
-          { error: 'Período fiscal inválido. Usa el formato YYYY-MM.' },
-          { status: 400 }
-        );
-      }
-      const requestedStoreId = await readPersistedAdminStoreId(
-        ctx,
-        request.nextUrl.searchParams.get('store_id')
-      );
-      const scope = await resolveAccessibleStoreScope(ctx, requestedStoreId);
-      const resolvedData = await withTenantDb(schema, null, async (client) => {
-        let resolvedPeriod = requestedPeriod;
-        if (!resolvedPeriod) {
-          const tzRes = await client.query<{ timezone: string | null }>(
-            scope.storeIds !== null
-              ? `SELECT timezone FROM stores WHERE is_active = true AND id = ANY($1::uuid[]) ORDER BY is_default DESC, created_at ASC LIMIT 1`
-              : `SELECT timezone FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`,
-            scope.storeIds !== null ? [scope.storeIds] : []
-          );
-          resolvedPeriod = formatIsoDateInTimeZone(new Date(), tzRes.rows[0]?.timezone).slice(0, 7);
-        }
-
-=======
->>>>>>> theirs
         const sRes = await client.query(`SELECT business_name, value FROM settings WHERE key = 'general' LIMIT 1`);
         const emitterRif = sRes.rows[0]?.value?.fiscal_rif || 'J-50123456-7';
         const emitterName = sRes.rows[0]?.business_name || tenant.name;
@@ -196,9 +158,6 @@ export async function GET(
         if (format === 'iva_txt' || format === 'islr_xml') {
           const taxCat = format === 'iva_txt' ? 'INDIRECT_TAX' : 'INCOME_TAX';
           const wParams: unknown[] = [taxCat, resolvedPeriod];
-<<<<<<< ours
-          const wStoreFilter = scope.storeIds !== null ? (wParams.push(scope.storeIds), 'AND v.store_id = ANY($3::uuid[])') : '';
-=======
           let wDirClause = '';
           if (whtDirectionFilter !== 'ALL') {
             wParams.push(whtDirectionFilter);
@@ -209,7 +168,6 @@ export async function GET(
             wParams.push(scope.storeIds);
             wStoreFilter = `AND v.store_id = ANY($${wParams.length}::uuid[])`;
           }
->>>>>>> theirs
           const wRes = await client.query(
             `SELECT v.direction, v.certificate_number, v.tax_period, v.issued_at, v.party_tax_id_type, v.party_tax_id_number,
                     v.exchange_rate_applied, l.referenced_doc_type, l.referenced_doc_sequence,
@@ -222,19 +180,12 @@ export async function GET(
              WHERE v.status = 'POSTED'
                AND v.tax_category = $1
                AND v.tax_period = $2
-<<<<<<< ours
-=======
                ${wDirClause}
->>>>>>> theirs
                ${wStoreFilter}
              ORDER BY v.issued_at ASC, v.certificate_number ASC`,
             wParams
           );
-<<<<<<< ours
-          return { emitterRif, emitterName, rows: wRes.rows, period: resolvedPeriod };
-=======
           return { kind: 'LEDGER' as const, emitterRif, emitterName, rows: wRes.rows, period: resolvedPeriod };
->>>>>>> theirs
         }
 
         const dir = format === 'purchases_csv' ? 'PURCHASE' : 'SALE';
@@ -270,11 +221,6 @@ export async function GET(
            ORDER BY d.issue_date ASC, d.sequence_number ASC`,
           dParams
         );
-<<<<<<< ours
-        return { emitterRif, emitterName, rows: dRes.rows, period: resolvedPeriod };
-      });
-      const exportPeriod = resolvedData.period;
-=======
         return { kind: 'LEDGER' as const, emitterRif, emitterName, rows: dRes.rows, period: resolvedPeriod };
       });
 
@@ -339,7 +285,6 @@ export async function GET(
         });
       }
 
->>>>>>> theirs
       const data = resolvedData;
       let content = '';
       let contentType = 'text/csv; charset=utf-8';

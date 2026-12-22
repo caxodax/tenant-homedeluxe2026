@@ -11,11 +11,7 @@ import { isValidTenantProofUrl } from '@/lib/r2';
 import { createOrderAccessToken, verifyProofUploadReceipt } from '@/lib/auth/session';
 import { checkRateLimit, getTrustedClientIp } from '@/lib/rate-limit';
 import { getSafeDomainOrGenericError } from '@/lib/security/http-sanitize';
-<<<<<<< ours
-import { convertCurrencyAmount, fetchLatestCrossRates } from '@/lib/currency';
-=======
 import { convertCurrencyAmount, fetchLatestCrossRates, resolveTenantSecondaryCurrency } from '@/lib/currency';
->>>>>>> theirs
 import { getCurrencySymbol } from '@/lib/utils';
 
 const ModifierInputSchema = z.object({
@@ -357,17 +353,11 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
 
       const settingsRow = sRes.rows[0] || {};
       const primaryCurrency = String(settingsRow.primary_currency || 'USD').toUpperCase();
-<<<<<<< ours
-      const secondaryCurrency = String(
-        settingsRow.secondary_currency || (isLocalVenezuela ? 'VES' : primaryCurrency)
-      ).toUpperCase();
-=======
       const secondaryCurrency = resolveTenantSecondaryCurrency(
         settingsRow.secondary_currency,
         primaryCurrency,
         isLocalVenezuela
       );
->>>>>>> theirs
       const exchangeRate =
         secondaryCurrency !== primaryCurrency && settingsRow.exchange_rate
           ? Number(settingsRow.exchange_rate)

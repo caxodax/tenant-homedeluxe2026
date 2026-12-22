@@ -1,9 +1,6 @@
 import { getCachedTenantShell } from '@/lib/tenant';
 import Image from 'next/image';
-<<<<<<< ours
-=======
 import Link from 'next/link';
->>>>>>> theirs
 import { notFound, redirect } from 'next/navigation';
 import { cookies } from 'next/headers';
 import type { Metadata } from 'next';

@@ -90,19 +90,6 @@ export function BcvRateTab({ slug }: { slug: string }) {
       setLoading(false);
     }
   }, [slug]);
-<<<<<<< ours
-
-  useEffect(() => {
-    let active = true;
-    void Promise.resolve().then(() => {
-      if (active) void loadData();
-    });
-    return () => {
-      active = false;
-    };
-  }, [loadData]);
-=======
->>>>>>> theirs
 
   useEffect(() => {
     let active = true;
@@ -780,26 +767,8 @@ export function BcvRateTab({ slug }: { slug: string }) {
             </div>
 
             <div className="pt-2 border-t border-stone-100 dark:border-zinc-800/80 flex items-center gap-2">
-<<<<<<< ours
-              <Input
-                type="text"
-                placeholder="RIF: J-50123456-7"
-                value={fiscalRif}
-                onChange={(e) => setFiscalRif(e.target.value)}
-                className="h-8 sm:text-xs font-mono uppercase rounded-lg"
-              />
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={handleSaveRif}
-                disabled={savingRif}
-                className="h-8 text-xs font-bold rounded-lg cursor-pointer shrink-0"
-              >
-=======
               <Input type="text" placeholder="RIF: J-50123456-7" value={fiscalRif} onChange={(e) => setFiscalRif(e.target.value)} className="h-8 sm:text-xs font-mono uppercase rounded-lg" />
               <Button type="button" size="sm" variant="outline" onClick={handleSaveRif} disabled={savingRif} className="h-8 text-xs font-bold rounded-lg cursor-pointer shrink-0">
->>>>>>> theirs
                 {savingRif ? '...' : 'Guardar RIF'}
               </Button>
             </div>

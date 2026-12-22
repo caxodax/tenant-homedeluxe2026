@@ -13,11 +13,8 @@ export default async function SalesRepsPage({
 }) {
   const { slug } = await params;
   const { tenant, staff, activePlugins } = await requireTenantStaff(slug, 'staff', 'sales_team');
-<<<<<<< ours
-=======
   const shell = await getCachedTenantShell(slug);
   const primaryCurrency = (shell?.settings.primary_currency || 'USD').trim().toUpperCase();
->>>>>>> theirs
   const isPluginActive = activePlugins.includes('sales_team');
 
   const reps = await withTenantDb(

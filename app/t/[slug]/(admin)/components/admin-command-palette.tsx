@@ -93,11 +93,7 @@ export function AdminCommandPalette({
     if (storefrontEnabled) {
       items.push({
         id: 'quick:storefront',
-<<<<<<< ours
-        label: 'Ver Vitrina Digital Pública',
-=======
         label: 'Ver Catálogo Digital Público',
->>>>>>> theirs
         href: '/storefront',
         keywords: ['vitrina', 'tienda', 'catalogo', 'web', 'publica'],
         section: 'ACCIONES RÁPIDAS',

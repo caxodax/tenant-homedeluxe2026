@@ -9,32 +9,6 @@ import {
   useDeferredValue,
 } from 'react';
 import dynamic from 'next/dynamic';
-<<<<<<< ours
-import Link from 'next/link';
-import { useParams, useSearchParams } from 'next/navigation';
-import {
-  parseEnumParam,
-  parsePositiveIntParam,
-  useUrlQuerySync,
-} from '@/lib/ui/use-url-query-state';
-import {
-  parseSortParam,
-  toggleSort,
-  type SortState,
-} from '@/lib/ui/table-helpers';
-import { RefreshCw, ExternalLink, Store } from 'lucide-react';
-import { getCurrencySymbol, getRateLabel } from '@/lib/utils';
-import { toast } from 'sonner';
-import {
-  ADMIN_STORE_EVENT,
-  writeClientAdminStoreCookie,
-} from '@/lib/admin/admin-shell-logic';
-import {
-  downloadInventoryTemplateCsv,
-  parseInventoryCsvText,
-} from './inventory-bulk-modals';
-import {
-=======
 import { useParams, useSearchParams } from 'next/navigation';
 import {
   parseEnumParam,
@@ -55,7 +29,6 @@ import {
   parseInventoryCsvText,
 } from './inventory-bulk-modals';
 import {
->>>>>>> theirs
   InventoryCatalogControls,
   InventoryPagination,
   InventoryProductList,
@@ -87,13 +60,10 @@ const InventoryStockOpsModal = dynamic(
   () => import('./inventory-stock-ops-modal').then((m) => m.InventoryStockOpsModal),
   { ssr: false }
 );
-<<<<<<< ours
-=======
 const ShrinkageApprovalsModal = dynamic(
   () => import('./shrinkage-approvals-modal').then((m) => m.ShrinkageApprovalsModal),
   { ssr: false }
 );
->>>>>>> theirs
 
 interface InventoryApiResponse {
   error?: string;
@@ -236,11 +206,8 @@ function InventoryPageInner() {
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
   const [stockOpsProduct, setStockOpsProduct] = useState<Product | null>(null);
   const [isInventoryBatchesActive, setIsInventoryBatchesActive] = useState(false);
-<<<<<<< ours
-=======
   const [pendingShrinkagesCount, setPendingShrinkagesCount] = useState(0);
   const [isShrinkagesModalOpen, setIsShrinkagesModalOpen] = useState(false);
->>>>>>> theirs
 
   const applyInventoryResponse = useCallback((data: InventoryApiResponse) => {
     setProducts(data.products || []);
@@ -322,7 +289,6 @@ function InventoryPageInner() {
         toast.error('Error al sincronizar inventario con el servidor');
       } finally {
         if (!controller.signal.aborted) setLoading(false);
-<<<<<<< ours
       }
     },
     [slug, buildProductsQueryString, applyInventoryResponse]
@@ -436,130 +402,11 @@ function InventoryPageInner() {
         setSelectedStoreId(custom.detail.storeId);
         handleStoreSwitchRefresh(custom.detail.storeId);
       }
-=======
-      }
-    },
-    [slug, buildProductsQueryString, applyInventoryResponse]
-  );
-
-  const loadBranchDelta = useCallback(
-    async (nextStoreId: string) => {
-      if (!slug) return;
-      const visibleIds = productsRef.current.map((p) => p.id);
-      if (visibleIds.length === 0) return;
-      try {
-        const res = await fetch(
-          `/api/admin/${slug}/products?mode=branch_delta&store_id=${encodeURIComponent(nextStoreId)}&ids=${encodeURIComponent(visibleIds.join(','))}`
-        );
-        const data = await res.json();
-        if (!res.ok || data.mode !== 'branch_delta') {
-          throw new Error(data.error || 'Error cambiando de sede');
-        }
-        const deltas = (data.deltas || {}) as Record<
-          string,
-          {
-            current_stock?: number;
-            in_transit_quantity?: number;
-            quarantine_quantity?: number;
-            min_stock_alert?: number;
-            price_override?: number | null;
-            store_is_available?: boolean;
-            variant_stock?: Record<string, number>;
-          }
-        >;
-        setProducts((prev) =>
-          prev.map((p) => {
-            const d = deltas[p.id];
-            return {
-              ...p,
-              current_stock: d ? Number(d.current_stock ?? 0) : 0,
-              in_transit_quantity: d ? Number(d.in_transit_quantity ?? 0) : 0,
-              quarantine_quantity: d ? Number(d.quarantine_quantity ?? 0) : 0,
-              min_stock_alert:
-                d?.min_stock_alert !== undefined ? Number(d.min_stock_alert) : p.min_stock_alert,
-              price_override: d?.price_override ?? null,
-              store_is_available: d?.store_is_available ?? true,
-              variants: Array.isArray(p.variants)
-                ? p.variants.map((v) => ({
-                    ...v,
-                    current_stock: Number(d?.variant_stock?.[v.id] ?? 0),
-                  }))
-                : p.variants,
-            };
-          })
-        );
-      } catch {
-        toast.error('No se pudo cargar el stock de la sede seleccionada');
-      }
-    },
-    [slug]
-  );
-
-  useEffect(() => {
-    if (!slug) return;
-    fetchAbortRef.current?.abort();
-    const controller = new AbortController();
-    fetchAbortRef.current = controller;
-    const includeMeta = !metaLoadedRef.current;
-
-    fetch(`/api/admin/${slug}/products?${buildProductsQueryString(undefined, includeMeta)}`, {
-      signal: controller.signal,
-    })
-      .then((res) => res.json().then((data: InventoryApiResponse) => ({ ok: res.ok, data })))
-      .then(({ ok, data }) => {
-        if (controller.signal.aborted) return;
-        if (!ok) throw new Error(data.error || 'Error al cargar productos');
-        applyInventoryResponse(data);
-      })
-      .catch((err) => {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        if (!controller.signal.aborted) {
-          toast.error('Error al sincronizar inventario con el servidor');
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-
-    return () => {
-      controller.abort();
-    };
-  }, [slug, buildProductsQueryString, applyInventoryResponse]);
-
-  const handleStoreSwitchRefresh = useCallback(
-    (nextStoreId: string) => {
-      const sortKey = sortRef.current?.key;
-      if (sortKey === 'stock' || sortKey === 'price') {
-        void loadInventoryData(nextStoreId);
-      } else {
-        void loadBranchDelta(nextStoreId);
-      }
-    },
-    [loadBranchDelta, loadInventoryData]
-  );
-
-  useEffect(() => {
-    if (!slug) return;
-    const handleStoreChanged = (ev: Event) => {
-      const custom = ev as CustomEvent<{ slug?: string; storeId?: string }>;
-      if (
-        custom.detail?.slug === slug.toLowerCase().trim() &&
-        custom.detail?.storeId &&
-        custom.detail.storeId !== 'ALL'
-      ) {
-        setSelectedStoreId(custom.detail.storeId);
-        handleStoreSwitchRefresh(custom.detail.storeId);
-      }
->>>>>>> theirs
     };
     window.addEventListener(ADMIN_STORE_EVENT, handleStoreChanged);
     return () => window.removeEventListener(ADMIN_STORE_EVENT, handleStoreChanged);
   }, [slug, handleStoreSwitchRefresh]);
 
-<<<<<<< ours
-  const handleStockMutated = useCallback(
-    (balances: UpdatedStockBalance[]) => {
-=======
   const loadPendingShrinkagesCount = useCallback(
     async (overrideStoreId?: string) => {
       if (!slug) return;
@@ -593,7 +440,6 @@ function InventoryPageInner() {
   const handleStockMutated = useCallback(
     (balances: UpdatedStockBalance[]) => {
       void loadPendingShrinkagesCount();
->>>>>>> theirs
       const matching = balances.filter((b) => !selectedStoreId || b.store_id === selectedStoreId);
       if (matching.length === 0) return;
       setProducts((prev) =>
@@ -627,11 +473,7 @@ function InventoryPageInner() {
         })
       );
     },
-<<<<<<< ours
-    [selectedStoreId]
-=======
     [selectedStoreId, loadPendingShrinkagesCount]
->>>>>>> theirs
   );
 
   const currencySymbol = primaryCurrency === 'EUR' ? '€' : '$';
@@ -769,72 +611,6 @@ function InventoryPageInner() {
         onChange={handleFileSelected}
       />
 
-<<<<<<< ours
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-2 border-b border-stone-200/80 dark:border-zinc-800">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-black text-stone-900 dark:text-white tracking-tight">
-            Inventario en Tienda
-          </h1>
-          <p className="text-xs sm:text-sm text-stone-500 dark:text-zinc-400">
-            Catálogo de productos, existencias y precios en tiempo real
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
-          {stores.length > 1 && (
-            <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xs">
-              <Store className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <select
-                aria-label="Seleccionar sucursal"
-                value={selectedStoreId}
-                disabled={!canSwitchStore}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  setSelectedStoreId(nextId);
-                  writeClientAdminStoreCookie(slug, nextId);
-                  handleStoreSwitchRefresh(nextId);
-                }}
-                className="bg-white dark:bg-zinc-900 text-base sm:text-xs font-bold text-stone-800 dark:text-zinc-100 focus:outline-none disabled:opacity-70 cursor-pointer"
-              >
-                {stores.map((s) => (
-                  <option key={s.id} value={s.id} className="bg-white dark:bg-zinc-900">
-                    {s.name} ({s.code})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {secondaryCurrency && secondaryCurrency !== primaryCurrency && exchangeRate > 0 && (
-            <Link
-              href={`/t/${slug}/admin/rates`}
-              className="px-3 py-1.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-xs flex items-center gap-1.5 font-bold font-mono text-stone-800 dark:text-zinc-200 shadow-2xs transition cursor-pointer"
-              title={`Ver monitor de ${getRateLabel(secondaryCurrency === 'VES')}`}
-            >
-              <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                {getCurrencySymbol(secondaryCurrency)}
-              </span>
-              <span>
-                {exchangeRate.toLocaleString('es-ES', {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
-              </span>
-              <RefreshCw className="w-3 h-3 text-stone-400 ml-0.5" />
-            </Link>
-          )}
-
-          <Link
-            href={`/t/${slug}`}
-            target="_blank"
-            className="min-h-11 sm:min-h-0 sm:h-8.5 px-3 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-xs font-bold text-stone-700 dark:text-zinc-300 flex items-center gap-1.5 transition shadow-2xs"
-          >
-            <span>Vitrina</span>
-            <ExternalLink className="w-3 h-3 text-stone-400" />
-          </Link>
-        </div>
-      </div>
-=======
       <InventoryPageHeader
         slug={slug}
         stores={stores}
@@ -850,7 +626,6 @@ function InventoryPageInner() {
         }}
         onOpenShrinkages={() => setIsShrinkagesModalOpen(true)}
       />
->>>>>>> theirs
 
       <InventoryCatalogControls
         slug={slug}
@@ -978,12 +753,6 @@ function InventoryPageInner() {
           storeId={selectedStoreId}
           product={stockOpsProduct}
           isInventoryBatchesActive={isInventoryBatchesActive}
-<<<<<<< ours
-          onClose={() => setStockOpsProduct(null)}
-          onStockMutated={handleStockMutated}
-        />
-      )}
-=======
           onClose={() => {
             setStockOpsProduct(null);
             void loadPendingShrinkagesCount();
@@ -1004,7 +773,6 @@ function InventoryPageInner() {
           }}
         />
       )}
->>>>>>> theirs
     </div>
   );
 }

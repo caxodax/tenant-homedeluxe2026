@@ -50,23 +50,16 @@ export function StaffCreateModal({
     ROLE_PERMISSIONS.CASHIER || []
   );
 
-<<<<<<< ours
-  const effectiveStoreId = assignedStoreId || stores[0]?.id || '';
-=======
   const isGlobalCapable = role === 'OWNER' || role === 'MANAGER' || role === 'ACCOUNTANT';
   const effectiveStoreId = isGlobalCapable ? assignedStoreId : assignedStoreId || stores[0]?.id || '';
->>>>>>> theirs
   const isDirty = Boolean(fullName.trim() || email.trim() || phone.trim() || password);
 
   const handleRoleSelection = (nextRole: StaffRole) => {
     setRole(nextRole);
     setSelectedPermissions(ROLE_PERMISSIONS[nextRole] || []);
-<<<<<<< ours
-=======
     if (nextRole === 'ACCOUNTANT') {
       setAssignedStoreId('');
     }
->>>>>>> theirs
   };
 
   const handleTogglePermission = (permId: string) => {
@@ -213,11 +206,7 @@ export function StaffCreateModal({
                   onChange={(e) => setAssignedStoreId(e.target.value)}
                   className="w-full min-h-11 sm:min-h-0 sm:h-9 rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-900 px-3 text-base sm:text-xs font-semibold text-stone-950 dark:text-white focus:outline-none"
                 >
-<<<<<<< ours
-                  {(role === 'OWNER' || role === 'MANAGER') && (
-=======
                   {isGlobalCapable && (
->>>>>>> theirs
                     <option value="">Todas las sedes (Global)</option>
                   )}
                   {stores.map((st) => (

@@ -179,12 +179,8 @@ export async function GET(
         );
         const dispatchRes = await client.query(
           `SELECT id, entity_type, entity_id, action, status, attempt_count, next_retry_at,
-<<<<<<< ours
-                  external_id, qr_verification_url, cufe, error_code, last_error, created_at, updated_at
-=======
                   external_uuid, assigned_control_code, qr_verification_url, signed_pdf_r2_key,
                   error_code, last_error, created_at, updated_at
->>>>>>> theirs
            FROM edi_dispatches
            WHERE entity_type = 'DOCUMENT' AND entity_id = $1
            ORDER BY created_at DESC LIMIT 1`,
@@ -272,10 +268,7 @@ export async function GET(
                   d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
                   d.payment_surcharge_tax_primary, d.withheld_total_primary,
                   d.total_primary, d.total_secondary, d.balance_due_primary,
-<<<<<<< ours
-=======
                   d.is_contingency, d.contingency_reason, d.contingency_pdf_r2_key, d.contingency_reported_at,
->>>>>>> theirs
                   d.status, d.edi_status, d.issue_date, d.created_at
            FROM commercial_documents d
            JOIN stores s ON s.id = d.store_id
@@ -308,10 +301,7 @@ export async function GET(
                  d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
                  d.payment_surcharge_tax_primary, d.withheld_total_primary,
                  d.total_primary, d.total_secondary, d.balance_due_primary,
-<<<<<<< ours
-=======
                  d.is_contingency, d.contingency_reason, d.contingency_pdf_r2_key, d.contingency_reported_at,
->>>>>>> theirs
                  d.status, d.edi_status, d.issue_date, d.created_at,
                  COUNT(*) OVER()::int AS _total_count
           FROM commercial_documents d
@@ -385,10 +375,7 @@ export async function POST(
       payload.action === 'CREDIT_NOTE' ||
       payload.action === 'DEBIT_NOTE' ||
       payload.action === 'FIX_REJECTED_PARTY' ||
-<<<<<<< ours
-=======
       payload.action === 'MARK_CONTINGENCY_REPORTED' ||
->>>>>>> theirs
       (payload.action === 'ISSUE' && (payload.direction === 'PURCHASE' || Boolean(payload.source_cxp_bill_id)));
 
     if (requiresFinance && !hasFinance) {
@@ -556,8 +543,6 @@ export async function POST(
           newData: { reason: payload.reason },
         });
         return { kind: 'DOCUMENT' as const, data: out, storeId: docRes.rows[0].store_id };
-<<<<<<< ours
-=======
       }
 
       if (payload.action === 'MARK_CONTINGENCY_REPORTED') {
@@ -607,7 +592,6 @@ export async function POST(
           },
           storeId: targetRes.rows[0]?.store_id ?? null,
         };
->>>>>>> theirs
       }
 
       // FIX_REJECTED_PARTY: corregir datos de receptor tras rechazo EDI 400/422 conservando sequence_number

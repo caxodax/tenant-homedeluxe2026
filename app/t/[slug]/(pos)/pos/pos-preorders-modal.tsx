@@ -67,11 +67,7 @@ export function PosPreordersModal({
         const data = await res.json();
         if (!active) return;
         const list: PreorderQuote[] = Array.isArray(data.quotes) ? data.quotes : [];
-<<<<<<< ours
-        setQuotes(list.filter((q) => q.status !== 'CONVERTED' && q.status !== 'REJECTED'));
-=======
         setQuotes(list.filter((q) => q.status === 'DRAFT' || q.status === 'SENT'));
->>>>>>> theirs
       } catch (err) {
         if (!active) return;
         console.error('Error fetching preorders in POS:', err);

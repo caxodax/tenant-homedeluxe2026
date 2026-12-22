@@ -20,11 +20,7 @@ const createStaffSchema = z.object({
   full_name: z.string().trim().min(2, 'Nombre requerido').max(120),
   email: z.string().trim().email('Correo electrónico inválido').toLowerCase(),
   phone: z.string().trim().max(30).optional().nullable(),
-<<<<<<< ours
-  role: z.enum(['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY', 'DELIVERY', 'WAITER', 'KITCHEN', 'SALES_REP', 'SPECIALIST']),
-=======
   role: z.enum(['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY', 'DELIVERY', 'WAITER', 'KITCHEN', 'SALES_REP', 'SPECIALIST', 'ACCOUNTANT']),
->>>>>>> theirs
   password: z.string().min(8, 'La contraseña debe tener al menos 8 caracteres').max(100),
   custom_permissions: z.array(z.enum(ALL_TENANT_PERMISSIONS)).optional().nullable(),
   assigned_store_id: z.string().uuid().optional().nullable(),
@@ -177,13 +173,9 @@ export async function POST(
         }
       );
 
-<<<<<<< ours
-      await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
-=======
       if (d.role !== 'ACCOUNTANT') {
         await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
       }
->>>>>>> theirs
 
       const exists = await client.query(
         `SELECT id FROM staff_profiles WHERE lower(email) = lower($1) LIMIT 1`,

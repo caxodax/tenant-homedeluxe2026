@@ -1,11 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-<<<<<<< ours
-import { RefreshCw, Save } from 'lucide-react';
-=======
 import { Pencil, RefreshCw, Save, X } from 'lucide-react';
->>>>>>> theirs
 import { toast } from 'sonner';
 import { BillingPolicyCard } from '@/components/fiscal/billing-policy-card';
 import type { TenantBillingPolicy } from '@/lib/fiscal/types';
@@ -62,14 +58,11 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
   const [rateName, setRateName] = useState('');
   const [ratePercent, setRatePercent] = useState('16');
 
-<<<<<<< ours
-=======
   const [mappings, setMappings] = useState<AccountingMappingRow[]>([]);
   const [canEditMappings, setCanEditMappings] = useState(!readOnly);
   const [loadingMappings, setLoadingMappings] = useState(true);
   const [savingMappings, setSavingMappings] = useState(false);
 
->>>>>>> theirs
   const loadEdi = useCallback(async () => {
     const res = await fetch(`/api/tenant/${slug}/fiscal/edi-config`);
     const json = await res.json();
@@ -78,8 +71,6 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
       setEdiQueue(json.dispatches || []);
     }
   }, [slug]);
-<<<<<<< ours
-=======
 
   const loadMappings = useCallback(async () => {
     setLoadingMappings(true);
@@ -98,26 +89,18 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
       setLoadingMappings(false);
     }
   }, [slug, readOnly]);
->>>>>>> theirs
 
   useEffect(() => {
     let active = true;
     void Promise.resolve().then(() => {
-<<<<<<< ours
-      if (active) void loadEdi();
-=======
       if (active) {
         void loadEdi();
         void loadMappings();
       }
->>>>>>> theirs
     });
     return () => {
       active = false;
     };
-<<<<<<< ours
-  }, [loadEdi]);
-=======
   }, [loadEdi, loadMappings]);
 
   async function saveMappings(e: React.FormEvent) {
@@ -177,7 +160,6 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
     setNewAuthRangeFrom(s.auth_range_from != null ? String(s.auth_range_from) : '');
     setNewAuthRangeTo(s.auth_range_to != null ? String(s.auth_range_to) : '');
   }
->>>>>>> theirs
 
   async function saveStoreFiscal(e: React.FormEvent) {
     e.preventDefault();
@@ -327,41 +309,6 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
           </button>
         </form>
 
-<<<<<<< ours
-        <form onSubmit={createSeries} className={CARD_CLS}>
-          <h3 className="font-extrabold text-sm text-stone-950 dark:text-white">Series Documentales ({series.length})</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <label className="block">
-              <span className={LBL_CLS}>Tipo Documento</span>
-              <select className={INPUT_CLS} value={newDocType} onChange={(e) => setNewDocType(e.target.value)}>
-                <option value="INVOICE">Factura</option>
-                <option value="DELIVERY_NOTE">Nota Entrega</option>
-                <option value="CREDIT_NOTE">Nota Crédito</option>
-                <option value="DEBIT_NOTE">Nota Débito</option>
-                <option value="WAYBILL">Guía Despacho</option>
-                <option value="WITHHOLDING_CERT">Retención</option>
-              </select>
-            </label>
-            <label className="block">
-              <span className={LBL_CLS}>Serie</span>
-              <input className={INPUT_CLS} placeholder="B" value={newCode} onChange={(e) => setNewCode(e.target.value)} required />
-            </label>
-            <label className="block">
-              <span className={LBL_CLS}>Prefijo</span>
-              <input className={INPUT_CLS} placeholder="FAC-B-" value={newPrefix} onChange={(e) => setNewPrefix(e.target.value)} />
-            </label>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <label className="block">
-              <span className={LBL_CLS}>Modo Emisión</span>
-              <select className={INPUT_CLS} value={newMode} onChange={(e) => setNewMode(e.target.value)}>
-                <option value="STANDARD_INTERNAL">Interno Estándar</option>
-                <option value="HARDWARE_FISCAL">Máquina Fiscal</option>
-                <option value="ELECTRONIC_EDI">Digital EDI</option>
-              </select>
-            </label>
-            {newMode === 'ELECTRONIC_EDI' && (
-=======
         <form onSubmit={saveSeries} className={CARD_CLS}>
           <div className="flex items-center justify-between gap-2">
             <h3 className="font-extrabold text-sm text-stone-950 dark:text-white">
@@ -411,17 +358,12 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
               </span>
             </label>
             {newMode === 'ELECTRONIC_EDI' && !newIsContingency && (
->>>>>>> theirs
               <label className="block">
                 <span className={LBL_CLS}>Proveedor de Facturación</span>
                 <input className={INPUT_CLS} placeholder="Proveedor autorizado" value={newProvider} onChange={(e) => setNewProvider(e.target.value)} />
               </label>
             )}
           </div>
-<<<<<<< ours
-          <button type="submit" className="min-h-11 sm:min-h-0 sm:h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">Agregar Serie</button>
-          <div className="text-xs divide-y divide-stone-100 dark:divide-zinc-800 max-h-28 overflow-y-auto pt-1">
-=======
 
           <label className="min-h-11 sm:min-h-0 flex items-center gap-2.5 px-3 py-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 cursor-pointer">
             <input
@@ -460,7 +402,6 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
             {editingSeriesId ? 'Guardar Cambios' : 'Agregar Serie'}
           </button>
           <div className="text-xs divide-y divide-stone-100 dark:divide-zinc-800 max-h-36 overflow-y-auto pt-1">
->>>>>>> theirs
             {series.map((s) => (
               <div key={String(s.id)} className="flex flex-wrap items-center justify-between gap-2 py-1.5">
                 <div className="min-w-0">
