@@ -195,6 +195,7 @@ export async function PATCH(
 
       // Sincronización condicional con local_venezuela (solo si el plugin está activo en este comercio)
       if (data.primary_currency) {
+        await client.query('SAVEPOINT sp_settings_local_ve');
         try {
           const pluginRes = await client.query(
             `SELECT 1 FROM platform.tenant_plugins WHERE tenant_id = $1 AND plugin_id = 'local_venezuela' AND is_active = true LIMIT 1`,
@@ -205,13 +206,19 @@ export async function PATCH(
               SELECT rate_ves_usd, rate_eur_usd FROM exchange_rate_history ORDER BY date_rate DESC LIMIT 1
             `);
             const latest = hRes.rows[0];
-            const newRate = data.primary_currency === 'EUR'
-              ? Number(latest?.rate_eur_usd || 1003.4947)
-              : Number(latest?.rate_ves_usd || 904.4485);
-
-            await client.query(`
-              UPDATE settings SET exchange_rate = $1 WHERE key = 'general'
-            `, [newRate]);
+            if (latest) {
+              const rateVesUsd = Number(latest.rate_ves_usd || 0);
+              const rateEurUsd = Number(latest.rate_eur_usd || 0);
+              const nextRate =
+                data.primary_currency === 'EUR'
+                  ? rateEurUsd
+                  : data.primary_currency === 'VES'
+                    ? (rateVesUsd > 0 ? Number((1 / rateVesUsd).toFixed(4)) : 0)
+                    : rateVesUsd;
+              if (nextRate > 0) {
+                await client.query(`UPDATE settings SET exchange_rate = $1 WHERE key = 'general'`, [nextRate]);
+              }
+            }
 
             if (data.primary_currency === 'EUR') {
               await client.query(`
@@ -223,22 +230,20 @@ export async function PATCH(
               await client.query(`UPDATE payment_methods SET is_active = false WHERE code = 'CASH_EUR'`);
             }
           }
+          await client.query('RELEASE SAVEPOINT sp_settings_local_ve');
         } catch (pluginErr) {
+          await client.query('ROLLBACK TO SAVEPOINT sp_settings_local_ve').catch(() => {});
+          await client.query('RELEASE SAVEPOINT sp_settings_local_ve').catch(() => {});
           console.warn('Advertencia ignorada: plugin local_venezuela no disponible o sin tabla de tasas:', pluginErr);
         }
       }
     });
 
-    // Sincronizar en platform.tenants si aplica
+    // Sincronizar en platform.tenants si aplica (vía RPC SECURITY DEFINER)
     if (data.business_name || data.contingency_offline_mode || data.offline_safety_buffer !== undefined) {
       await pool.query(
-        `UPDATE platform.tenants SET
-          name = COALESCE($1, name),
-          contingency_offline_mode = COALESCE($2, contingency_offline_mode),
-          safety_buffer_units = COALESCE($3, safety_buffer_units),
-          updated_at = now()
-         WHERE slug = $4`,
-        [data.business_name || null, data.contingency_offline_mode || null, data.offline_safety_buffer ?? null, slug]
+        `SELECT platform.rpc_tenant_sync_platform_state($1, NULL, $2, $3, $4)`,
+        [schema, data.business_name || null, data.contingency_offline_mode || null, data.offline_safety_buffer ?? null]
       );
     }
 

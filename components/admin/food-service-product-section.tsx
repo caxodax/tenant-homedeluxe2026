@@ -395,7 +395,7 @@ export function FoodServiceProductSection({
               {stockControlMode === 'SIMPLE' &&
                 'Modo Stock Simple: El inventario se controlará con el número de unidades definido en cada tamaño.'}
               {stockControlMode === 'UNLIMITED' &&
-                'Modo Venta Libre: El platillo siempre estará disponible para la venta en el POS y la Vitrina Digital sin restricción de stock.'}
+                'Modo Venta Libre: El platillo siempre estará disponible para la venta en el POS y el Catálogo Digital sin restricción de stock.'}
               {stockControlMode === 'RAW_MATERIAL' &&
                 'Modo Materias Primas: Las ventas de este platillo descontarán automáticamente los ingredientes de la despensa de cocina mediante su receta.'}
             </p>

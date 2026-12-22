@@ -61,6 +61,9 @@ const postDocSchema = z.discriminatedUnion('action', [
     party_phone: z.string().trim().max(40).optional().nullable(),
     party_email: z.string().trim().max(120).optional().nullable(),
     control_code: z.string().trim().max(64).optional().nullable(),
+    is_contingency: z.boolean().optional(),
+    contingency_reason: z.string().trim().max(400).optional().nullable(),
+    contingency_pdf_r2_key: z.string().trim().max(400).optional().nullable(),
     currency: z.string().trim().max(10).optional(),
     exchange_rate_applied: z.number().positive().optional(),
     issue_date: z.string().optional(),
@@ -97,6 +100,15 @@ const postDocSchema = z.discriminatedUnion('action', [
     party_phone: z.string().trim().max(40).optional().nullable(),
     party_email: z.string().trim().max(120).optional().nullable(),
   }),
+  z.object({
+    action: z.literal('MARK_CONTINGENCY_REPORTED'),
+    document_id: z.string().uuid().optional(),
+    document_ids: z.array(z.string().uuid()).min(1).optional(),
+    contingency_pdf_r2_key: z.string().trim().max(400).optional().nullable(),
+  }).refine(
+    (d) => Boolean(d.document_id || (d.document_ids && d.document_ids.length > 0)),
+    { message: 'Debe indicar document_id o document_ids.' }
+  ),
 ]);
 
 export async function GET(
@@ -110,6 +122,7 @@ export async function GET(
       !ctx.isSuperAdmin &&
       !hasPermission(ctx.staff.role, 'orders', ctx.staff.custom_permissions) &&
       !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) &&
+      !hasPermission(ctx.staff.role, 'reports', ctx.staff.custom_permissions) &&
       !hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions)
     ) {
       throw new TenantAuthError('Sin permisos para consultar documentos fiscales.', 403);
@@ -166,7 +179,12 @@ export async function GET(
         );
         const dispatchRes = await client.query(
           `SELECT id, entity_type, entity_id, action, status, attempt_count, next_retry_at,
+<<<<<<< ours
                   external_id, qr_verification_url, cufe, error_code, last_error, created_at, updated_at
+=======
+                  external_uuid, assigned_control_code, qr_verification_url, signed_pdf_r2_key,
+                  error_code, last_error, created_at, updated_at
+>>>>>>> theirs
            FROM edi_dispatches
            WHERE entity_type = 'DOCUMENT' AND entity_id = $1
            ORDER BY created_at DESC LIMIT 1`,
@@ -187,6 +205,7 @@ export async function GET(
     const direction = sp.get('direction');
     const docType = sp.get('documentType');
     const status = sp.get('status');
+    const contingencyPending = ['true', '1'].includes((sp.get('contingency_pending') || '').trim().toLowerCase());
     const search = (sp.get('search') || '').trim();
     const cursorTs = sp.get('cursorCreatedAt');
     const cursorId = sp.get('cursorId');
@@ -229,6 +248,9 @@ export async function GET(
         conds.push(`d.status = $${i++}`);
         vals.push(status);
       }
+      if (contingencyPending) {
+        conds.push(`d.is_contingency = true AND d.contingency_reported_at IS NULL AND d.status = 'ISSUED'`);
+      }
       if (search) {
         conds.push(`(d.document_number ILIKE $${i} OR d.party_name ILIKE $${i} OR d.party_tax_id_number ILIKE $${i} OR d.control_code ILIKE $${i})`);
         vals.push(`%${search}%`);
@@ -250,6 +272,10 @@ export async function GET(
                   d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
                   d.payment_surcharge_tax_primary, d.withheld_total_primary,
                   d.total_primary, d.total_secondary, d.balance_due_primary,
+<<<<<<< ours
+=======
+                  d.is_contingency, d.contingency_reason, d.contingency_pdf_r2_key, d.contingency_reported_at,
+>>>>>>> theirs
                   d.status, d.edi_status, d.issue_date, d.created_at
            FROM commercial_documents d
            JOIN stores s ON s.id = d.store_id
@@ -282,6 +308,10 @@ export async function GET(
                  d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
                  d.payment_surcharge_tax_primary, d.withheld_total_primary,
                  d.total_primary, d.total_secondary, d.balance_due_primary,
+<<<<<<< ours
+=======
+                 d.is_contingency, d.contingency_reason, d.contingency_pdf_r2_key, d.contingency_reported_at,
+>>>>>>> theirs
                  d.status, d.edi_status, d.issue_date, d.created_at,
                  COUNT(*) OVER()::int AS _total_count
           FROM commercial_documents d
@@ -355,6 +385,10 @@ export async function POST(
       payload.action === 'CREDIT_NOTE' ||
       payload.action === 'DEBIT_NOTE' ||
       payload.action === 'FIX_REJECTED_PARTY' ||
+<<<<<<< ours
+=======
+      payload.action === 'MARK_CONTINGENCY_REPORTED' ||
+>>>>>>> theirs
       (payload.action === 'ISSUE' && (payload.direction === 'PURCHASE' || Boolean(payload.source_cxp_bill_id)));
 
     if (requiresFinance && !hasFinance) {
@@ -522,6 +556,58 @@ export async function POST(
           newData: { reason: payload.reason },
         });
         return { kind: 'DOCUMENT' as const, data: out, storeId: docRes.rows[0].store_id };
+<<<<<<< ours
+=======
+      }
+
+      if (payload.action === 'MARK_CONTINGENCY_REPORTED') {
+        const targetIds = Array.from(
+          new Set([
+            ...(payload.document_ids || []),
+            ...(payload.document_id ? [payload.document_id] : []),
+          ])
+        );
+        const targetRes = await client.query<{ id: string; store_id: string; is_contingency: boolean; status: string }>(
+          `SELECT id, store_id, is_contingency, status FROM commercial_documents WHERE id = ANY($1::uuid[])`,
+          [targetIds]
+        );
+        if ((targetRes.rowCount || 0) !== targetIds.length) {
+          throw new TenantAuthError('Uno o más documentos de contingencia no fueron encontrados.', 404);
+        }
+        for (const r of targetRes.rows) {
+          assertStoreInScope(scope, r.store_id, 'documento de contingencia');
+          if (!r.is_contingency || r.status !== 'ISSUED') {
+            throw new TenantAuthError('Solo documentos emitidos en Contingencia Art. 7 pueden marcarse como remitidos.', 409);
+          }
+        }
+        const up = await client.query(
+          `UPDATE commercial_documents
+           SET contingency_reported_at = COALESCE(contingency_reported_at, now()),
+               contingency_pdf_r2_key = COALESCE(NULLIF($2, ''), contingency_pdf_r2_key)
+           WHERE id = ANY($1::uuid[]) AND is_contingency = true AND status = 'ISSUED'
+           RETURNING *`,
+          [targetIds, payload.contingency_pdf_r2_key || '']
+        );
+        await writeTenantAuditLog(client, {
+          actorId: ctx.staff.id,
+          actorName: ctx.staff.full_name,
+          actorRole: ctx.staff.role,
+          action: 'CONTINGENCY_MARKED_REPORTED',
+          entity: 'commercial_document',
+          entityId: targetIds[0],
+          newData: { document_ids: targetIds, updated_count: up.rowCount },
+        });
+        return {
+          kind: 'DOCUMENT' as const,
+          data: {
+            success: true,
+            updated_count: up.rowCount || 0,
+            documents: up.rows,
+            document: up.rows[0] || null,
+          },
+          storeId: targetRes.rows[0]?.store_id ?? null,
+        };
+>>>>>>> theirs
       }
 
       // FIX_REJECTED_PARTY: corregir datos de receptor tras rechazo EDI 400/422 conservando sequence_number
@@ -600,7 +686,14 @@ export async function POST(
 
     return NextResponse.json(
       { ...rpcResult.data, edi_dispatch_result: ediDispatchResult },
-      { status: payload.action === 'VOID' || payload.action === 'FIX_REJECTED_PARTY' ? 200 : 201 }
+      {
+        status:
+          payload.action === 'VOID' ||
+          payload.action === 'FIX_REJECTED_PARTY' ||
+          payload.action === 'MARK_CONTINGENCY_REPORTED'
+            ? 200
+            : 201,
+      }
     );
   } catch (err) {
     return safeApiErrorResponse(err, 'Error procesando documento fiscal', {

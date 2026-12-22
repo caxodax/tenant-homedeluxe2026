@@ -1,6 +1,8 @@
 import { requireTenantStaff } from '@/lib/auth/tenant-guard';
 import { withTenantDb } from '@/lib/db';
+import { getCachedTenantShell } from '@/lib/tenant';
 import { SalesRepsManager } from './reps-manager';
+import { SalesReportSummary } from './sales-report-summary';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,6 +13,11 @@ export default async function SalesRepsPage({
 }) {
   const { slug } = await params;
   const { tenant, staff, activePlugins } = await requireTenantStaff(slug, 'staff', 'sales_team');
+<<<<<<< ours
+=======
+  const shell = await getCachedTenantShell(slug);
+  const primaryCurrency = (shell?.settings.primary_currency || 'USD').trim().toUpperCase();
+>>>>>>> theirs
   const isPluginActive = activePlugins.includes('sales_team');
 
   const reps = await withTenantDb(
@@ -56,6 +63,7 @@ export default async function SalesRepsPage({
         isPluginActive={isPluginActive}
         currentUserRole={staff.role}
       />
+      <SalesReportSummary slug={slug} primaryCurrency={primaryCurrency} />
     </div>
   );
 }

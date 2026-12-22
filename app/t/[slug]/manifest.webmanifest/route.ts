@@ -65,7 +65,7 @@ export async function GET(
       short_name: isPosEntry ? `${shortName} POS` : shortName,
       description: isPosEntry
         ? `Terminal de Punto de Venta Offline-First para ${businessName}`
-        : `Vitrina digital, pedidos y terminal POS de ${businessName}`,
+        : `Catálogo digital, pedidos y terminal POS de ${businessName}`,
       start_url: startUrl,
       scope: `/t/${slug}`,
       display: 'standalone',

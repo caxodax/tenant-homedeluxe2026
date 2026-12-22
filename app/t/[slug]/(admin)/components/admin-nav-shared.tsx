@@ -117,7 +117,8 @@ export function getVisibleNavSections(opts: {
     ...section,
     items: section.items.filter(
       (item) =>
-        hasPermission(role, item.permission, customPermissions) &&
+        (hasPermission(role, item.permission, customPermissions) ||
+          (item.href === '/billing' && hasPermission(role, 'reports', customPermissions))) &&
         (!item.plugin || Boolean(activePlugins && activePlugins.includes(item.plugin))) &&
         (!item.coreModule || !hiddenModules.includes(item.coreModule)) &&
         !(item.href === '/food-service' && tablesEnabled === false) &&

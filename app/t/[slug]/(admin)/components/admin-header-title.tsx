@@ -107,6 +107,7 @@ export function AdminHeaderTitle({
         <button
           type="button"
           onClick={() => window.dispatchEvent(new CustomEvent(OPEN_COMMAND_PALETTE_EVENT))}
+<<<<<<< ours
           aria-label="Buscar módulo rápido (Cmd+K)"
           className="hidden lg:inline-flex items-center gap-1.5 ml-2 px-2.5 py-1 rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50/80 dark:bg-zinc-900/70 hover:bg-stone-100 dark:hover:bg-zinc-800 text-[11px] font-semibold text-stone-500 dark:text-zinc-400 transition cursor-pointer shrink-0"
         >
@@ -114,6 +115,15 @@ export function AdminHeaderTitle({
           <span>Ir a...</span>
           <kbd className="px-1 py-0.2 rounded bg-white dark:bg-zinc-800 border border-stone-200 dark:border-zinc-700 font-mono text-[10px]">
             ⌘K
+=======
+          aria-label="Buscar módulo rápido (Ctrl+K)"
+          className="hidden lg:inline-flex items-center gap-2.5 ml-3 h-9 px-3.5 rounded-xl border border-stone-300 dark:border-zinc-700 bg-stone-100/80 dark:bg-zinc-900 hover:bg-white dark:hover:bg-zinc-800 hover:border-stone-400 dark:hover:border-zinc-600 text-xs font-semibold text-stone-700 dark:text-zinc-200 shadow-2xs transition cursor-pointer shrink-0"
+        >
+          <Search className="w-3.5 h-3.5 text-stone-500 dark:text-zinc-400 shrink-0" />
+          <span>Buscar módulo...</span>
+          <kbd className="px-1.5 py-0.5 rounded-md bg-white dark:bg-zinc-800 border border-stone-300 dark:border-zinc-600 font-mono text-[11px] font-bold text-stone-700 dark:text-zinc-200 shadow-2xs">
+            Ctrl K
+>>>>>>> theirs
           </kbd>
         </button>
       </nav>

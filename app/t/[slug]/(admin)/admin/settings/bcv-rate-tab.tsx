@@ -90,6 +90,19 @@ export function BcvRateTab({ slug }: { slug: string }) {
       setLoading(false);
     }
   }, [slug]);
+<<<<<<< ours
+
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) void loadData();
+    });
+    return () => {
+      active = false;
+    };
+  }, [loadData]);
+=======
+>>>>>>> theirs
 
   useEffect(() => {
     let active = true;
@@ -101,10 +114,11 @@ export function BcvRateTab({ slug }: { slug: string }) {
     };
   }, [loadData]);
 
-  // Tasas en vivo
-  const liveUsd = data?.liveBcv?.usdRate || 0;
-  const liveEur = data?.liveBcv?.eurRate || (liveUsd > 0 ? liveUsd * 1.09 : 0);
-  const liveAvg = liveUsd > 0 && liveEur > 0 ? (liveUsd + liveEur) / 2 : liveUsd;
+  // Tasas en vivo (solo valores reales; sin multiplicadores estimados)
+  const liveUsd = Number(data?.liveBcv?.usdRate) || 0;
+  const liveEur = Number(data?.liveBcv?.eurRate) || 0;
+  const liveAvg = liveUsd > 0 && liveEur > 0 ? (liveUsd + liveEur) / 2 : 0;
+  const formatRateOrDash = (rate: number) => (rate > 0 ? `Bs. ${rate.toFixed(2)}` : '— (No disponible)');
 
   // Cálculo de tasa simulada en vivo según el régimen seleccionado
   const simulatedRate = useMemo(() => {
@@ -115,7 +129,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
         return liveEur;
       case 'custom_spread': {
         const parsed = parseFloat(customRateInput.replace(',', '.'));
-        return !isNaN(parsed) && parsed > 0 ? parsed : liveUsd;
+        return !isNaN(parsed) && parsed > 0 ? parsed : 0;
       }
       case 'bcv_direct':
       default:
@@ -140,7 +154,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
 
   // Cálculo del simulador
   const simAmountNum = parseFloat(simTestAmount.replace(',', '.')) || 0;
-  const simVesTotal = simAmountNum * (simulatedRate > 0 ? simulatedRate : 1);
+  const simVesTotal = simulatedRate > 0 ? simAmountNum * simulatedRate : 0;
 
   // Guardar configuración completa (Moneda Base + Régimen)
   const handleSaveAll = async () => {
@@ -171,7 +185,10 @@ export function BcvRateTab({ slug }: { slug: string }) {
       if (!regRes.ok) throw new Error('Error al guardar régimen de conversión');
 
       toast.success('Configuración cambiaria guardada exitosamente', {
-        description: `Tasa efectiva activa para catálogo y POS: Bs. ${simulatedRate.toFixed(2)}`,
+        description:
+          simulatedRate > 0
+            ? `Tasa efectiva activa para catálogo y POS: Bs. ${simulatedRate.toFixed(2)}`
+            : 'Régimen guardado (tasa oficial BCV pendiente de sincronización)',
       });
 
       await loadData();
@@ -274,7 +291,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
               <div className="px-3.5 py-1.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50/80 dark:bg-zinc-900 text-xs font-mono font-bold text-stone-800 dark:text-zinc-200 shadow-2xs">
                 <span className="text-[10px] uppercase text-stone-400 block font-sans font-semibold">TASA EFECTIVA ACTIVA</span>
                 <span className="text-sm font-black text-stone-900 dark:text-white">
-                  1 {selectedCurrency} = Bs. {simulatedRate.toFixed(2)}
+                  1 {selectedCurrency} = {formatRateOrDash(simulatedRate)}
                 </span>
               </div>
             </div>
@@ -335,7 +352,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
 
                 <div className="pt-2 border-t border-stone-200/60 dark:border-zinc-800/80 flex items-center justify-between text-xs font-mono">
                   <span className="text-stone-400 font-sans text-[11px]">Tasa oficial BCV USD:</span>
-                  <span className="font-black text-stone-900 dark:text-white">Bs. {liveUsd.toFixed(2)}</span>
+                  <span className="font-black text-stone-900 dark:text-white">{formatRateOrDash(liveUsd)}</span>
                 </div>
               </div>
 
@@ -377,7 +394,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
 
                 <div className="pt-2 border-t border-stone-200/60 dark:border-zinc-800/80 flex items-center justify-between text-xs font-mono">
                   <span className="text-stone-400 font-sans text-[11px]">Tasa oficial BCV EUR:</span>
-                  <span className="font-black text-stone-900 dark:text-white">Bs. {liveEur.toFixed(2)}</span>
+                  <span className="font-black text-stone-900 dark:text-white">{formatRateOrDash(liveEur)}</span>
                 </div>
               </div>
             </div>
@@ -442,7 +459,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
                 <div className="pt-2 border-t border-stone-200/60 dark:border-zinc-800/80 flex items-center justify-between text-xs font-mono">
                   <span className="text-stone-400 font-sans text-[11px]">Tasa aplicada:</span>
                   <span className="font-black text-stone-900 dark:text-white">
-                    Bs. {(selectedCurrency === 'EUR' ? liveEur : liveUsd).toFixed(2)}
+                    {formatRateOrDash(selectedCurrency === 'EUR' ? liveEur : liveUsd)}
                   </span>
                 </div>
               </div>
@@ -482,13 +499,15 @@ export function BcvRateTab({ slug }: { slug: string }) {
                     </div>
                   </div>
                   <p className="text-[11px] text-stone-500 dark:text-zinc-400 mt-2">
-                    Suma ambas tasas oficiales ({liveUsd.toFixed(2)} + {liveEur.toFixed(2)}) y divide entre 2.
+                    {liveUsd > 0 && liveEur > 0
+                      ? `Suma ambas tasas oficiales (${liveUsd.toFixed(2)} + ${liveEur.toFixed(2)}) y divide entre 2.`
+                      : 'Requiere tasas oficiales USD y EUR disponibles en vivo.'}
                   </p>
                 </div>
 
                 <div className="pt-2 border-t border-stone-200/60 dark:border-zinc-800/80 flex items-center justify-between text-xs font-mono">
                   <span className="text-stone-400 font-sans text-[11px]">Promedio calculado:</span>
-                  <span className="font-black text-stone-900 dark:text-white">Bs. {liveAvg.toFixed(2)}</span>
+                  <span className="font-black text-stone-900 dark:text-white">{formatRateOrDash(liveAvg)}</span>
                 </div>
               </div>
 
@@ -533,7 +552,7 @@ export function BcvRateTab({ slug }: { slug: string }) {
 
                 <div className="pt-2 border-t border-stone-200/60 dark:border-zinc-800/80 flex items-center justify-between text-xs font-mono">
                   <span className="text-stone-400 font-sans text-[11px]">Tasa cruzada:</span>
-                  <span className="font-black text-stone-900 dark:text-white">Bs. {liveEur.toFixed(2)}</span>
+                  <span className="font-black text-stone-900 dark:text-white">{formatRateOrDash(liveEur)}</span>
                 </div>
               </div>
 
@@ -665,10 +684,14 @@ export function BcvRateTab({ slug }: { slug: string }) {
                   EQUIVALENTE EN BOLÍVARES (VES)
                 </span>
                 <p className="text-2xl font-black font-mono text-emerald-700 dark:text-emerald-400 tracking-tight">
-                  Bs. {simVesTotal.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {simulatedRate > 0
+                    ? `Bs. ${simVesTotal.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : '—'}
                 </p>
                 <p className="text-[11px] text-emerald-600/80 dark:text-emerald-400/80 font-mono">
-                  Liquidado a: Bs. {simulatedRate.toFixed(2)} por 1 {selectedCurrency}
+                  {simulatedRate > 0
+                    ? `Liquidado a: Bs. ${simulatedRate.toFixed(2)} por 1 ${selectedCurrency}`
+                    : 'Tasa no disponible para simulación'}
                 </p>
               </div>
             </div>
@@ -751,19 +774,13 @@ export function BcvRateTab({ slug }: { slug: string }) {
                 <p className="text-xs font-bold text-stone-800 dark:text-zinc-200">Impuesto IGTF 3%</p>
                 <p className="text-[11px] text-stone-400">Pagos en divisas efectivo (CASH_USD)</p>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant={data?.igtfEnabled ? 'outline' : 'default'}
-                onClick={handleToggleIgtf}
-                disabled={togglingIgtf}
-                className="h-8 text-xs font-bold rounded-lg cursor-pointer"
-              >
+              <Button type="button" size="sm" variant={data?.igtfEnabled ? 'outline' : 'default'} onClick={handleToggleIgtf} disabled={togglingIgtf} className="h-8 text-xs font-bold rounded-lg cursor-pointer">
                 {togglingIgtf ? '...' : data?.igtfEnabled ? 'Desactivar' : 'Activar 3%'}
               </Button>
             </div>
 
             <div className="pt-2 border-t border-stone-100 dark:border-zinc-800/80 flex items-center gap-2">
+<<<<<<< ours
               <Input
                 type="text"
                 placeholder="RIF: J-50123456-7"
@@ -779,6 +796,10 @@ export function BcvRateTab({ slug }: { slug: string }) {
                 disabled={savingRif}
                 className="h-8 text-xs font-bold rounded-lg cursor-pointer shrink-0"
               >
+=======
+              <Input type="text" placeholder="RIF: J-50123456-7" value={fiscalRif} onChange={(e) => setFiscalRif(e.target.value)} className="h-8 sm:text-xs font-mono uppercase rounded-lg" />
+              <Button type="button" size="sm" variant="outline" onClick={handleSaveRif} disabled={savingRif} className="h-8 text-xs font-bold rounded-lg cursor-pointer shrink-0">
+>>>>>>> theirs
                 {savingRif ? '...' : 'Guardar RIF'}
               </Button>
             </div>

@@ -447,7 +447,11 @@ export function PosPrintableReceiptBody({
       </div>
       <div className="text-center pt-4 text-[9px] text-zinc-600">
         <p>¡Gracias por su compra en {settings.business_name}!</p>
+<<<<<<< ours
         <p>MarketOS v4.0 · Offline-First Retail Core</p>
+=======
+        <p>Foxmart · Punto de Venta</p>
+>>>>>>> theirs
       </div>
     </>
   );

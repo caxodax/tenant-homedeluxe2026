@@ -482,6 +482,7 @@ const OPERATIONAL_SCOPED_ROLES = new Set([
   'INVENTORY',
   'DELIVERY',
   'SPECIALIST',
+  'ACCOUNTANT',
 ]);
 
 export function getStaffAllowedStoreIds(ctx: TenantStaffContext): string[] {
@@ -761,7 +762,7 @@ export async function assertTenantPlanQuota(
     const maxStaff = Number(plan.max_staff ?? 0);
     if (maxStaff > 0) {
       const cntRes = await client.query(
-        `SELECT COUNT(*)::int AS cnt FROM staff_profiles WHERE is_active = true`
+        `SELECT COUNT(*)::int AS cnt FROM staff_profiles WHERE is_active = true AND role <> 'ACCOUNTANT'`
       );
       const current = Number(cntRes.rows[0]?.cnt ?? 0);
       if (current + incomingCount > maxStaff) {

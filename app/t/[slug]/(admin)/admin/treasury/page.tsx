@@ -488,8 +488,15 @@ function TreasuryPageInner({ slug }: { slug: string }) {
                   <Table wrapperClassName="max-h-[70dvh]" className="text-xs">
                     <TableHeader sticky>
                       <TableRow className="hover:bg-transparent text-[10px]">
+<<<<<<< ours
                         <TableHead className="w-10 px-3">
                           <input type="checkbox" aria-label="Seleccionar todas las remesas" checked={allSelected} onChange={() => setTxSelectedIds((p) => toggleAllRowIds(p, visibleIds))} className="h-4 w-4 rounded border-stone-300 dark:border-zinc-700 accent-amber-600 cursor-pointer" />
+=======
+                        <TableHead className="w-11 px-2">
+                          <label className="inline-flex min-h-11 min-w-11 items-center justify-center cursor-pointer">
+                            <input type="checkbox" aria-label="Seleccionar todas las remesas" checked={allSelected} onChange={() => setTxSelectedIds((p) => toggleAllRowIds(p, visibleIds))} className="h-4 w-4 rounded border-stone-300 dark:border-zinc-700 accent-amber-600 cursor-pointer" />
+                          </label>
+>>>>>>> theirs
                         </TableHead>
                         <TableSortHeader sortKey="folio" sort={txSort} onSort={handleSort}>Folio / Tipo</TableSortHeader>
                         <TableSortHeader sortKey="route" sort={txSort} onSort={handleSort}>Origen → Destino</TableSortHeader>
@@ -502,8 +509,15 @@ function TreasuryPageInner({ slug }: { slug: string }) {
                     <TableBody className="divide-y divide-stone-100 dark:divide-zinc-800">
                       {sortedTx.map((t) => (
                         <TableRow key={t.id}>
+<<<<<<< ours
                           <td className="w-10 p-3">
                             <input type="checkbox" aria-label={`Seleccionar traslado ${t.transfer_number}`} checked={txSelectedIds.has(t.id)} onChange={() => setTxSelectedIds((p) => toggleRowId(p, t.id))} className="h-4 w-4 rounded border-stone-300 dark:border-zinc-700 accent-amber-600 cursor-pointer" />
+=======
+                          <td className="w-11 p-1.5">
+                            <label className="inline-flex min-h-11 min-w-11 items-center justify-center cursor-pointer">
+                              <input type="checkbox" aria-label={`Seleccionar traslado ${t.transfer_number}`} checked={txSelectedIds.has(t.id)} onChange={() => setTxSelectedIds((p) => toggleRowId(p, t.id))} className="h-4 w-4 rounded border-stone-300 dark:border-zinc-700 accent-amber-600 cursor-pointer" />
+                            </label>
+>>>>>>> theirs
                           </td>
                           <td className="p-3">
                             <p className="font-mono font-bold text-stone-950 dark:text-white">{t.transfer_number}</p>

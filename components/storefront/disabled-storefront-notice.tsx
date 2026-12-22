@@ -23,7 +23,7 @@ export function DisabledStorefrontNotice({
             {businessName}
           </h1>
           <p className="text-sm text-slate-700 dark:text-zinc-300">
-            La vitrina digital pública de este comercio no está habilitada. Si perteneces al equipo operativo, ingresa a la caja o panel administrativo.
+            El catálogo digital público de este comercio no está habilitado. Si perteneces al equipo operativo, ingresa a la caja o panel administrativo.
           </p>
         </div>
 

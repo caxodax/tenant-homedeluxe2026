@@ -83,7 +83,8 @@ export async function GET(
       !ctx.isSuperAdmin &&
       !hasPermission(ctx.staff.role, 'orders', ctx.staff.custom_permissions) &&
       !hasPermission(ctx.staff.role, 'inventory', ctx.staff.custom_permissions) &&
-      !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions)
+      !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) &&
+      !hasPermission(ctx.staff.role, 'reports', ctx.staff.custom_permissions)
     ) {
       throw new TenantAuthError('Sin permisos para consultar guías de despacho.', 403);
     }

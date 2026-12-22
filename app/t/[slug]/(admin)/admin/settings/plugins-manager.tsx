@@ -104,18 +104,18 @@ export function PluginsManager({
     <div className="space-y-6 animate-in fade-in duration-300">
       <div className="border-b border-stone-200 dark:border-zinc-800 pb-4">
         <div className="flex items-center gap-2">
-          <span className="px-2 py-0.5 text-[10px] font-mono font-black uppercase rounded-md bg-stone-900 text-white dark:bg-white dark:text-black">
-            Capa 2 · Arquitectura Modular
+          <span className="px-2 py-0.5 text-[10px] font-bold uppercase rounded-md bg-stone-900 text-white dark:bg-white dark:text-black">
+            Módulos Complementarios
           </span>
           <span className="text-xs text-stone-500 dark:text-zinc-400">
             {activePlugins.length} / {PLUGIN_LIST.length} activos
           </span>
         </div>
         <h2 className="text-lg sm:text-xl font-black text-stone-950 dark:text-white mt-1">
-          Plugins & Módulos del Comercio
+          Módulos del Comercio
         </h2>
         <p className="text-xs sm:text-sm text-stone-600 dark:text-zinc-400 mt-0.5">
-          Extensiones modulares aisladas del Core. Los módulos incluidos en tu plan pueden gestionarse aquí; los complementos comerciales se habilitan desde Plataforma.
+          Capacidades adicionales para tu operación. Los módulos incluidos en tu plan pueden gestionarse aquí; los complementos comerciales se habilitan desde Plataforma.
         </p>
       </div>
 

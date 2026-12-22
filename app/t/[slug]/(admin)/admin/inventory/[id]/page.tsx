@@ -450,7 +450,11 @@ function ProductFormContent() {
                         Previsualización adaptada al catálogo
                       </p>
                       <p className="text-[11px] text-slate-400 dark:text-zinc-500 leading-relaxed max-w-md">
+<<<<<<< ours
                         Sube o arrastra una imagen (JPG, PNG, WebP máx. 5MB). Se optimizará automáticamente para mostrador y vitrina digital.
+=======
+                        Sube o arrastra una imagen (JPG, PNG, WebP máx. 5MB). Se optimizará automáticamente para mostrador y catálogo digital.
+>>>>>>> theirs
                       </p>
                       {form.watch('image_url') && (
                         <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-600 dark:text-emerald-400 font-bold bg-emerald-500/10 px-2 py-0.5 rounded-md">
@@ -575,7 +579,11 @@ function ProductFormContent() {
                 <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/20">
                   <p className="text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
                     <strong>Sincronización en Tiempo Real:</strong> El stock se descuenta automáticamente con cada venta
+<<<<<<< ours
                     confirmada en mostrador y vitrina digital.
+=======
+                    confirmada en mostrador y catálogo digital.
+>>>>>>> theirs
                   </p>
                 </div>
               </CardContent>

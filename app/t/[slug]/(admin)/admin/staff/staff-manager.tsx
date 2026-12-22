@@ -443,7 +443,7 @@ function StaffManagerInner({
                           title="Sede asignada"
                           className="min-h-11 sm:min-h-0 sm:h-8 rounded-lg border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-2 text-base sm:text-xs font-medium text-stone-800 dark:text-zinc-200 focus:outline-none disabled:opacity-60"
                         >
-                          <option value="">{member.role === 'OWNER' || member.role === 'MANAGER' ? 'Todas las sedes' : 'Sin sede'}</option>
+                          <option value="">{member.role === 'OWNER' || member.role === 'MANAGER' || member.role === 'ACCOUNTANT' ? 'Todas las sedes' : 'Sin sede'}</option>
                           {stores.map((st) => (
                             <option key={st.id} value={st.id}>
                               {st.name}

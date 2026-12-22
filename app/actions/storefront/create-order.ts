@@ -11,7 +11,11 @@ import { isValidTenantProofUrl } from '@/lib/r2';
 import { createOrderAccessToken, verifyProofUploadReceipt } from '@/lib/auth/session';
 import { checkRateLimit, getTrustedClientIp } from '@/lib/rate-limit';
 import { getSafeDomainOrGenericError } from '@/lib/security/http-sanitize';
+<<<<<<< ours
 import { convertCurrencyAmount, fetchLatestCrossRates } from '@/lib/currency';
+=======
+import { convertCurrencyAmount, fetchLatestCrossRates, resolveTenantSecondaryCurrency } from '@/lib/currency';
+>>>>>>> theirs
 import { getCurrencySymbol } from '@/lib/utils';
 
 const ModifierInputSchema = z.object({
@@ -194,7 +198,7 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
     if (tenant.storefront_enabled === false) {
       return {
         success: false,
-        error: 'La vitrina digital pública de este comercio está deshabilitada.',
+        error: 'El catálogo digital público de este comercio está deshabilitado.',
       };
     }
 
@@ -353,9 +357,17 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
 
       const settingsRow = sRes.rows[0] || {};
       const primaryCurrency = String(settingsRow.primary_currency || 'USD').toUpperCase();
+<<<<<<< ours
       const secondaryCurrency = String(
         settingsRow.secondary_currency || (isLocalVenezuela ? 'VES' : primaryCurrency)
       ).toUpperCase();
+=======
+      const secondaryCurrency = resolveTenantSecondaryCurrency(
+        settingsRow.secondary_currency,
+        primaryCurrency,
+        isLocalVenezuela
+      );
+>>>>>>> theirs
       const exchangeRate =
         secondaryCurrency !== primaryCurrency && settingsRow.exchange_rate
           ? Number(settingsRow.exchange_rate)
@@ -579,7 +591,7 @@ export async function createStorefrontOrder(data: CheckoutFormData) {
         customer_id_number && customer_id_number !== 'N/A' ? `[Doc: ${customer_id_number}]` : '',
         pricesIncludeTax && vatPrimary > 0 ? `[IVA inc: ${primarySymbol}${vatPrimary.toFixed(2)}]` : '',
         delivery_reference_point ? `[Ref: ${delivery_reference_point}]` : '',
-        notes || (delivery_type === 'DELIVERY' ? 'Pedido para Delivery' : 'Pedido desde Vitrina Digital'),
+        notes || (delivery_type === 'DELIVERY' ? 'Pedido para Delivery' : 'Pedido desde Catálogo Digital'),
       ]
         .filter(Boolean)
         .join(' ');

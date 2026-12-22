@@ -1,10 +1,21 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+<<<<<<< ours
 import { RefreshCw, Save } from 'lucide-react';
+=======
+import { Pencil, RefreshCw, Save, X } from 'lucide-react';
+>>>>>>> theirs
 import { toast } from 'sonner';
 import { BillingPolicyCard } from '@/components/fiscal/billing-policy-card';
 import type { TenantBillingPolicy } from '@/lib/fiscal/types';
+
+interface AccountingMappingRow {
+  operation_key: string;
+  account_code: string;
+  account_name: string;
+  account_type?: string;
+}
 
 interface Props {
   slug: string;
@@ -12,6 +23,7 @@ interface Props {
   series: Array<Record<string, unknown>>;
   taxRates: Array<Record<string, unknown>>;
   billingPolicy?: TenantBillingPolicy;
+  readOnly?: boolean;
   onPolicySaved?: (policy: TenantBillingPolicy) => void;
   onRefresh: () => void;
 }
@@ -20,7 +32,7 @@ const CARD_CLS = 'rounded-2xl border border-stone-200 dark:border-zinc-800 p-5 s
 const INPUT_CLS = 'w-full min-h-11 sm:min-h-0 sm:h-9 rounded-xl border border-stone-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-900 px-3 text-base sm:text-xs text-stone-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/30';
 const LBL_CLS = 'block text-[11px] font-semibold text-stone-600 dark:text-zinc-400 mb-1';
 
-export function BillingSettingsTab({ slug, stores, series, taxRates, billingPolicy, onPolicySaved, onRefresh }: Props) {
+export function BillingSettingsTab({ slug, stores, series, taxRates, billingPolicy, readOnly = false, onPolicySaved, onRefresh }: Props) {
   const [selectedStoreId, setSelectedStoreId] = useState(String(stores[0]?.id || ''));
   const currentStore = stores.find((s) => String(s.id) === selectedStoreId) || stores[0];
   const [branchCode, setBranchCode] = useState(String(currentStore?.branch_fiscal_code || '0001'));
@@ -29,11 +41,16 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
   const [taxIdNumber, setTaxIdNumber] = useState(String(currentStore?.tax_id_number || ''));
   const [countryCode, setCountryCode] = useState(String(currentStore?.country_code || ''));
 
+  const [editingSeriesId, setEditingSeriesId] = useState<string | null>(null);
   const [newDocType, setNewDocType] = useState('INVOICE');
   const [newCode, setNewCode] = useState('B');
   const [newPrefix, setNewPrefix] = useState('FAC-B-');
   const [newMode, setNewMode] = useState('STANDARD_INTERNAL');
   const [newProvider, setNewProvider] = useState('edi_rest_gateway');
+  const [newIsContingency, setNewIsContingency] = useState(false);
+  const [newAuthResolution, setNewAuthResolution] = useState('');
+  const [newAuthRangeFrom, setNewAuthRangeFrom] = useState('');
+  const [newAuthRangeTo, setNewAuthRangeTo] = useState('');
 
   const [ediConfigs, setEdiConfigs] = useState<Array<Record<string, unknown>>>([]);
   const [ediQueue, setEdiQueue] = useState<Array<Record<string, unknown>>>([]);
@@ -45,6 +62,14 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
   const [rateName, setRateName] = useState('');
   const [ratePercent, setRatePercent] = useState('16');
 
+<<<<<<< ours
+=======
+  const [mappings, setMappings] = useState<AccountingMappingRow[]>([]);
+  const [canEditMappings, setCanEditMappings] = useState(!readOnly);
+  const [loadingMappings, setLoadingMappings] = useState(true);
+  const [savingMappings, setSavingMappings] = useState(false);
+
+>>>>>>> theirs
   const loadEdi = useCallback(async () => {
     const res = await fetch(`/api/tenant/${slug}/fiscal/edi-config`);
     const json = await res.json();
@@ -53,16 +78,106 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
       setEdiQueue(json.dispatches || []);
     }
   }, [slug]);
+<<<<<<< ours
+=======
+
+  const loadMappings = useCallback(async () => {
+    setLoadingMappings(true);
+    try {
+      const res = await fetch(`/api/admin/${slug}/accounting/mappings`, { cache: 'no-store' });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        setMappings(Array.isArray(json.mappings) ? json.mappings : []);
+        setCanEditMappings(!readOnly && Boolean(json.can_edit ?? true));
+      } else if (res.status === 403) {
+        setCanEditMappings(false);
+      }
+    } catch {
+      // Silencioso si no hay mapeos disponibles
+    } finally {
+      setLoadingMappings(false);
+    }
+  }, [slug, readOnly]);
+>>>>>>> theirs
 
   useEffect(() => {
     let active = true;
     void Promise.resolve().then(() => {
+<<<<<<< ours
       if (active) void loadEdi();
+=======
+      if (active) {
+        void loadEdi();
+        void loadMappings();
+      }
+>>>>>>> theirs
     });
     return () => {
       active = false;
     };
+<<<<<<< ours
   }, [loadEdi]);
+=======
+  }, [loadEdi, loadMappings]);
+
+  async function saveMappings(e: React.FormEvent) {
+    e.preventDefault();
+    if (readOnly || !canEditMappings || mappings.length === 0) return;
+    setSavingMappings(true);
+    try {
+      const res = await fetch(`/api/admin/${slug}/accounting/mappings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mappings: mappings.map((m) => ({
+            operation_key: m.operation_key,
+            account_code: m.account_code.trim(),
+            account_name: m.account_name.trim(),
+          })),
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        toast.error(json?.error || `Error HTTP ${res.status} al guardar el plan de cuentas`);
+        return;
+      }
+      if (Array.isArray(json?.mappings)) setMappings(json.mappings);
+      toast.success('Plan de cuentas contables actualizado');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error guardando plan de cuentas');
+    } finally {
+      setSavingMappings(false);
+    }
+  }
+
+  function resetSeriesForm() {
+    setEditingSeriesId(null);
+    setNewDocType('INVOICE');
+    setNewCode('B');
+    setNewPrefix('FAC-B-');
+    setNewMode('STANDARD_INTERNAL');
+    setNewProvider('edi_rest_gateway');
+    setNewIsContingency(false);
+    setNewAuthResolution('');
+    setNewAuthRangeFrom('');
+    setNewAuthRangeTo('');
+  }
+
+  function startEditSeries(s: Record<string, unknown>) {
+    setEditingSeriesId(String(s.id));
+    if (s.store_id) setSelectedStoreId(String(s.store_id));
+    setNewDocType(String(s.document_type || 'INVOICE'));
+    setNewCode(String(s.code || ''));
+    setNewPrefix(String(s.prefix || ''));
+    const mode = String(s.emission_mode || 'STANDARD_INTERNAL');
+    setNewMode(mode === 'HARDWARE_FISCAL' ? 'STANDARD_INTERNAL' : mode);
+    setNewProvider(String(s.edi_provider_code || 'edi_rest_gateway'));
+    setNewIsContingency(Boolean(s.is_contingency));
+    setNewAuthResolution(s.auth_resolution_number ? String(s.auth_resolution_number) : '');
+    setNewAuthRangeFrom(s.auth_range_from != null ? String(s.auth_range_from) : '');
+    setNewAuthRangeTo(s.auth_range_to != null ? String(s.auth_range_to) : '');
+  }
+>>>>>>> theirs
 
   async function saveStoreFiscal(e: React.FormEvent) {
     e.preventDefault();
@@ -85,25 +200,37 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
     onRefresh();
   }
 
-  async function createSeries(e: React.FormEvent) {
+  async function saveSeries(e: React.FormEvent) {
     e.preventDefault();
+    if (newMode === 'HARDWARE_FISCAL') {
+      toast.error('Máquina Fiscal no disponible aún — Usa Imprenta Digital autorizada (SNAT/2026/00093)');
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      action: 'UPSERT_SERIES',
+      store_id: selectedStoreId || null,
+      channel: 'ALL',
+      document_type: newDocType,
+      code: newCode,
+      prefix: newPrefix,
+      emission_mode: newIsContingency ? 'STANDARD_INTERNAL' : newMode,
+      edi_provider_code: !newIsContingency && newMode === 'ELECTRONIC_EDI' ? newProvider : null,
+      is_contingency: newIsContingency,
+      auth_resolution_number: newAuthResolution.trim() || null,
+      auth_range_from: newAuthRangeFrom.trim() ? Number(newAuthRangeFrom) : null,
+      auth_range_to: newAuthRangeTo.trim() ? Number(newAuthRangeTo) : null,
+    };
+    if (editingSeriesId) payload.id = editingSeriesId;
+
     const res = await fetch(`/api/tenant/${slug}/fiscal/series`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'UPSERT_SERIES',
-        store_id: selectedStoreId || null,
-        channel: 'ALL',
-        document_type: newDocType,
-        code: newCode,
-        prefix: newPrefix,
-        emission_mode: newMode,
-        edi_provider_code: newMode === 'ELECTRONIC_EDI' ? newProvider : null,
-      }),
+      body: JSON.stringify(payload),
     });
     const json = await res.json();
     if (!res.ok) return toast.error(json.error || 'Error');
-    toast.success('Serie documental creada');
+    toast.success(editingSeriesId ? 'Serie documental actualizada' : 'Serie documental creada');
+    resetSeriesForm();
     onRefresh();
   }
 
@@ -200,6 +327,7 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
           </button>
         </form>
 
+<<<<<<< ours
         <form onSubmit={createSeries} className={CARD_CLS}>
           <h3 className="font-extrabold text-sm text-stone-950 dark:text-white">Series Documentales ({series.length})</h3>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -233,18 +361,127 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
               </select>
             </label>
             {newMode === 'ELECTRONIC_EDI' && (
+=======
+        <form onSubmit={saveSeries} className={CARD_CLS}>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-extrabold text-sm text-stone-950 dark:text-white">
+              {editingSeriesId ? 'Editar Serie Documental' : `Series Documentales (${series.length})`}
+            </h3>
+            {editingSeriesId && (
+              <button
+                type="button"
+                onClick={resetSeriesForm}
+                className="min-h-11 sm:min-h-0 sm:h-7 px-2.5 rounded-lg border border-stone-200 dark:border-zinc-700 text-[11px] font-bold text-stone-600 dark:text-zinc-300 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <X className="w-3 h-3" /> Cancelar
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <label className="block">
+              <span className={LBL_CLS}>Tipo Documento</span>
+              <select className={INPUT_CLS} value={newDocType} onChange={(e) => setNewDocType(e.target.value)}>
+                <option value="INVOICE">Factura</option>
+                <option value="DELIVERY_NOTE">Nota Entrega</option>
+                <option value="CREDIT_NOTE">Nota Crédito</option>
+                <option value="DEBIT_NOTE">Nota Débito</option>
+                <option value="WAYBILL">Guía Despacho</option>
+                <option value="WITHHOLDING_CERT">Retención</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className={LBL_CLS}>Serie</span>
+              <input className={INPUT_CLS} placeholder="B" value={newCode} onChange={(e) => setNewCode(e.target.value)} required />
+            </label>
+            <label className="block">
+              <span className={LBL_CLS}>Prefijo</span>
+              <input className={INPUT_CLS} placeholder="FAC-B-" value={newPrefix} onChange={(e) => setNewPrefix(e.target.value)} />
+            </label>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <label className="block">
+              <span className={LBL_CLS}>Modo Emisión</span>
+              <select className={INPUT_CLS} value={newMode} onChange={(e) => setNewMode(e.target.value)} disabled={newIsContingency}>
+                <option value="STANDARD_INTERNAL">Interno Estándar</option>
+                <option value="HARDWARE_FISCAL" disabled>Máquina Fiscal (Próximamente)</option>
+                <option value="ELECTRONIC_EDI">Digital EDI</option>
+              </select>
+              <span className="mt-1 block text-[11px] text-stone-500 dark:text-zinc-400">
+                Máquina Fiscal: Próximamente — Usa Imprenta Digital autorizada (SNAT/2026/00093).
+              </span>
+            </label>
+            {newMode === 'ELECTRONIC_EDI' && !newIsContingency && (
+>>>>>>> theirs
               <label className="block">
                 <span className={LBL_CLS}>Proveedor de Facturación</span>
                 <input className={INPUT_CLS} placeholder="Proveedor autorizado" value={newProvider} onChange={(e) => setNewProvider(e.target.value)} />
               </label>
             )}
           </div>
+<<<<<<< ours
           <button type="submit" className="min-h-11 sm:min-h-0 sm:h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">Agregar Serie</button>
           <div className="text-xs divide-y divide-stone-100 dark:divide-zinc-800 max-h-28 overflow-y-auto pt-1">
+=======
+
+          <label className="min-h-11 sm:min-h-0 flex items-center gap-2.5 px-3 py-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={newIsContingency}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setNewIsContingency(checked);
+                if (checked) setNewMode('STANDARD_INTERNAL');
+              }}
+              className="h-5 w-5 rounded border-amber-400 accent-amber-600 cursor-pointer shrink-0"
+            />
+            <span className="text-xs font-bold text-amber-950 dark:text-amber-200">
+              Talonario de Contingencia Art. 7
+            </span>
+          </label>
+
+          {newIsContingency && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <label className="block">
+                <span className={LBL_CLS}>Resolución / Providencia</span>
+                <input className={INPUT_CLS} placeholder="SNAT/..." value={newAuthResolution} onChange={(e) => setNewAuthResolution(e.target.value)} />
+              </label>
+              <label className="block">
+                <span className={LBL_CLS}>Control Desde</span>
+                <input className={`${INPUT_CLS} font-mono`} type="number" min="1" placeholder="1" value={newAuthRangeFrom} onChange={(e) => setNewAuthRangeFrom(e.target.value)} />
+              </label>
+              <label className="block">
+                <span className={LBL_CLS}>Control Hasta</span>
+                <input className={`${INPUT_CLS} font-mono`} type="number" min="1" placeholder="500" value={newAuthRangeTo} onChange={(e) => setNewAuthRangeTo(e.target.value)} />
+              </label>
+            </div>
+          )}
+
+          <button type="submit" className="min-h-11 sm:min-h-0 sm:h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">
+            {editingSeriesId ? 'Guardar Cambios' : 'Agregar Serie'}
+          </button>
+          <div className="text-xs divide-y divide-stone-100 dark:divide-zinc-800 max-h-36 overflow-y-auto pt-1">
+>>>>>>> theirs
             {series.map((s) => (
-              <div key={String(s.id)} className="flex justify-between py-1.5">
-                <span className="font-mono font-semibold">{String(s.document_type)} · {String(s.prefix)} ({String(s.code)})</span>
-                <span className="text-stone-500 dark:text-zinc-400">Sig: {String(s.next_number)} · {String(s.emission_mode)}</span>
+              <div key={String(s.id)} className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                <div className="min-w-0">
+                  <span className="font-mono font-semibold">{String(s.document_type)} · {String(s.prefix)} ({String(s.code)})</span>
+                  {Boolean(s.is_contingency) && (
+                    <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300 text-[10px] font-bold">
+                      Contingencia Art. 7
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-stone-500 dark:text-zinc-400">Sig: {String(s.next_number)} · {String(s.emission_mode)}</span>
+                  <button
+                    type="button"
+                    onClick={() => startEditSeries(s)}
+                    aria-label={`Editar serie ${String(s.code)}`}
+                    className="min-h-11 sm:min-h-0 px-2 py-1 rounded-lg border border-stone-200 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" /> Editar
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -321,6 +558,94 @@ export function BillingSettingsTab({ slug, stores, series, taxRates, billingPoli
           )}
         </div>
       </div>
+
+      <form onSubmit={saveMappings} className={CARD_CLS}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-extrabold text-sm text-stone-950 dark:text-white">
+              Plan de Cuentas Contables (Puente VEN-NIF)
+            </h3>
+            <p className="text-[11px] text-stone-500 dark:text-zinc-400">
+              Cuentas usadas al exportar asientos mensuales en Excel VEN-NIF y CSV Universal.
+            </p>
+          </div>
+          {!readOnly && canEditMappings && mappings.length > 0 && (
+            <button
+              type="submit"
+              disabled={savingMappings}
+              className="min-h-11 sm:min-h-0 sm:h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {savingMappings ? 'Guardando...' : 'Guardar Plan de Cuentas'}
+            </button>
+          )}
+        </div>
+
+        {loadingMappings ? (
+          <div className="space-y-2 py-2 animate-pulse">
+            {[1, 2, 3].map((i) => (
+              <div key={i} className="h-9 rounded-xl bg-stone-100 dark:bg-zinc-900" />
+            ))}
+          </div>
+        ) : mappings.length === 0 ? (
+          <p className="text-xs text-stone-500 dark:text-zinc-400 py-2">
+            Sin cuentas configuradas para este comercio.
+          </p>
+        ) : (
+          <div className="overflow-x-auto max-h-96 overflow-y-auto rounded-xl border border-stone-200 dark:border-zinc-800">
+            <table className="w-full text-xs">
+              <thead className="sticky top-0 bg-stone-50 dark:bg-zinc-900 border-b border-stone-200 dark:border-zinc-800 text-[11px] text-stone-600 dark:text-zinc-400 uppercase tracking-wider">
+                <tr>
+                  <th className="p-2.5 text-left font-bold">Clave Operación</th>
+                  <th className="p-2.5 text-left font-bold w-40">Código Cuenta</th>
+                  <th className="p-2.5 text-left font-bold">Nombre Cuenta</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100 dark:divide-zinc-800">
+                {mappings.map((m, idx) => (
+                  <tr key={m.operation_key}>
+                    <td className="p-2">
+                      <span className="inline-block font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-stone-100 dark:bg-zinc-800 text-stone-700 dark:text-zinc-300">
+                        {m.operation_key}
+                      </span>
+                    </td>
+                    <td className="p-2">
+                      <input
+                        aria-label={`Código de cuenta para ${m.operation_key}`}
+                        className={`${INPUT_CLS} font-mono font-bold`}
+                        value={m.account_code}
+                        disabled={readOnly || !canEditMappings}
+                        required
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setMappings((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, account_code: val } : row))
+                          );
+                        }}
+                      />
+                    </td>
+                    <td className="p-2">
+                      <input
+                        aria-label={`Nombre de cuenta para ${m.operation_key}`}
+                        className={INPUT_CLS}
+                        value={m.account_name}
+                        disabled={readOnly || !canEditMappings}
+                        required
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setMappings((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, account_name: val } : row))
+                          );
+                        }}
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </form>
     </div>
   );
 }

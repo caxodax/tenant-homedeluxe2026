@@ -100,10 +100,8 @@ export async function PATCH(
       );
     } else if (hasConfigPayload) {
       await pool.query(
-        `UPDATE platform.tenant_plugins
-         SET config = COALESCE(config, '{}'::jsonb) || $1::jsonb, updated_at = now()
-         WHERE tenant_id = $2 AND plugin_id = $3`,
-        [JSON.stringify(parsedConfig.data), ctx.tenant.id, pluginId]
+        `SELECT platform.rpc_tenant_merge_plugin_config($1, $2, $3::jsonb)`,
+        [ctx.tenant.db_schema_name, pluginId, JSON.stringify(parsedConfig.data)]
       );
     }
 

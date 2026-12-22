@@ -240,8 +240,8 @@ export function InventoryStockOpsModal({
                 ))}
               </select>
               {Number(product.quarantine_quantity || 0) > 0 && (
-                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
-                  <input type="checkbox" checked={fromQuarantine} onChange={(e) => setFromQuarantine(e.target.checked)} />
+                <label className="min-h-11 sm:min-h-0 flex items-center gap-2.5 text-xs font-medium cursor-pointer">
+                  <input type="checkbox" checked={fromQuarantine} onChange={(e) => setFromQuarantine(e.target.checked)} className="h-5 w-5 sm:h-4 sm:w-4 rounded accent-emerald-600 cursor-pointer shrink-0" />
                   Descontar directamente desde stock en Cuarentena
                 </label>
               )}

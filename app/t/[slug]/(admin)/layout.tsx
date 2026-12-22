@@ -218,7 +218,7 @@ export default async function TenantAdminLayout({
               className="flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-stone-700 dark:text-zinc-300 hover:text-stone-950 dark:hover:text-white hover:bg-stone-200/60 dark:hover:bg-zinc-800/40 transition-all font-semibold"
             >
               <ExternalLink className="w-3.5 h-3.5 text-stone-500 dark:text-zinc-400" />
-              <span>Ver vitrina digital ↗</span>
+              <span>Ver catálogo digital ↗</span>
             </Link>
           )}
           <LogoutButton slug={slug} className="w-full text-xs" />

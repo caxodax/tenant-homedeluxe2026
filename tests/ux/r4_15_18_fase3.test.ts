@@ -254,7 +254,11 @@ test('R4-18 Contratos Pass 2: cero fugas VES/BS en pedidos, cotizaciones, nómin
 test('R4-18 Contratos Pass 3: cadena create-order -> dashboard-snapshot -> admin/page, submodales y touch >=44px residual', () => {
   const createOrder = read('app/actions/storefront/create-order.ts');
   assert.doesNotMatch(createOrder, /settingsRow\.secondary_currency\s*\|\|\s*['"]VES['"]/);
+<<<<<<< ours
   assert.match(createOrder, /isLocalVenezuela\s*\?\s*['"]VES['"]\s*:\s*primaryCurrency/);
+=======
+  assert.match(createOrder, /resolveTenantSecondaryCurrency/);
+>>>>>>> theirs
   assert.match(createOrder, /getCurrencySymbol\(primaryCurrency\)/);
 
   const snapshot = read('lib/admin/dashboard-snapshot.ts');

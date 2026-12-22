@@ -20,6 +20,10 @@ const bulkProductItemSchema = z.object({
   category_name: z.string().max(120).optional().nullable(),
   price_primary: z.coerce.number().finite().min(0).optional(),
   price_usd: z.coerce.number().finite().min(0).optional(),
+<<<<<<< ours
+=======
+  cost_price: z.coerce.number().finite().min(0).optional(),
+>>>>>>> theirs
   current_stock: z.coerce.number().finite().min(0).optional(),
   min_stock_alert: z.coerce.number().finite().min(0).optional(),
   sku: z.string().max(100).optional().nullable(),
@@ -142,6 +146,7 @@ export async function POST(
       const slugs: string[] = [];
       const categoryIds: Array<string | null> = [];
       const prices: number[] = [];
+      const costs: number[] = [];
       const stocks: number[] = [];
       const minAlerts: number[] = [];
       const skus: Array<string | null> = [];
@@ -164,6 +169,7 @@ export async function POST(
         slugs.push(finalSlug);
         categoryIds.push(catLower ? (catMap.get(catLower) ?? null) : null);
         prices.push(Math.max(0.01, Number(item.price_primary ?? item.price_usd) || 0.01));
+        costs.push(Math.max(0, Number(item.cost_price) || 0));
         stocks.push(Math.max(0, Number(item.current_stock) || 0));
         minAlerts.push(Math.max(0, Number(item.min_stock_alert ?? 5) || 5));
         skus.push(item.sku ? item.sku.trim() : null);
@@ -175,20 +181,24 @@ export async function POST(
       // 4. Insertar todos los productos en 1 solo batch UNNEST
       const insertedRes = await client.query(
         `INSERT INTO products (
-           name, slug, category_id, price_primary, current_stock, min_stock_alert,
+           name, slug, category_id, price_primary, cost_price, current_stock, min_stock_alert,
            sku, barcode, is_tax_exempt, description, is_active
          )
-         SELECT n, s, c, p, st, ma, sk, bc, te, d, true
+         SELECT n, s, c, p, cp, st, ma, sk, bc, te, d, true
          FROM UNNEST(
-           $1::text[], $2::text[], $3::uuid[], $4::numeric[], $5::numeric[],
-           $6::numeric[], $7::text[], $8::text[], $9::boolean[], $10::text[]
-         ) AS t(n, s, c, p, st, ma, sk, bc, te, d)
+           $1::text[], $2::text[], $3::uuid[], $4::numeric[], $5::numeric[], $6::numeric[],
+           $7::numeric[], $8::text[], $9::text[], $10::boolean[], $11::text[]
+         ) AS t(n, s, c, p, cp, st, ma, sk, bc, te, d)
          RETURNING id`,
-        [names, slugs, categoryIds, prices, stocks, minAlerts, skus, barcodes, taxExempts, descriptions]
+        [names, slugs, categoryIds, prices, costs, stocks, minAlerts, skus, barcodes, taxExempts, descriptions]
       );
 
       // 5. Registrar inventario de la sucursal y Kardex INITIAL_STOCK en batches UNNEST
       if (storeId && insertedRes.rows.length > 0) {
+        const rateRes = await client.query<{ exchange_rate: string | number | null }>(
+          `SELECT COALESCE(NULLIF(exchange_rate, 0), 1.0000) AS exchange_rate FROM settings WHERE key = 'general' LIMIT 1`
+        );
+        const activeRate = Math.max(Number(rateRes.rows[0]?.exchange_rate ?? 1), 0.0001);
         const prodIds = insertedRes.rows.map((r: { id: string }) => r.id);
         await client.query(
           `INSERT INTO inventory (store_id, product_id, variant_id, quantity, min_quantity)
@@ -201,6 +211,7 @@ export async function POST(
         await client.query(
           `INSERT INTO inventory_movements (
              store_id, product_id, variant_id, quantity_change, previous_quantity,
+<<<<<<< ours
              new_quantity, movement_type, reference_id, notes, created_by
            )
            SELECT $1::uuid, pid, NULL, qty, 0.000, qty, 'INITIAL_STOCK', 'BULK_IMPORT',
@@ -208,6 +219,17 @@ export async function POST(
            FROM UNNEST($2::uuid[], $3::numeric[]) AS t(pid, qty)
            WHERE qty > 0.0005`,
           [storeId, prodIds, stocks, ctx.staffProfileId]
+=======
+             new_quantity, movement_type, reference_id, notes, created_by,
+             unit_cost_primary, exchange_rate_applied
+           )
+           SELECT $1::uuid, pid, NULL, qty, 0.000, qty, 'INITIAL_STOCK', 'BULK_IMPORT',
+                  'Carga inicial por importación masiva', $4::uuid,
+                  cp::numeric(14,4), $6::numeric(12,4)
+           FROM UNNEST($2::uuid[], $3::numeric[], $5::numeric[]) AS t(pid, qty, cp)
+           WHERE qty > 0.0005`,
+          [storeId, prodIds, stocks, ctx.staffProfileId, costs, activeRate]
+>>>>>>> theirs
         );
       }
 

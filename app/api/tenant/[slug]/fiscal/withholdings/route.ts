@@ -59,6 +59,7 @@ export async function GET(
       !ctx.isSuperAdmin &&
       !hasPermission(ctx.staff.role, 'orders', ctx.staff.custom_permissions) &&
       !hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) &&
+      !hasPermission(ctx.staff.role, 'reports', ctx.staff.custom_permissions) &&
       !hasPermission(ctx.staff.role, 'cxc', ctx.staff.custom_permissions)
     ) {
       throw new TenantAuthError('Sin permisos para consultar retenciones.', 403);

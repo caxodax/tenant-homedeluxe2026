@@ -416,6 +416,8 @@ export const VENEZUELA_FISCAL_PRESET: LocalizationFiscalPreset = {
   ],
   validateTaxId: (_type, value) => isValidCedulaOrRif(value),
   exporters: [
+    { id: 'art177_xlsx', label: 'Libro Inventario Art. 177 RLISLR (Excel .xlsx)', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+    { id: 'art177_csv', label: 'Libro Inventario Art. 177 RLISLR (CSV)', mimeType: 'text/csv' },
     { id: 'sales_csv', label: 'Libro de Ventas SENIAT (CSV)', mimeType: 'text/csv' },
     { id: 'purchases_csv', label: 'Libro de Compras SENIAT (CSV)', mimeType: 'text/csv' },
     { id: 'iva_txt', label: 'TXT Quincenal Retenciones IVA', mimeType: 'text/plain' },
@@ -435,14 +437,89 @@ export interface CommercialDocForLedger {
   party_name: string;
   party_tax_id_type?: string | null;
   party_tax_id_number: string;
+  party_tax_regime?: string | null;
+  operation_scope?: string | null;
+  is_contingency?: boolean | null;
   exchange_rate_applied: number | string;
   subtotal_exempt_primary: number | string;
   subtotal_taxable_primary: number | string;
   line_tax_total_primary: number | string;
   payment_surcharge_base_primary?: number | string;
   payment_surcharge_tax_primary?: number | string;
+  tax_breakdown?: unknown;
+  withheld_vat_primary?: number | string | null;
+  withholding_voucher_number?: string | null;
+  withholding_voucher_date?: string | null;
   total_primary: number | string;
   total_secondary?: number | string;
+}
+
+export interface InventoryValuationLine {
+  line_no: number;
+  product_id: string;
+  variant_id: string | null;
+  sku: string;
+  description: string;
+  category_name: string;
+  opening_qty: number;
+  opening_unit_cost_sec: number;
+  opening_cost_sec: number;
+  purchase_in_qty: number;
+  purchase_in_sec: number;
+  purchase_return_qty: number;
+  purchase_return_sec: number;
+  sale_out_qty: number;
+  sale_out_sec: number;
+  sale_return_qty: number;
+  sale_return_sec: number;
+  internal_use_qty: number;
+  internal_use_sec: number;
+  shrinkage_qty: number;
+  shrinkage_sec: number;
+  adjustment_qty: number;
+  adjustment_sec: number;
+  closing_qty: number;
+  closing_unit_cost_sec: number;
+  closing_cost_sec: number;
+  opening_cost_pri: number;
+  closing_cost_pri: number;
+}
+
+export interface InventoryValuationLedgerResult {
+  success: boolean;
+  period: string;
+  is_consolidated: boolean;
+  store_ids: string[] | null;
+  scope_label: string;
+  primary_currency: string;
+  secondary_currency: string;
+  business_name: string;
+  tax_id: string;
+  summary: {
+    sku_count: number;
+    opening_qty: number;
+    opening_cost_sec: number;
+    opening_cost_pri: number;
+    purchase_in_qty: number;
+    purchase_in_sec: number;
+    purchase_return_qty: number;
+    purchase_return_sec: number;
+    sale_out_qty: number;
+    sale_out_sec: number;
+    sale_return_qty: number;
+    sale_return_sec: number;
+    internal_use_qty: number;
+    internal_use_sec: number;
+    shrinkage_qty: number;
+    shrinkage_sec: number;
+    adjustment_qty: number;
+    adjustment_sec: number;
+    closing_qty: number;
+    closing_cost_sec: number;
+    closing_cost_pri: number;
+    net_cogs_sec: number;
+  };
+  lines: InventoryValuationLine[];
 }
 
 function toIsoDate(val: unknown): string {
@@ -471,6 +548,48 @@ export function sanitizeCsvCell(value: unknown): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
+<<<<<<< ours
+=======
+function extractTaxBucketsSec(
+  doc: CommercialDocForLedger,
+  rate: number,
+  sign: number,
+  fallbackTaxableSec: number,
+  fallbackTaxSec: number
+): { base8: number; iva8: number; base16: number; iva16: number; base31: number; iva31: number } {
+  const out = { base8: 0, iva8: 0, base16: 0, iva16: 0, base31: 0, iva31: 0 };
+  const raw = Array.isArray(doc.tax_breakdown) ? doc.tax_breakdown : [];
+  let matchedAny = false;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const cat = String(row.tax_category || '').toUpperCase();
+    const pct = Number(row.rate_percent ?? 0);
+    if (cat === 'SURCHARGE' || cat === 'EXEMPT' || cat === 'ZERO_RATED' || pct <= 0) continue;
+    const baseSec = Number(row.base_primary || 0) * rate * sign;
+    const taxSec = Number(row.tax_primary || 0) * rate * sign;
+    if (Math.abs(pct - 8) < 0.1 || cat === 'REDUCED') {
+      out.base8 += baseSec;
+      out.iva8 += taxSec;
+      matchedAny = true;
+    } else if (Math.abs(pct - 31) < 0.1 || cat === 'ADDITIONAL') {
+      out.base31 += baseSec;
+      out.iva31 += taxSec;
+      matchedAny = true;
+    } else {
+      out.base16 += baseSec;
+      out.iva16 += taxSec;
+      matchedAny = true;
+    }
+  }
+  if (!matchedAny && (Math.abs(fallbackTaxableSec) > 0 || Math.abs(fallbackTaxSec) > 0)) {
+    out.base16 = fallbackTaxableSec;
+    out.iva16 = fallbackTaxSec;
+  }
+  return out;
+}
+
+>>>>>>> theirs
 export function generateLedgerCsvFromCommercialDocs(options: {
   direction: 'SALE' | 'PURCHASE';
   docs: CommercialDocForLedger[];
@@ -480,8 +599,8 @@ export function generateLedgerCsvFromCommercialDocs(options: {
 }): string {
   const { direction, docs, businessName, rif, periodLabel } = options;
   const title = direction === 'SALE'
-    ? 'LIBRO DE VENTAS E INGRESOS (Providencia SNAT/2011/00071)'
-    : 'LIBRO DE COMPRAS FISCAL (Providencia SNAT/2011/00071)';
+    ? 'LIBRO DE VENTAS E INGRESOS (Providencia SNAT/2026/00093)'
+    : 'LIBRO DE COMPRAS FISCAL (Providencia SNAT/2026/00093)';
 
   const out: string[] = [
     sanitizeCsvCell(title),
@@ -490,22 +609,47 @@ export function generateLedgerCsvFromCommercialDocs(options: {
     `"PERIODO:",${sanitizeCsvCell(periodLabel)}`,
     '',
     [
+<<<<<<< ours
       'Nro Operación', 'Fecha', 'RIF Tercero', 'Nombre / Razón Social', 'Tipo Doc.',
       'Nro Documento', 'Nro Control', 'Doc. Afectado', 'Estado',
       'Exento (Bs.)', 'Base Imponible (Bs.)', 'IVA (Bs.)', 'IGTF (Bs.)', 'Total (Bs.)', 'Total Divisa', 'Tasa',
+=======
+      'Nro Operación', 'Fecha', 'RIF Tercero', 'Nombre / Razón Social', 'Condición Fiscal', 'Tipo Doc.',
+      'Nro Documento', 'Nro Control', 'Marca Contingencia', 'Doc. Afectado', 'Estado',
+      'Exento / No Sujeto (Bs.)', 'Exportaciones (Bs.)',
+      'Base Gravada Contribuyente (Bs.)', 'Base Gravada No Contribuyente (Bs.)',
+      'Base Imponible 8% (Bs.)', 'IVA 8% (Bs.)',
+      'Base Imponible 16% (Bs.)', 'IVA 16% (Bs.)',
+      'Base Imponible 31% (Bs.)', 'IVA 31% (Bs.)',
+      'Base Imponible Total (Bs.)', 'IVA Total (Bs.)', 'IGTF 3% (Bs.)',
+      'IVA Retenido (Bs.)', 'Comprobante Ret. IVA', 'Fecha Comprobante Ret.',
+      'Total (Bs.)', 'Total Divisa', 'Tasa',
+>>>>>>> theirs
     ].map((h) => sanitizeCsvCell(h)).join(','),
   ];
 
   docs.forEach((d, idx) => {
     const rate = Math.max(Number(d.exchange_rate_applied || 1), 0.0001);
     const sign = d.status === 'VOIDED' ? 0 : d.document_type === 'CREDIT_NOTE' ? -1 : 1;
-    const exemptSec = Number(d.subtotal_exempt_primary || 0) * rate * sign;
+    const isExport = String(d.operation_scope || 'DOMESTIC').toUpperCase() === 'EXPORT';
+    const rawExemptSec = Number(d.subtotal_exempt_primary || 0) * rate * sign;
+    const exportSec = isExport ? rawExemptSec : 0;
+    const exemptSec = isExport ? 0 : rawExemptSec;
     const taxableSec = Number(d.subtotal_taxable_primary || 0) * rate * sign;
     const taxSec = Number(d.line_tax_total_primary || 0) * rate * sign;
     const surSec = Number(d.payment_surcharge_tax_primary || 0) * rate * sign;
+    const withheldVatSec = Number(d.withheld_vat_primary || 0) * rate * sign;
     const totSec = (Number(d.total_secondary || 0) > 0 ? Number(d.total_secondary) : Number(d.total_primary || 0) * rate) * sign;
     const totPri = Number(d.total_primary || 0) * sign;
     const partyDoc = d.party_tax_id_type ? `${d.party_tax_id_type}-${d.party_tax_id_number}` : d.party_tax_id_number;
+    const regime = String(d.party_tax_regime || '').toUpperCase();
+    const isTaxpayer =
+      regime === 'ORDINARY' ||
+      regime === 'SPECIAL_AGENT' ||
+      regime === 'COMPANY' ||
+      /^[JGP]/i.test(String(d.party_tax_id_type || d.party_tax_id_number || ''));
+    const contribLabel = isTaxpayer ? 'Contribuyente' : 'No Contribuyente';
+    const buckets = extractTaxBucketsSec(d, rate, sign, taxableSec, taxSec);
     const docTag =
       d.document_type === 'INVOICE' ? 'FAC'
       : d.document_type === 'CREDIT_NOTE' ? 'NC'
@@ -517,15 +661,35 @@ export function generateLedgerCsvFromCommercialDocs(options: {
       sanitizeCsvCell(toIsoDate(d.issue_date)),
       sanitizeCsvCell(partyDoc),
       sanitizeCsvCell(d.party_name || ''),
+<<<<<<< ours
       sanitizeCsvCell(docTag),
       sanitizeCsvCell(d.document_number),
       sanitizeCsvCell(d.control_code || ''),
+=======
+      sanitizeCsvCell(contribLabel),
+      sanitizeCsvCell(docTag),
+      sanitizeCsvCell(d.document_number),
+      sanitizeCsvCell(d.control_code || ''),
+      sanitizeCsvCell(d.is_contingency ? 'CONTINGENCIA' : 'NORMAL'),
+>>>>>>> theirs
       sanitizeCsvCell(d.origin_document_number || ''),
       sanitizeCsvCell(d.status),
       exemptSec.toFixed(2),
+      exportSec.toFixed(2),
+      (isTaxpayer ? taxableSec : 0).toFixed(2),
+      (isTaxpayer ? 0 : taxableSec).toFixed(2),
+      buckets.base8.toFixed(2),
+      buckets.iva8.toFixed(2),
+      buckets.base16.toFixed(2),
+      buckets.iva16.toFixed(2),
+      buckets.base31.toFixed(2),
+      buckets.iva31.toFixed(2),
       taxableSec.toFixed(2),
       taxSec.toFixed(2),
       surSec.toFixed(2),
+      withheldVatSec.toFixed(2),
+      sanitizeCsvCell(d.withholding_voucher_number || ''),
+      sanitizeCsvCell(d.withholding_voucher_date ? toIsoDate(d.withholding_voucher_date) : ''),
       totSec.toFixed(2),
       totPri.toFixed(2),
       rate.toFixed(4),
@@ -535,7 +699,91 @@ export function generateLedgerCsvFromCommercialDocs(options: {
   return out.join('\r\n');
 }
 
+export function generateInventoryArt177Csv(ledger: InventoryValuationLedgerResult): string {
+  const s = ledger.summary;
+  const headers = [
+    'Nro.', 'Código / SKU', 'Descripción de Mercancía', 'Categoría',
+    'Exist. Inicial (Cant.)', 'Costo Unit. Inicial (Bs.)', 'Exist. Inicial (Bs.)',
+    'Compras / Entradas (Cant.)', 'Compras / Entradas (Bs.)',
+    'Dev. en Compras (Cant.)', 'Dev. en Compras (Bs.)',
+    'Ventas / Salidas (Cant.)', 'Costo de Ventas Bruto (Bs.)',
+    'Dev. en Ventas (Cant.)', 'Dev. en Ventas (Bs.)',
+    'Autoconsumo / Uso Interno (Cant.)', 'Autoconsumo / Uso Interno (Bs.)',
+    'Retiros y Mermas (Cant.)', 'Retiros y Mermas (Bs.)',
+    'Ajustes / Traslados Netos (Cant.)', 'Ajustes / Traslados Netos (Bs.)',
+    'Exist. Final (Cant.)', 'Costo Unit. Final (Bs.)', 'Exist. Final (Bs.)',
+  ];
+
+  const out: string[] = [
+    sanitizeCsvCell('REGISTRO DETALLADO DE ENTRADAS Y SALIDAS DE MERCANCÍAS — ART. 177 REGLAMENTO LISLR (SENIAT)'),
+    `"CONTRIBUYENTE:",${sanitizeCsvCell(ledger.business_name || '')},"RIF:",${sanitizeCsvCell(ledger.tax_id || '')}`,
+    `"ALCANCE:",${sanitizeCsvCell(ledger.is_consolidated ? 'CONSOLIDADO FISCAL RIF' : ledger.scope_label)}`,
+    `"PERIODO:",${sanitizeCsvCell(ledger.period)},"MONEDA:",${sanitizeCsvCell('Bolívares (Bs.)')}`,
+    '',
+    headers.map((h) => sanitizeCsvCell(h)).join(','),
+  ];
+
+  for (const l of ledger.lines) {
+    out.push([
+      l.line_no,
+      sanitizeCsvCell(l.sku || ''),
+      sanitizeCsvCell(l.description || ''),
+      sanitizeCsvCell(l.category_name || 'General'),
+      Number(l.opening_qty).toFixed(3),
+      Number(l.opening_unit_cost_sec).toFixed(4),
+      Number(l.opening_cost_sec).toFixed(2),
+      Number(l.purchase_in_qty).toFixed(3),
+      Number(l.purchase_in_sec).toFixed(2),
+      Number(l.purchase_return_qty).toFixed(3),
+      Number(l.purchase_return_sec).toFixed(2),
+      Number(l.sale_out_qty).toFixed(3),
+      Number(l.sale_out_sec).toFixed(2),
+      Number(l.sale_return_qty).toFixed(3),
+      Number(l.sale_return_sec).toFixed(2),
+      Number(l.internal_use_qty).toFixed(3),
+      Number(l.internal_use_sec).toFixed(2),
+      Number(l.shrinkage_qty).toFixed(3),
+      Number(l.shrinkage_sec).toFixed(2),
+      Number(l.adjustment_qty).toFixed(3),
+      Number(l.adjustment_sec).toFixed(2),
+      Number(l.closing_qty).toFixed(3),
+      Number(l.closing_unit_cost_sec).toFixed(4),
+      Number(l.closing_cost_sec).toFixed(2),
+    ].join(','));
+  }
+
+  out.push([
+    '',
+    sanitizeCsvCell('TOTALES DEL PERÍODO'),
+    sanitizeCsvCell(`${ledger.lines.length} ítems`),
+    '',
+    Number(s.opening_qty).toFixed(3),
+    '',
+    Number(s.opening_cost_sec).toFixed(2),
+    Number(s.purchase_in_qty).toFixed(3),
+    Number(s.purchase_in_sec).toFixed(2),
+    Number(s.purchase_return_qty).toFixed(3),
+    Number(s.purchase_return_sec).toFixed(2),
+    Number(s.sale_out_qty).toFixed(3),
+    Number(s.sale_out_sec).toFixed(2),
+    Number(s.sale_return_qty).toFixed(3),
+    Number(s.sale_return_sec).toFixed(2),
+    Number(s.internal_use_qty).toFixed(3),
+    Number(s.internal_use_sec).toFixed(2),
+    Number(s.shrinkage_qty).toFixed(3),
+    Number(s.shrinkage_sec).toFixed(2),
+    Number(s.adjustment_qty).toFixed(3),
+    Number(s.adjustment_sec).toFixed(2),
+    Number(s.closing_qty).toFixed(3),
+    '',
+    Number(s.closing_cost_sec).toFixed(2),
+  ].join(','));
+
+  return '\uFEFF' + out.join('\r\n');
+}
+
 export interface WithholdingExportLine {
+  direction?: 'INBOUND_SALE' | 'OUTBOUND_PURCHASE';
   certificate_number: string;
   tax_period: string;
   issued_at: string;
@@ -566,11 +814,12 @@ export function generateSeniatIvaWithholdingTxt(options: {
       const rate = Math.max(Number(l.exchange_rate_applied || 1), 0.0001);
       const supplierRif = `${l.party_tax_id_type || 'J'}${l.party_tax_id_number}`.replace(/[^VEJG0-9]/g, '');
       const docType = l.referenced_doc_type === 'CREDIT_NOTE' ? '03' : l.referenced_doc_type === 'DEBIT_NOTE' ? '02' : '01';
+      const opCode = l.direction === 'INBOUND_SALE' ? 'V' : 'C';
       return [
         cleanAgent,
         String(l.tax_period).replace('-', ''),
         toIsoDate(l.referenced_doc_date),
-        'C',
+        opCode,
         docType,
         supplierRif,
         l.referenced_doc_sequence,
@@ -624,4 +873,136 @@ export function generateSeniatIslrWithholdingXml(options: {
     .join('\n');
 
   return `<?xml version="1.0" encoding="UTF-8"?>\n<RelacionRetencionesISLR RifAgente="${cleanAgent}" Periodo="${escapeXml(options.periodYYYYMM)}">\n${details}\n</RelacionRetencionesISLR>\n`;
+}
+
+export interface AccountingBridgeEntry {
+  date: string;
+  voucher: string;
+  reference: string;
+  account_code: string;
+  account_name: string;
+  description: string;
+  debit: number;
+  credit: number;
+}
+
+export interface AccountingFxDetail {
+  date: string;
+  source: 'CXC' | 'CXP' | 'TESORERIA';
+  reference: string;
+  currency: string;
+  amount_primary: number;
+  origin_rate: number;
+  payment_rate: number;
+  fx_gain_loss_secondary: number;
+  kind: 'GANANCIA' | 'PERDIDA';
+}
+
+export interface AccountingBridgeResult {
+  success: boolean;
+  period: string;
+  currency: string;
+  business_name: string;
+  tax_id: string;
+  totals: {
+    total_debit: number;
+    total_credit: number;
+    is_balanced: boolean;
+    entry_count: number;
+    fx_gain: number;
+    fx_loss: number;
+    fx_net: number;
+  };
+  entries: AccountingBridgeEntry[];
+  fx_details: AccountingFxDetail[];
+}
+
+export function generateAccountingBridgeCsv(result: AccountingBridgeResult): string {
+  const out: string[] = [
+    sanitizeCsvCell(`ASIENTOS CONTABLES VEN-NIF (PUENTE UNIVERSAL) - PERIODO ${result.period}`),
+    `"CONTRIBUYENTE:",${sanitizeCsvCell(result.business_name)}`,
+    `"RIF:",${sanitizeCsvCell(result.tax_id || 'S/N')}`,
+    `"MONEDA:",${sanitizeCsvCell(result.currency)}`,
+    '',
+    ['Fecha', 'Comprobante', 'Cuenta', 'Nombre Cuenta', 'Descripción', 'Debe', 'Haber', 'Referencia'].join(','),
+  ];
+
+  for (const e of result.entries) {
+    out.push(
+      [
+        sanitizeCsvCell(e.date),
+        sanitizeCsvCell(e.voucher),
+        sanitizeCsvCell(e.account_code),
+        sanitizeCsvCell(e.account_name),
+        sanitizeCsvCell(e.description),
+        Number(e.debit || 0).toFixed(2),
+        Number(e.credit || 0).toFixed(2),
+        sanitizeCsvCell(e.reference),
+      ].join(',')
+    );
+  }
+
+  out.push(
+    [
+      '',
+      '',
+      '',
+      sanitizeCsvCell('TOTALES'),
+      sanitizeCsvCell(result.totals.is_balanced ? 'CUADRADO (Debe = Haber)' : 'DESCUADRADO'),
+      Number(result.totals.total_debit || 0).toFixed(2),
+      Number(result.totals.total_credit || 0).toFixed(2),
+      '',
+    ].join(',')
+  );
+
+  return '\uFEFF' + out.join('\r\n');
+}
+
+export function generateFxVarianceCsv(result: AccountingBridgeResult): string {
+  const out: string[] = [
+    sanitizeCsvCell(`REPORTE DE DIFERENCIAL CAMBIARIO REALIZADO - PERIODO ${result.period}`),
+    `"CONTRIBUYENTE:",${sanitizeCsvCell(result.business_name)}`,
+    `"RIF:",${sanitizeCsvCell(result.tax_id || 'S/N')}`,
+    `"MONEDA:",${sanitizeCsvCell(result.currency)}`,
+    '',
+    [
+      'Fecha',
+      'Origen',
+      'Documento / Recibo',
+      'Moneda Pago',
+      'Monto Primario',
+      'Tasa Origen',
+      'Tasa Pago',
+      `Diferencial (${result.currency})`,
+      'Tipo',
+    ].join(','),
+  ];
+
+  for (const row of result.fx_details) {
+    out.push(
+      [
+        sanitizeCsvCell(row.date),
+        sanitizeCsvCell(row.source),
+        sanitizeCsvCell(row.reference),
+        sanitizeCsvCell(row.currency),
+        Number(row.amount_primary || 0).toFixed(2),
+        Number(row.origin_rate || 0).toFixed(4),
+        Number(row.payment_rate || 0).toFixed(4),
+        Number(row.fx_gain_loss_secondary || 0).toFixed(2),
+        sanitizeCsvCell(row.kind),
+      ].join(',')
+    );
+  }
+
+  out.push('');
+  out.push(
+    [
+      sanitizeCsvCell('RESUMEN'),
+      sanitizeCsvCell(`Ganancia: ${Number(result.totals.fx_gain || 0).toFixed(2)}`),
+      sanitizeCsvCell(`Pérdida: ${Number(result.totals.fx_loss || 0).toFixed(2)}`),
+      sanitizeCsvCell(`Neto: ${Number(result.totals.fx_net || 0).toFixed(2)}`),
+    ].join(',')
+  );
+
+  return '\uFEFF' + out.join('\r\n');
 }

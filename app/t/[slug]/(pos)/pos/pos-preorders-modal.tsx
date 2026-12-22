@@ -67,7 +67,11 @@ export function PosPreordersModal({
         const data = await res.json();
         if (!active) return;
         const list: PreorderQuote[] = Array.isArray(data.quotes) ? data.quotes : [];
+<<<<<<< ours
         setQuotes(list.filter((q) => q.status !== 'CONVERTED' && q.status !== 'REJECTED'));
+=======
+        setQuotes(list.filter((q) => q.status === 'DRAFT' || q.status === 'SENT'));
+>>>>>>> theirs
       } catch (err) {
         if (!active) return;
         console.error('Error fetching preorders in POS:', err);
@@ -175,7 +179,7 @@ export function PosPreordersModal({
                           {q.quote_number}
                         </span>
                         <Badge variant="outline" className="text-[10px] text-purple-700 border-purple-300">
-                          {q.status}
+                          {q.status === 'DRAFT' ? 'Borrador' : q.status === 'SENT' ? 'Enviada' : q.status}
                         </Badge>
                       </div>
 

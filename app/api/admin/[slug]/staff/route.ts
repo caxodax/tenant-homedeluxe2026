@@ -20,7 +20,11 @@ const createStaffSchema = z.object({
   full_name: z.string().trim().min(2, 'Nombre requerido').max(120),
   email: z.string().trim().email('Correo electrónico inválido').toLowerCase(),
   phone: z.string().trim().max(30).optional().nullable(),
+<<<<<<< ours
   role: z.enum(['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY', 'DELIVERY', 'WAITER', 'KITCHEN', 'SALES_REP', 'SPECIALIST']),
+=======
+  role: z.enum(['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY', 'DELIVERY', 'WAITER', 'KITCHEN', 'SALES_REP', 'SPECIALIST', 'ACCOUNTANT']),
+>>>>>>> theirs
   password: z.string().min(8, 'La contraseña debe tener al menos 8 caracteres').max(100),
   custom_permissions: z.array(z.enum(ALL_TENANT_PERMISSIONS)).optional().nullable(),
   assigned_store_id: z.string().uuid().optional().nullable(),
@@ -31,7 +35,7 @@ const updateStaffSchema = z.object({
   id: z.string().uuid('ID de usuario inválido'),
   full_name: z.string().trim().min(2).max(120).optional(),
   phone: z.string().trim().max(30).optional().nullable(),
-  role: z.enum(['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY', 'DELIVERY', 'WAITER', 'KITCHEN', 'SALES_REP', 'SPECIALIST']).optional(),
+  role: z.enum(['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY', 'DELIVERY', 'WAITER', 'KITCHEN', 'SALES_REP', 'SPECIALIST', 'ACCOUNTANT']).optional(),
   is_active: z.boolean().optional(),
   password: z.string().min(8, 'La contraseña debe tener al menos 8 caracteres').max(100).optional(),
   custom_permissions: z.array(z.enum(ALL_TENANT_PERMISSIONS)).optional().nullable(),
@@ -148,7 +152,7 @@ export async function POST(
           : null;
 
       let assignedStoreId = d.assigned_store_id || null;
-      if (!assignedStoreId && !['OWNER', 'MANAGER'].includes(d.role)) {
+      if (!assignedStoreId && !['OWNER', 'MANAGER', 'ACCOUNTANT'].includes(d.role)) {
         if (normalizedAccessible && normalizedAccessible.length > 0) {
           assignedStoreId = normalizedAccessible[0];
         } else if (!actorIsGlobal) {
@@ -173,7 +177,13 @@ export async function POST(
         }
       );
 
+<<<<<<< ours
       await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
+=======
+      if (d.role !== 'ACCOUNTANT') {
+        await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
+      }
+>>>>>>> theirs
 
       const exists = await client.query(
         `SELECT id FROM staff_profiles WHERE lower(email) = lower($1) LIMIT 1`,
@@ -216,17 +226,18 @@ export async function POST(
         newData: { email: d.email, full_name: d.full_name, role: d.role, assigned_store_id: assignedStoreId, accessible_store_ids: normalizedAccessible },
       });
 
-      return ins.rows[0];
+      const cntRes = await client.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM staff_profiles WHERE is_active = true AND role <> 'ACCOUNTANT'`
+      );
+      return { member: ins.rows[0], activeCount: Number(cntRes.rows[0]?.cnt ?? 0) };
     });
 
     await pool.query(
-      `UPDATE platform.tenant_quota_usage
-       SET staff_count = staff_count + 1, last_recalculated_at = now()
-       WHERE tenant_id = $1`,
-      [tenant.id]
+      `SELECT platform.rpc_tenant_sync_platform_state($1, $2)`,
+      [tenant.db_schema_name, created.activeCount]
     );
 
-    return NextResponse.json({ success: true, member: created }, { status: 201 });
+    return NextResponse.json({ success: true, member: created.member }, { status: 201 });
   } catch (err) {
     return handleAuthOrError(err);
   }
@@ -308,7 +319,7 @@ export async function PATCH(
 
       // Impedir dejar el comercio sin ningún OWNER activo
       const nextActive = d.is_active ?? prev.is_active;
-      if (!prev.is_active && nextActive) {
+      if (!prev.is_active && nextActive && nextRole !== 'ACCOUNTANT') {
         await assertTenantPlanQuota(client, tenant.id, 'staff', 1);
       }
       if (prev.role === 'OWNER' && (nextRole !== 'OWNER' || !nextActive)) {
@@ -388,10 +399,25 @@ export async function PATCH(
         },
       });
 
-      return upd.rows[0];
+      let activeCount: number | null = null;
+      if (prev.is_active !== upd.rows[0].is_active || prev.role !== upd.rows[0].role) {
+        const cntRes = await client.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt FROM staff_profiles WHERE is_active = true AND role <> 'ACCOUNTANT'`
+        );
+        activeCount = Number(cntRes.rows[0]?.cnt ?? 0);
+      }
+
+      return { member: upd.rows[0], activeCount };
     });
 
-    return NextResponse.json({ success: true, member: updated });
+    if (updated.activeCount !== null) {
+      await pool.query(
+        `SELECT platform.rpc_tenant_sync_platform_state($1, $2)`,
+        [tenant.db_schema_name, updated.activeCount]
+      );
+    }
+
+    return NextResponse.json({ success: true, member: updated.member });
   } catch (err) {
     return handleAuthOrError(err);
   }
