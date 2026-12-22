@@ -181,12 +181,17 @@ function RatesAdminPageInner() {
     }
   };
 
-  // Tasas calculadas
-  const liveUsd = data?.liveBcv?.usdRate || 0;
-  const liveEur = data?.liveBcv?.eurRate || (liveUsd > 0 ? liveUsd * 1.09 : 0);
-  const liveAvg = liveUsd > 0 && liveEur > 0 ? (liveUsd + liveEur) / 2 : liveUsd;
-  const liveUsdt = data?.liveBcv?.usdtRate || (liveUsd > 0 ? liveUsd * 1.15 : 0);
-  const activeEffectiveRate = data?.activeRate || liveUsd;
+  // Tasas calculadas (solo valores reales; sin multiplicadores estimados)
+  const liveUsd = Number(data?.liveBcv?.usdRate) || 0;
+  const liveEur = Number(data?.liveBcv?.eurRate) || 0;
+  const liveAvg = liveUsd > 0 && liveEur > 0 ? (liveUsd + liveEur) / 2 : 0;
+  const liveUsdt = Number(data?.liveBcv?.usdtRate) || 0;
+  const activeEffectiveRate = Number(data?.activeRate) || liveUsd;
+  const missingRateLabels = [
+    liveUsd <= 0 ? 'USD BCV' : null,
+    liveEur <= 0 ? 'EUR BCV' : null,
+    liveUsdt <= 0 ? 'USDT P2P' : null,
+  ].filter(Boolean) as string[];
 
   // Fecha valor / timestamp seguro sin desplazamiento UTC
   const formatRateDate = (dateStr: string | null | undefined) => {
@@ -330,6 +335,25 @@ function RatesAdminPageInner() {
         liveUsdt={liveUsdt}
         onOpenManualModal={() => setIsManualModalOpen(true)}
       />
+<<<<<<< ours
+=======
+
+      {missingRateLabels.length > 0 && (
+        <div
+          role="status"
+          className="p-3.5 rounded-2xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold">Tasa no disponible en la fuente en vivo:</span>{' '}
+            <span>
+              {missingRateLabels.join(', ')} {missingRateLabels.length === 1 ? 'reporta' : 'reportan'} valor{' '}
+              <code className="font-mono font-bold">—</code>. Pulsa &quot;Sincronizar BCV Ahora&quot; o usa carga manual si necesitas operar con una referencia específica.
+            </span>
+          </div>
+        </div>
+      )}
+>>>>>>> theirs
 
       {/* ========================================================================= */}
       {/* 3. HISTÓRICO DE TASAS DIARIAS                                            */}

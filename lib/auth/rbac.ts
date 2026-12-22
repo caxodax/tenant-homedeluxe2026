@@ -7,7 +7,8 @@ export type StaffRole =
   | 'WAITER'
   | 'KITCHEN'
   | 'SALES_REP'
-  | 'SPECIALIST';
+  | 'SPECIALIST'
+  | 'ACCOUNTANT';
 
 export const ALL_TENANT_PERMISSIONS = [
   'dashboard',
@@ -36,6 +37,7 @@ export const STAFF_ROLES: StaffRole[] = [
   'KITCHEN',
   'SALES_REP',
   'SPECIALIST',
+  'ACCOUNTANT',
 ];
 
 export const ROLE_LABELS_ES: Record<StaffRole, string> = {
@@ -48,6 +50,7 @@ export const ROLE_LABELS_ES: Record<StaffRole, string> = {
   KITCHEN: 'Cocina / KDS',
   SALES_REP: 'Vendedor / Asesor',
   SPECIALIST: 'Especialista / Profesional',
+  ACCOUNTANT: 'Contador Externo (Solo lectura · Gratis)',
 };
 
 export const ROLE_PERMISSIONS: Record<StaffRole, TenantPermission[]> = {
@@ -60,6 +63,7 @@ export const ROLE_PERMISSIONS: Record<StaffRole, TenantPermission[]> = {
   KITCHEN: ['orders'],
   SALES_REP: ['quotes', 'orders', 'customers'],
   SPECIALIST: ['appointments'],
+  ACCOUNTANT: ['reports'],
 };
 
 export interface PermissionDefinition {
@@ -131,5 +135,6 @@ export function getDefaultLandingPath(
   if (role === 'INVENTORY') return `/t/${slug}/admin/inventory`;
   if (role === 'SALES_REP') return `/t/${slug}/admin/sales/quotes`;
   if (role === 'SPECIALIST') return `/t/${slug}/admin/appointments`;
+  if (role === 'ACCOUNTANT') return `/t/${slug}/admin/billing`;
   return `/t/${slug}/admin`;
 }

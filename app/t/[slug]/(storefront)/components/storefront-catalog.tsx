@@ -12,7 +12,10 @@ import { useCart } from '@/lib/cart/cart-store';
 import {
   PackageX,
   Heart,
+<<<<<<< ours
   Flame,
+=======
+>>>>>>> theirs
   Zap,
   Truck,
   ShieldCheck,
@@ -425,12 +428,15 @@ export function StorefrontCatalog({
 
           <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
             <div className="max-w-2xl space-y-3.5">
+<<<<<<< ours
               {/* Micro-badge de bienvenida / tipo de servicio */}
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-stone-100 dark:bg-zinc-800/90 border border-stone-200/70 dark:border-zinc-700/70 text-[11px] font-extrabold text-stone-700 dark:text-zinc-200 shadow-2xs">
                 <Flame className="w-3.5 h-3.5 tenant-primary-text" />
                 <span>{isFoodServiceActive ? 'Menú Digital & Pedidos Directos' : 'Catálogo Digital & Pedidos Directos'}</span>
               </div>
 
+=======
+>>>>>>> theirs
               <div className="space-y-1.5">
                 <h1 className="text-2xl sm:text-4xl font-black tracking-tight leading-tight text-stone-950 dark:text-white">
                   {businessName}

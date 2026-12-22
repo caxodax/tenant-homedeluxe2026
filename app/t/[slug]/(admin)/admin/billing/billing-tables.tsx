@@ -45,6 +45,9 @@ interface Props {
   onPrint: (target: { kind: 'DOCUMENT' | 'WITHHOLDING' | 'WAYBILL'; id: string }) => void;
   onConvertDeliveryNote: (dn: Record<string, unknown>) => void;
   onAdjust: (target: { doc: Record<string, unknown>; mode: 'VOID' | 'CREDIT_NOTE' | 'DEBIT_NOTE' }) => void;
+  readOnly?: boolean;
+  embedded?: boolean;
+  onIssue?: () => void;
 }
 
 const DOC_LABELS: Record<string, { text: string; badge: string }> = {
@@ -74,6 +77,12 @@ export function BillingTables({
   onPrint,
   onConvertDeliveryNote,
   onAdjust,
+<<<<<<< ours
+=======
+  readOnly = false,
+  embedded = false,
+  onIssue,
+>>>>>>> theirs
 }: Props) {
   const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(() => new Set());
   const [whtSort, setWhtSort] = useState<SortState<WhtSortKey>>(null);
@@ -363,6 +372,7 @@ export function BillingTables({
         items={sortedDocs}
         getKey={(d) => String(d.id)}
         emptyState={
+<<<<<<< ours
           <div className="rounded-2xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-[#141416] shadow-xs p-10 text-center text-xs text-stone-500 dark:text-zinc-400">
             <FileText className="w-6 h-6 mx-auto mb-1.5 opacity-40" />
             No hay documentos fiscales emitidos para este filtro.
@@ -370,6 +380,43 @@ export function BillingTables({
         }
         renderDesktop={() => (
           <div className="rounded-2xl border border-stone-200 dark:border-zinc-800 overflow-hidden bg-white dark:bg-[#141416] shadow-xs">
+=======
+          <div
+            className={
+              embedded
+                ? 'px-6 py-12 text-center space-y-3'
+                : 'rounded-xl border border-stone-200/80 dark:border-zinc-800 bg-white dark:bg-[#141416] p-10 text-center space-y-3'
+            }
+          >
+            <FileText className="w-5 h-5 mx-auto text-stone-400 dark:text-zinc-500" />
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-stone-800 dark:text-zinc-200">
+                Sin documentos para este filtro
+              </p>
+              <p className="text-xs text-stone-500 dark:text-zinc-400">
+                Ajusta el tipo o la búsqueda, o emite el primer documento del período
+              </p>
+            </div>
+            {!readOnly && onIssue && (
+              <button
+                type="button"
+                onClick={onIssue}
+                className="min-h-11 sm:min-h-0 sm:h-8 px-3.5 rounded-lg border border-stone-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-stone-50 dark:hover:bg-zinc-800 text-xs font-medium text-stone-800 dark:text-zinc-200 cursor-pointer transition-colors"
+              >
+                Emitir documento
+              </button>
+            )}
+          </div>
+        }
+        renderDesktop={() => (
+          <div
+            className={
+              embedded
+                ? 'overflow-hidden'
+                : 'rounded-xl border border-stone-200/80 dark:border-zinc-800 overflow-hidden bg-white dark:bg-[#141416]'
+            }
+          >
+>>>>>>> theirs
             <Table wrapperClassName="max-h-[70dvh]" className="text-xs">
               <TableHeader sticky>
                 <TableRow className="hover:bg-transparent text-[11px]">
@@ -423,9 +470,22 @@ export function BillingTables({
                       </td>
                       <td className="p-3">
                         <div className="font-mono font-bold text-stone-950 dark:text-white">{String(d.document_number)}</div>
+<<<<<<< ours
                         <span className={`inline-block mt-0.5 text-[10px] font-bold px-2 py-0.5 rounded-full ${meta.badge}`}>
                           {d.direction === 'PURCHASE' ? 'Compra · ' : ''}{meta.text}
                         </span>
+=======
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                          <span className={`inline-block text-[10px] font-bold px-2 py-0.5 rounded-full ${meta.badge}`}>
+                            {d.direction === 'PURCHASE' ? 'Compra · ' : ''}{meta.text}
+                          </span>
+                          {Boolean(d.is_contingency) && (
+                            <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                              Contingencia Art. 7
+                            </span>
+                          )}
+                        </div>
+>>>>>>> theirs
                       </td>
                       <td className="p-3">
                         <div className="font-semibold text-stone-900 dark:text-zinc-100">{String(d.party_name)}</div>
@@ -455,7 +515,11 @@ export function BillingTables({
                             <Printer className="w-3.5 h-3.5" />
                           </button>
                           {/* # ponytail: conversión 1:1 en UI; habilitar N:1 solo cuando un comercio B2B lo solicite */}
+<<<<<<< ours
                           {d.document_type === 'DELIVERY_NOTE' && d.status === 'ISSUED' && !d.converted_to_invoice_id && (
+=======
+                          {!readOnly && d.document_type === 'DELIVERY_NOTE' && d.status === 'ISSUED' && !d.converted_to_invoice_id && (
+>>>>>>> theirs
                             <button type="button" onClick={() => onConvertDeliveryNote(d)} className="h-7 px-2.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1 hover:bg-emerald-100 cursor-pointer">
                               <ArrowRightLeft className="w-3 h-3" /> Facturar
                             </button>
@@ -463,7 +527,11 @@ export function BillingTables({
                           {Boolean(d.converted_to_invoice_id) && (
                             <span className="text-[10px] font-bold px-2 py-0.5 rounded-lg bg-stone-100 dark:bg-zinc-800 text-stone-600 dark:text-zinc-400">Convertida</span>
                           )}
+<<<<<<< ours
                           {d.status === 'ISSUED' && (
+=======
+                          {!readOnly && d.status === 'ISSUED' && (
+>>>>>>> theirs
                             <button type="button" onClick={() => onAdjust({ doc: d, mode: d.edi_status === 'ACCEPTED' ? 'CREDIT_NOTE' : 'VOID' })} className="h-7 px-2.5 rounded-lg border border-stone-200 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 text-[11px] font-semibold text-stone-700 dark:text-zinc-300 cursor-pointer">
                               Ajustar / Anular
                             </button>
@@ -484,9 +552,22 @@ export function BillingTables({
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="font-mono font-bold text-stone-950 dark:text-white">{String(d.document_number)}</div>
+<<<<<<< ours
                   <span className={`inline-block mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${meta.badge}`}>
                     {d.direction === 'PURCHASE' ? 'Compra · ' : ''}{meta.text}
                   </span>
+=======
+                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                    <span className={`inline-block text-[10px] font-bold px-2 py-0.5 rounded-full ${meta.badge}`}>
+                      {d.direction === 'PURCHASE' ? 'Compra · ' : ''}{meta.text}
+                    </span>
+                    {Boolean(d.is_contingency) && (
+                      <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                        Contingencia Art. 7
+                      </span>
+                    )}
+                  </div>
+>>>>>>> theirs
                 </div>
                 <div className="text-right shrink-0">
                   <span className={`inline-block text-[10px] font-bold px-2 py-0.5 rounded-full ${
@@ -522,7 +603,11 @@ export function BillingTables({
                 >
                   <Printer className="w-4 h-4" /> Imprimir
                 </button>
+<<<<<<< ours
                 {d.document_type === 'DELIVERY_NOTE' && d.status === 'ISSUED' && !d.converted_to_invoice_id && (
+=======
+                {!readOnly && d.document_type === 'DELIVERY_NOTE' && d.status === 'ISSUED' && !d.converted_to_invoice_id && (
+>>>>>>> theirs
                   <button
                     type="button"
                     onClick={() => onConvertDeliveryNote(d)}
@@ -536,7 +621,11 @@ export function BillingTables({
                     Convertida
                   </span>
                 )}
+<<<<<<< ours
                 {d.status === 'ISSUED' && (
+=======
+                {!readOnly && d.status === 'ISSUED' && (
+>>>>>>> theirs
                   <button
                     type="button"
                     onClick={() => onAdjust({ doc: d, mode: d.edi_status === 'ACCEPTED' ? 'CREDIT_NOTE' : 'VOID' })}

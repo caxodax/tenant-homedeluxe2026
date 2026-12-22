@@ -41,6 +41,7 @@ const seriesMutationSchema = z.discriminatedUnion('action', [
     auth_range_from: z.number().int().min(1).optional().nullable(),
     auth_range_to: z.number().int().min(1).optional().nullable(),
     auth_expires_at: z.string().trim().optional().nullable(),
+    is_contingency: z.boolean().default(false),
     is_default: z.boolean().default(false),
     is_active: z.boolean().default(true),
   }),
@@ -75,6 +76,10 @@ export async function GET(
       ctx.isSuperAdmin ||
       hasPermission(ctx.staff.role, 'settings', ctx.staff.custom_permissions) ||
       hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) ||
+<<<<<<< ours
+=======
+      hasPermission(ctx.staff.role, 'reports', ctx.staff.custom_permissions) ||
+>>>>>>> theirs
       hasPermission(ctx.staff.role, 'cxc', ctx.staff.custom_permissions) ||
       (hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions) &&
         ctx.staff.role !== 'WAITER');
@@ -107,12 +112,29 @@ export async function GET(
       const settingsRes = await client.query(
         `SELECT value->'billing_policy' AS billing_policy FROM settings WHERE key = 'general' LIMIT 1`
       );
+<<<<<<< ours
+=======
+
+      const canWriteFiscal =
+        ctx.isSuperAdmin ||
+        hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions) ||
+        hasPermission(ctx.staff.role, 'orders', ctx.staff.custom_permissions) ||
+        (hasPermission(ctx.staff.role, 'pos', ctx.staff.custom_permissions) &&
+          ctx.staff.role !== 'WAITER');
+      const canManageSettings =
+        ctx.isSuperAdmin ||
+        hasPermission(ctx.staff.role, 'settings', ctx.staff.custom_permissions) ||
+        hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions);
+>>>>>>> theirs
 
       return NextResponse.json({
         success: true,
         series: seriesRes.rows,
         stores: storesRes.rows,
         billing_policy: { ...DEFAULT_BILLING_POLICY, ...(settingsRes.rows[0]?.billing_policy || {}) },
+        can_write_fiscal: canWriteFiscal,
+        can_manage_settings: canManageSettings,
+        is_local_venezuela: ctx.activePlugins.includes('local_venezuela'),
       });
     });
   } catch (err) {
@@ -254,8 +276,8 @@ export async function POST(
                next_number = GREATEST(next_number, $6), padding = $7, emission_mode = $8,
                edi_provider_code = $9, auth_resolution_number = $10, auth_range_from = $11,
                auth_range_to = $12, auth_expires_at = NULLIF($13, '')::date,
-               is_default = $14, is_active = $15, updated_at = now()
-           WHERE id = $16
+               is_contingency = $14, is_default = $15, is_active = $16, updated_at = now()
+           WHERE id = $17
            RETURNING *`,
           [
             data.store_id || null,
@@ -271,6 +293,7 @@ export async function POST(
             data.auth_range_from || null,
             data.auth_range_to || null,
             data.auth_expires_at || '',
+            data.is_contingency,
             data.is_default,
             data.is_active,
             data.id,
@@ -283,9 +306,9 @@ export async function POST(
           `INSERT INTO document_series (
              store_id, channel, document_type, code, prefix, next_number, padding,
              emission_mode, edi_provider_code, auth_resolution_number, auth_range_from,
-             auth_range_to, auth_expires_at, is_default, is_active
+             auth_range_to, auth_expires_at, is_contingency, is_default, is_active
            ) VALUES (
-             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, '')::date, $14, $15
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, '')::date, $14, $15, $16
            ) RETURNING *`,
           [
             data.store_id || null,
@@ -301,6 +324,7 @@ export async function POST(
             data.auth_range_from || null,
             data.auth_range_to || null,
             data.auth_expires_at || '',
+            data.is_contingency,
             data.is_default,
             data.is_active,
           ]

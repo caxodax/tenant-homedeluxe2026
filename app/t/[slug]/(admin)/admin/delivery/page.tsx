@@ -28,11 +28,16 @@ function DeliveryAdminInner() {
   const [loadingSettings, setLoadingSettings] = useState(true);
 
   useEffect(() => {
+    let active = true;
     async function loadSettings() {
-      if (!slug) return;
+      if (!slug) {
+        if (active) setLoadingSettings(false);
+        return;
+      }
       try {
         const res = await fetch(`/api/admin/${slug}/settings`);
         const data = await res.json();
+        if (!active) return;
         if (data.success && data.settings) {
           if (data.settings.business_name) setStoreName(data.settings.business_name);
           const prim = String(data.settings.primary_currency || 'USD').toUpperCase();
@@ -51,12 +56,48 @@ function DeliveryAdminInner() {
       } catch (err) {
         console.error('Error loading settings:', err);
       } finally {
-        setLoadingSettings(false);
+        if (active) setLoadingSettings(false);
       }
     }
 
-    loadSettings();
+    void loadSettings();
+    return () => {
+      active = false;
+    };
   }, [slug]);
+
+  if (loadingSettings) {
+    return (
+      <div
+        className="space-y-6 animate-pulse"
+        aria-busy="true"
+        aria-label="Cargando configuración de delivery"
+      >
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <div className="w-9 h-9 rounded-xl bg-stone-200 dark:bg-zinc-800" />
+            <div className="space-y-2">
+              <div className="h-6 w-64 rounded-lg bg-stone-200 dark:bg-zinc-800" />
+              <div className="h-3.5 w-80 max-w-full rounded bg-stone-200/70 dark:bg-zinc-800/70" />
+            </div>
+          </div>
+          <div className="h-11 w-full sm:w-80 rounded-2xl bg-stone-200/80 dark:bg-zinc-800/80" />
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {[1, 2, 3].map((idx) => (
+            <div
+              key={idx}
+              className="h-24 rounded-2xl bg-white dark:bg-[#141416] border border-stone-200/80 dark:border-zinc-800 p-4 space-y-2"
+            >
+              <div className="h-3.5 w-28 rounded bg-stone-200 dark:bg-zinc-800" />
+              <div className="h-7 w-20 rounded-lg bg-stone-200/80 dark:bg-zinc-800/80" />
+            </div>
+          ))}
+        </div>
+        <div className="h-64 rounded-2xl bg-white dark:bg-[#141416] border border-stone-200/80 dark:border-zinc-800" />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

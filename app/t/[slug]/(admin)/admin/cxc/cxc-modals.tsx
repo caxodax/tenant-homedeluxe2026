@@ -1,6 +1,10 @@
 'use client';
 
+<<<<<<< ours
 import { useState, useEffect, useCallback } from 'react';
+=======
+import { useState, useEffect, useCallback, useRef } from 'react';
+>>>>>>> theirs
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,14 +12,30 @@ import {
   RefreshCw,
   Lock,
   Unlock,
+<<<<<<< ours
+=======
+  Layers,
+>>>>>>> theirs
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+<<<<<<< ours
 import { ModalPortal } from '@/components/ui/modal-portal';
 import { getBnplLabel, getCurrencySymbol } from '@/lib/utils';
 import { sanitizeIntegerInput } from '@/lib/utils/input-sanitizers';
+=======
+import { Label } from '@/components/ui/label';
+import { ModalPortal } from '@/components/ui/modal-portal';
+import { generateIdempotencyKey } from '@/lib/idempotency';
+import { getBnplLabel, getCurrencySymbol } from '@/lib/utils';
+import {
+  parseDecimalForDb,
+  sanitizeDecimalInput,
+  sanitizeIntegerInput,
+} from '@/lib/utils/input-sanitizers';
+>>>>>>> theirs
 import type {
   CxcAccountRow,
   CxcPaymentRow,
@@ -66,6 +86,17 @@ export function AccountDetailModal({
   const [cancelPenalty, setCancelPenalty] = useState('15');
   const [cancelReason, setCancelReason] = useState('Incumplimiento de plazo acordado');
 
+<<<<<<< ours
+=======
+  const [settlingTrancheId, setSettlingTrancheId] = useState<string | null>(null);
+  const [trancheSettledAmount, setTrancheSettledAmount] = useState('');
+  const [trancheFeeAmount, setTrancheFeeAmount] = useState('0');
+  const [trancheReference, setTrancheReference] = useState('');
+  const [trancheNotes, setTrancheNotes] = useState('');
+  const [settlingBusy, setSettlingBusy] = useState(false);
+  const trancheIdempKeyRef = useRef<string | null>(null);
+
+>>>>>>> theirs
   const loadDetail = useCallback(async () => {
     setIsLoading(true);
     setLoadError(null);
@@ -116,6 +147,78 @@ export function AccountDetailModal({
     }
   };
 
+<<<<<<< ours
+=======
+  const openSettleTranche = (t: CxcTrancheRow) => {
+    const expected = Number(t.expected_amount_primary ?? t.expected_amount_usd ?? 0);
+    const settled = Number(t.settled_amount_primary ?? t.settled_amount_usd ?? 0);
+    const remaining = Math.max(0, Number((expected - settled).toFixed(2)));
+    trancheIdempKeyRef.current = null;
+    setSettlingTrancheId(t.id);
+    setTrancheSettledAmount(remaining.toFixed(2));
+    setTrancheFeeAmount('0.00');
+    setTrancheReference('');
+    setTrancheNotes('');
+  };
+
+  const handleSettleTranche = async (e: React.FormEvent, t: CxcTrancheRow) => {
+    e.preventDefault();
+    const settledAmount = parseDecimalForDb(trancheSettledAmount);
+    const feeAmount = parseDecimalForDb(trancheFeeAmount);
+    const refTrimmed = trancheReference.trim();
+
+    if (settledAmount <= 0) {
+      toast.error('El monto liquidado debe ser mayor a 0');
+      return;
+    }
+    if (feeAmount < 0) {
+      toast.error('La comisión no puede ser negativa');
+      return;
+    }
+    if (refTrimmed.length < 2) {
+      toast.error('Ingresa una referencia de liquidación válida (mínimo 2 caracteres)');
+      return;
+    }
+
+    setSettlingBusy(true);
+    try {
+      const idempKey =
+        trancheIdempKeyRef.current ?? (trancheIdempKeyRef.current = generateIdempotencyKey());
+      const res = await fetch(`/api/admin/${slug}/cxc/tranches/${t.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          settled_amount_primary: settledAmount,
+          fee_amount_primary: feeAmount,
+          settlement_reference: refTrimmed,
+          notes: trancheNotes.trim() || undefined,
+          idempotency_key: idempKey,
+        }),
+      });
+      if (res.ok || res.status < 500) {
+        trancheIdempKeyRef.current = null;
+      }
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok || !resData.success) {
+        throw new Error(resData.error || 'No se pudo liquidar la cuota');
+      }
+
+      toast.success(
+        resData.receipt_number
+          ? `Cuota liquidada (${resData.receipt_number})`
+          : 'Cuota liquidada exitosamente'
+      );
+      setSettlingTrancheId(null);
+      await loadDetail();
+      onUpdated();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al liquidar cuota');
+    } finally {
+      setSettlingBusy(false);
+    }
+  };
+
+>>>>>>> theirs
   if (isLoading && !data) {
     return (
       <ModalPortal isOpen={true} onClose={onClose}>
@@ -159,17 +262,30 @@ export function AccountDetailModal({
 
   const { account, tranches, payments } = data;
   const isSettled = account.status === 'SETTLED' || Number(account.balance_usd) <= 0;
+<<<<<<< ours
   const isFormDirty =
+=======
+  const isBusy = actionLoading || settlingBusy;
+  const isFormDirty =
+    Boolean(settlingTrancheId) ||
+>>>>>>> theirs
     (showExtend && extendDays !== '15') ||
     (showCancel && (cancelPenalty !== '15' || cancelReason !== 'Incumplimiento de plazo acordado'));
 
   return (
     <ModalPortal
       isOpen={true}
+<<<<<<< ours
       onClose={() => !actionLoading && onClose()}
       closeOnBackdropClick={!actionLoading}
       closeOnEscape={!actionLoading}
       isDirty={isFormDirty && !actionLoading}
+=======
+      onClose={() => !isBusy && onClose()}
+      closeOnBackdropClick={!isBusy}
+      closeOnEscape={!isBusy}
+      isDirty={isFormDirty && !isBusy}
+>>>>>>> theirs
     >
       <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-3xl w-full max-w-2xl overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-150 my-0 sm:my-6">
         <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-2">
@@ -352,6 +468,7 @@ export function AccountDetailModal({
                 Bloques de Desembolso {getBnplLabel(isLocalVenezuela)}
               </h4>
               <div className="space-y-2">
+<<<<<<< ours
                 {tranches.map((t) => (
                   <div
                     key={t.id}
@@ -381,6 +498,168 @@ export function AccountDetailModal({
                     </div>
                   </div>
                 ))}
+=======
+                {tranches.map((t) => {
+                  const expected = Number(t.expected_amount_primary ?? t.expected_amount_usd ?? 0);
+                  const settled = Number(t.settled_amount_primary ?? t.settled_amount_usd ?? 0);
+                  const fee = Number(t.fee_amount_primary ?? t.fee_amount_usd ?? 0);
+                  const remaining = Math.max(0, Number((expected - settled).toFixed(2)));
+                  const canSettle =
+                    t.status !== 'SETTLED' &&
+                    t.status !== 'CANCELLED' &&
+                    account.status !== 'CANCELLED' &&
+                    remaining > 0;
+                  const isEditingThisTranche = settlingTrancheId === t.id;
+
+                  return (
+                    <div
+                      key={t.id}
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-950 border border-slate-200/80 dark:border-zinc-800 space-y-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-bold text-slate-900 dark:text-white">
+                            {t.tranche_name}
+                          </div>
+                          <div className="text-[10px] text-slate-400 font-mono">
+                            Vencimiento: {new Date(t.expected_date).toLocaleDateString('es-ES')}
+                            {settled > 0 && ` • Abonado: ${primarySymbol}${settled.toFixed(2)}`}
+                            {fee > 0 && ` • Fee: ${primarySymbol}${fee.toFixed(2)}`}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2.5">
+                          <div className="text-right">
+                            <div className="font-mono font-bold text-slate-900 dark:text-white">
+                              {primarySymbol}{expected.toFixed(2)}
+                            </div>
+                            <Badge
+                              className={`text-[9px] font-bold ${
+                                t.status === 'SETTLED'
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : t.status === 'PARTIAL'
+                                    ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300'
+                                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                              }`}
+                            >
+                              {t.status === 'SETTLED'
+                                ? 'Liquidado'
+                                : t.status === 'PARTIAL'
+                                  ? `Parcial (${primarySymbol}${remaining.toFixed(2)})`
+                                  : 'Pendiente Banco'}
+                            </Badge>
+                          </div>
+
+                          {canSettle && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={isEditingThisTranche ? 'outline' : 'default'}
+                              disabled={isBusy}
+                              onClick={() =>
+                                isEditingThisTranche ? setSettlingTrancheId(null) : openSettleTranche(t)
+                              }
+                              className={`min-h-11 sm:min-h-8 px-3 text-[11px] font-bold gap-1 ${
+                                isEditingThisTranche
+                                  ? ''
+                                  : 'bg-sky-600 hover:bg-sky-700 text-white'
+                              }`}
+                            >
+                              <Layers className="w-3.5 h-3.5" />
+                              <span>{isEditingThisTranche ? 'Cancelar' : 'Liquidar cuota'}</span>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isEditingThisTranche && (
+                        <form
+                          onSubmit={(e) => void handleSettleTranche(e, t)}
+                          className="p-3 rounded-xl bg-white dark:bg-zinc-900 border border-sky-200 dark:border-sky-900/50 space-y-2.5"
+                        >
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <Label className="text-[11px] font-bold text-slate-700 dark:text-zinc-300">
+                                Monto Liquidado ({primarySymbol} {primaryCurrency})
+                              </Label>
+                              <Input
+                                type="text"
+                                inputMode="decimal"
+                                value={trancheSettledAmount}
+                                onChange={(e) =>
+                                  setTrancheSettledAmount(sanitizeDecimalInput(e.target.value, 2))
+                                }
+                                className="mt-1 min-h-11 sm:min-h-8 sm:h-8 font-mono font-bold text-xs"
+                                required
+                              />
+                            </div>
+                            <div>
+                              <Label className="text-[11px] font-bold text-slate-700 dark:text-zinc-300">
+                                Comisión / Fee ({primarySymbol} {primaryCurrency})
+                              </Label>
+                              <Input
+                                type="text"
+                                inputMode="decimal"
+                                value={trancheFeeAmount}
+                                onChange={(e) =>
+                                  setTrancheFeeAmount(sanitizeDecimalInput(e.target.value, 2))
+                                }
+                                className="mt-1 min-h-11 sm:min-h-8 sm:h-8 font-mono font-bold text-xs"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <Label className="text-[11px] font-bold text-slate-700 dark:text-zinc-300">
+                                Referencia de Liquidación
+                              </Label>
+                              <Input
+                                value={trancheReference}
+                                onChange={(e) => setTrancheReference(e.target.value)}
+                                placeholder="Ej. Lote Cashea #9812"
+                                className="mt-1 min-h-11 sm:min-h-8 sm:h-8 text-xs"
+                                required
+                              />
+                            </div>
+                            <div>
+                              <Label className="text-[11px] font-bold text-slate-700 dark:text-zinc-300">
+                                Notas (Opcional)
+                              </Label>
+                              <Input
+                                value={trancheNotes}
+                                onChange={(e) => setTrancheNotes(e.target.value)}
+                                placeholder="Observaciones del desembolso"
+                                className="mt-1 min-h-11 sm:min-h-8 sm:h-8 text-xs"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex justify-end">
+                            <Button
+                              type="submit"
+                              size="sm"
+                              disabled={settlingBusy}
+                              className="min-h-11 sm:min-h-8 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs w-full sm:w-auto gap-1.5"
+                            >
+                              {settlingBusy ? (
+                                <>
+                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  Liquidando...
+                                </>
+                              ) : (
+                                <>
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  Confirmar Liquidación
+                                </>
+                              )}
+                            </Button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  );
+                })}
+>>>>>>> theirs
               </div>
             </div>
           )}

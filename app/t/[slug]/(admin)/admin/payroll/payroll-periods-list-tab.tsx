@@ -157,6 +157,7 @@ export function PayrollPeriodsListTab({
               <table className="w-full text-left text-sm">
                 <thead className="sticky top-0 z-10 bg-stone-100/95 dark:bg-zinc-800/95 backdrop-blur-xs text-stone-800 dark:text-zinc-100 text-xs uppercase font-extrabold border-b border-stone-200 dark:border-zinc-700">
                   <tr>
+<<<<<<< ours
                     <th className="w-10 py-3 px-3">
                       <input
                         type="checkbox"
@@ -165,6 +166,18 @@ export function PayrollPeriodsListTab({
                         onChange={() => setSelectedIds((p) => toggleAllRowIds(p, visibleIds))}
                         className="h-4 w-4 rounded border-stone-300 dark:border-zinc-600 accent-rose-600 cursor-pointer"
                       />
+=======
+                    <th className="w-11 py-1.5 px-2">
+                      <label className="inline-flex min-h-11 min-w-11 items-center justify-center cursor-pointer">
+                        <input
+                          type="checkbox"
+                          aria-label="Seleccionar todos los períodos"
+                          checked={allSelected}
+                          onChange={() => setSelectedIds((p) => toggleAllRowIds(p, visibleIds))}
+                          className="h-4 w-4 rounded border-stone-300 dark:border-zinc-600 accent-rose-600 cursor-pointer"
+                        />
+                      </label>
+>>>>>>> theirs
                     </th>
                     <TableSortHeader sortKey="code" sort={sort} onSort={(k) => setSort((p) => toggleSort(p, k as PeriodSortKey))}>Código / Período</TableSortHeader>
                     <TableSortHeader sortKey="dates" sort={sort} onSort={(k) => setSort((p) => toggleSort(p, k as PeriodSortKey))}>Fechas</TableSortHeader>
@@ -177,6 +190,7 @@ export function PayrollPeriodsListTab({
                 <tbody className="divide-y divide-stone-200 dark:divide-zinc-800">
                   {paged.items.map((period) => (
                     <tr key={period.id} className="hover:bg-stone-50/50 dark:hover:bg-zinc-800/30 transition">
+<<<<<<< ours
                       <td className="w-10 py-3.5 px-3">
                         <input
                           type="checkbox"
@@ -185,6 +199,18 @@ export function PayrollPeriodsListTab({
                           onChange={() => setSelectedIds((p) => toggleRowId(p, period.id))}
                           className="h-4 w-4 rounded border-stone-300 dark:border-zinc-600 accent-rose-600 cursor-pointer"
                         />
+=======
+                      <td className="w-11 py-1.5 px-2">
+                        <label className="inline-flex min-h-11 min-w-11 items-center justify-center cursor-pointer">
+                          <input
+                            type="checkbox"
+                            aria-label={`Seleccionar período ${period.period_code}`}
+                            checked={selectedIds.has(period.id)}
+                            onChange={() => setSelectedIds((p) => toggleRowId(p, period.id))}
+                            className="h-4 w-4 rounded border-stone-300 dark:border-zinc-600 accent-rose-600 cursor-pointer"
+                          />
+                        </label>
+>>>>>>> theirs
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="font-semibold text-stone-900 dark:text-white font-mono">

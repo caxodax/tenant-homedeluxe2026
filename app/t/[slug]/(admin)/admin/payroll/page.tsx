@@ -3,6 +3,7 @@ import { requireTenantStaff } from '@/lib/auth/tenant-guard';
 import { queryOptionalWithSavepoint, withTenantDb } from '@/lib/db';
 import { getCachedTenantShell } from '@/lib/tenant';
 import { PayrollManager } from './payroll-manager';
+import { PayrollReportSummary } from './payroll-report-summary';
 
 export const dynamic = 'force-dynamic';
 
@@ -230,6 +231,7 @@ export default async function PayrollPage({
 
   return (
     <Suspense fallback={null}>
+<<<<<<< ours
       <PayrollManager
         slug={slug}
         businessName={businessName}
@@ -246,6 +248,27 @@ export default async function PayrollPage({
         secondaryCurrency={secondaryCurrency}
         currentExchangeRate={exchangeRate}
       />
+=======
+      <div className="space-y-6">
+        <PayrollManager
+          slug={slug}
+          businessName={businessName}
+          staffRole={staff.role}
+          isPluginActive={isPluginActive}
+          initialEmployees={employees}
+          initialPeriods={periods}
+          initialRuns={runs}
+          initialAdvances={advances}
+          initialConcepts={concepts}
+          paymentAccounts={paymentAccounts}
+          staffProfiles={staffProfiles}
+          primaryCurrency={primaryCurrency}
+          secondaryCurrency={secondaryCurrency}
+          currentExchangeRate={exchangeRate}
+        />
+        <PayrollReportSummary slug={slug} primaryCurrency={primaryCurrency} />
+      </div>
+>>>>>>> theirs
     </Suspense>
   );
 }

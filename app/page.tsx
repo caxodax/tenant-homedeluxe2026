@@ -45,7 +45,7 @@ export default async function HomePage() {
             Plataforma Comercial Multi-Tenant
           </h1>
           <p className="text-sm sm:text-base text-slate-700 dark:text-zinc-300">
-            Selecciona un comercio para acceder a su vitrina digital, caja POS offline o panel administrativo con aislamiento estricto de esquema.
+            Selecciona un comercio para acceder a su catálogo digital, caja POS offline o panel administrativo con aislamiento estricto de esquema.
           </p>
         </section>
 

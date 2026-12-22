@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { pool, withTenantDb } from '@/lib/db';
+import { hasPermission } from '@/lib/auth/rbac';
 import {
   assertCanManageTenantPlugin,
   assertGlobalStoreAccess,
+<<<<<<< ours
+=======
+  isGlobalStoreAccess,
+>>>>>>> theirs
   readPersistedAdminStoreId,
   requireTenantStaffApi,
   resolveAccessibleStoreScope,
@@ -11,15 +16,27 @@ import {
 import { invalidateTenantCache } from '@/lib/tenant';
 import { formatIsoDateInTimeZone } from '@/lib/reports/date-range';
 import { FISCAL_PERIOD_REGEX } from '@/lib/security/http-sanitize';
+<<<<<<< ours
+=======
+import { buildAccountingBridgeXlsx, buildArt177InventoryXlsx } from '@/lib/fiscal/xlsx-lite';
+>>>>>>> theirs
 import {
   fetchOfficialBcvRate,
+  generateAccountingBridgeCsv,
+  generateFxVarianceCsv,
+  generateInventoryArt177Csv,
   generateLedgerCsvFromCommercialDocs,
   generateSeniatIvaWithholdingTxt,
   generateSeniatIslrWithholdingXml,
   calculateEffectiveRate,
   getCaracasIsoDate,
+<<<<<<< ours
+=======
+  type AccountingBridgeResult,
+>>>>>>> theirs
   type BcvRegimeMode,
   type CommercialDocForLedger,
+  type InventoryValuationLedgerResult,
   type WithholdingExportLine,
 } from '@/lib/plugins/local-venezuela';
 import { z } from 'zod';
@@ -32,11 +49,118 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const ctx = await requireTenantStaffApi(slug, 'settings', 'local_venezuela');
-    const { tenant } = ctx;
-    const schema = tenant.db_schema_name;
-    const format = request.nextUrl.searchParams.get('format');
+    const format = request.nextUrl.searchParams.get('format')?.trim() || null;
 
+    // 1. Exportaciones regulatorias en streaming desde núcleo universal commercial_documents & tax_withholding_vouchers (CLI-08)
+    if (format) {
+      const ctx = await requireTenantStaffApi(slug, undefined, 'local_venezuela');
+      const canExportBooks =
+        ctx.isSuperAdmin ||
+        hasPermission(ctx.staff.role, 'reports', ctx.staff.custom_permissions) ||
+        hasPermission(ctx.staff.role, 'settings', ctx.staff.custom_permissions) ||
+        hasPermission(ctx.staff.role, 'finance', ctx.staff.custom_permissions);
+      if (!canExportBooks) {
+        throw new TenantAuthError('Sin permisos para exportar libros fiscales.', 403);
+      }
+
+      const supportedFormats = new Set([
+        'csv',
+        'sales_csv',
+        'purchases_csv',
+        'iva_txt',
+        'islr_xml',
+        'art177_xlsx',
+        'inventory_art177_xlsx',
+        'art177_csv',
+        'inventory_art177_csv',
+        'accounting_xlsx',
+        'accounting_csv',
+        'fx_variance_csv',
+      ]);
+      if (!supportedFormats.has(format)) {
+        return NextResponse.json({ error: 'Formato de exportación fiscal inválido.' }, { status: 400 });
+      }
+
+      const { tenant } = ctx;
+      const schema = tenant.db_schema_name;
+      const requestedPeriod = request.nextUrl.searchParams.get('period')?.trim() || '';
+      if (requestedPeriod && !FISCAL_PERIOD_REGEX.test(requestedPeriod)) {
+        return NextResponse.json(
+          { error: 'Período fiscal inválido. Usa el formato YYYY-MM.' },
+          { status: 400 }
+        );
+      }
+
+      const explicitStoreParam = request.nextUrl.searchParams.get('store_id')?.trim() || null;
+      if (explicitStoreParam?.toUpperCase() === 'ALL' && !isGlobalStoreAccess(ctx)) {
+        throw new TenantAuthError('Solo acceso global puede exportar libros consolidados (store_id=ALL).', 403);
+      }
+
+      const requestedStoreId = await readPersistedAdminStoreId(ctx, explicitStoreParam);
+      const scope = await resolveAccessibleStoreScope(ctx, requestedStoreId, { allowConsolidated: true });
+      const includeInactive = ['1', 'true'].includes(
+        (request.nextUrl.searchParams.get('include_inactive') || '').toLowerCase()
+      );
+      const reqWhtDirection = request.nextUrl.searchParams.get('direction')?.trim().toUpperCase() || '';
+      let whtDirectionFilter: 'OUTBOUND_PURCHASE' | 'INBOUND_SALE' | 'ALL' = 'OUTBOUND_PURCHASE';
+      if (reqWhtDirection) {
+        if (reqWhtDirection === 'INBOUND_SALE' || reqWhtDirection === 'SALE') {
+          whtDirectionFilter = 'INBOUND_SALE';
+        } else if (reqWhtDirection === 'OUTBOUND_PURCHASE' || reqWhtDirection === 'PURCHASE') {
+          whtDirectionFilter = 'OUTBOUND_PURCHASE';
+        } else if (reqWhtDirection === 'ALL') {
+          whtDirectionFilter = 'ALL';
+        } else {
+          return NextResponse.json({ error: 'Parámetro direction inválido.' }, { status: 400 });
+        }
+      }
+
+      const resolvedData = await withTenantDb(schema, null, async (client) => {
+        let resolvedPeriod = requestedPeriod;
+        if (!resolvedPeriod) {
+          const tzRes = await client.query<{ timezone: string | null }>(
+            scope.storeIds !== null
+              ? `SELECT timezone FROM stores WHERE is_active = true AND id = ANY($1::uuid[]) ORDER BY is_default DESC, created_at ASC LIMIT 1`
+              : `SELECT timezone FROM stores WHERE is_active = true ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+            scope.storeIds !== null ? [scope.storeIds] : []
+          );
+          resolvedPeriod = formatIsoDateInTimeZone(new Date(), tzRes.rows[0]?.timezone).slice(0, 7);
+        }
+
+        if (
+          format === 'art177_xlsx' ||
+          format === 'inventory_art177_xlsx' ||
+          format === 'art177_csv' ||
+          format === 'inventory_art177_csv'
+        ) {
+          const ledgerRes = await client.query<{ ledger: InventoryValuationLedgerResult }>(
+            `SELECT platform.rpc_core_inventory_valuation_ledger($1, $2, $3::uuid[], $4) AS ledger`,
+            [schema, resolvedPeriod, scope.storeIds, includeInactive]
+          );
+          return {
+            kind: 'ART177' as const,
+            period: resolvedPeriod,
+            ledger: ledgerRes.rows[0].ledger,
+          };
+        }
+
+        if (
+          format === 'accounting_xlsx' ||
+          format === 'accounting_csv' ||
+          format === 'fx_variance_csv'
+        ) {
+          const accRes = await client.query<{ bridge: AccountingBridgeResult }>(
+            `SELECT platform.rpc_core_accounting_bridge_entries($1, $2, $3::uuid[]) AS bridge`,
+            [schema, resolvedPeriod, scope.storeIds]
+          );
+          return {
+            kind: 'ACCOUNTING' as const,
+            period: resolvedPeriod,
+            bridge: accRes.rows[0].bridge,
+          };
+        }
+
+<<<<<<< ours
     // 1. Exportaciones regulatorias en streaming desde núcleo universal commercial_documents & tax_withholding_vouchers
     const requestedPeriod = request.nextUrl.searchParams.get('period')?.trim() || '';
     if (format === 'csv' || format === 'sales_csv' || format === 'purchases_csv' || format === 'iva_txt' || format === 'islr_xml') {
@@ -63,6 +187,8 @@ export async function GET(
           resolvedPeriod = formatIsoDateInTimeZone(new Date(), tzRes.rows[0]?.timezone).slice(0, 7);
         }
 
+=======
+>>>>>>> theirs
         const sRes = await client.query(`SELECT business_name, value FROM settings WHERE key = 'general' LIMIT 1`);
         const emitterRif = sRes.rows[0]?.value?.fiscal_rif || 'J-50123456-7';
         const emitterName = sRes.rows[0]?.business_name || tenant.name;
@@ -70,9 +196,22 @@ export async function GET(
         if (format === 'iva_txt' || format === 'islr_xml') {
           const taxCat = format === 'iva_txt' ? 'INDIRECT_TAX' : 'INCOME_TAX';
           const wParams: unknown[] = [taxCat, resolvedPeriod];
+<<<<<<< ours
           const wStoreFilter = scope.storeIds !== null ? (wParams.push(scope.storeIds), 'AND v.store_id = ANY($3::uuid[])') : '';
+=======
+          let wDirClause = '';
+          if (whtDirectionFilter !== 'ALL') {
+            wParams.push(whtDirectionFilter);
+            wDirClause = `AND v.direction = $${wParams.length}`;
+          }
+          let wStoreFilter = '';
+          if (scope.storeIds !== null) {
+            wParams.push(scope.storeIds);
+            wStoreFilter = `AND v.store_id = ANY($${wParams.length}::uuid[])`;
+          }
+>>>>>>> theirs
           const wRes = await client.query(
-            `SELECT v.certificate_number, v.tax_period, v.issued_at, v.party_tax_id_type, v.party_tax_id_number,
+            `SELECT v.direction, v.certificate_number, v.tax_period, v.issued_at, v.party_tax_id_type, v.party_tax_id_number,
                     v.exchange_rate_applied, l.referenced_doc_type, l.referenced_doc_sequence,
                     l.referenced_doc_control_code, l.referenced_doc_date, l.doc_total_primary,
                     l.doc_exempt_primary, l.taxable_base_primary, l.doc_tax_rate_percent,
@@ -80,15 +219,22 @@ export async function GET(
                     l.external_concept_code
              FROM tax_withholding_vouchers v
              JOIN tax_withholding_lines l ON l.voucher_id = v.id
-             WHERE v.direction = 'OUTBOUND_PURCHASE'
-               AND v.status = 'POSTED'
+             WHERE v.status = 'POSTED'
                AND v.tax_category = $1
                AND v.tax_period = $2
+<<<<<<< ours
+=======
+               ${wDirClause}
+>>>>>>> theirs
                ${wStoreFilter}
              ORDER BY v.issued_at ASC, v.certificate_number ASC`,
             wParams
           );
+<<<<<<< ours
           return { emitterRif, emitterName, rows: wRes.rows, period: resolvedPeriod };
+=======
+          return { kind: 'LEDGER' as const, emitterRif, emitterName, rows: wRes.rows, period: resolvedPeriod };
+>>>>>>> theirs
         }
 
         const dir = format === 'purchases_csv' ? 'PURCHASE' : 'SALE';
@@ -97,12 +243,25 @@ export async function GET(
         const dRes = await client.query(
           `SELECT d.id, d.direction, d.document_type, d.document_number, d.control_code,
                   orig.document_number AS origin_document_number, d.issue_date, d.status,
-                  d.party_name, d.party_tax_id_type, d.party_tax_id_number, d.exchange_rate_applied,
+                  d.party_name, d.party_tax_id_type, d.party_tax_id_number, d.party_tax_regime,
+                  d.operation_scope, d.is_contingency, d.exchange_rate_applied,
                   d.subtotal_exempt_primary, d.subtotal_taxable_primary, d.line_tax_total_primary,
                   d.payment_surcharge_base_primary, d.payment_surcharge_tax_primary,
-                  d.total_primary, d.total_secondary
+                  d.tax_breakdown, d.total_primary, d.total_secondary,
+                  wht.withheld_vat_primary, wht.withholding_voucher_number, wht.withholding_voucher_date
            FROM commercial_documents d
            LEFT JOIN commercial_documents orig ON orig.id = d.origin_document_id
+           LEFT JOIN LATERAL (
+             SELECT
+               COALESCE(SUM(l.withheld_amount_primary), 0.00) AS withheld_vat_primary,
+               (ARRAY_AGG(v.certificate_number ORDER BY v.issued_at DESC, v.created_at DESC))[1] AS withholding_voucher_number,
+               (ARRAY_AGG(v.issued_at ORDER BY v.issued_at DESC, v.created_at DESC))[1] AS withholding_voucher_date
+             FROM tax_withholding_lines l
+             JOIN tax_withholding_vouchers v ON v.id = l.voucher_id
+             WHERE l.document_id = d.id
+               AND v.status = 'POSTED'
+               AND v.tax_category = 'INDIRECT_TAX'
+           ) wht ON true
            WHERE d.direction = $1
              AND d.document_type IN ('INVOICE', 'CREDIT_NOTE', 'DEBIT_NOTE')
              AND d.issue_date >= ($2 || '-01')::date
@@ -111,9 +270,76 @@ export async function GET(
            ORDER BY d.issue_date ASC, d.sequence_number ASC`,
           dParams
         );
+<<<<<<< ours
         return { emitterRif, emitterName, rows: dRes.rows, period: resolvedPeriod };
       });
       const exportPeriod = resolvedData.period;
+=======
+        return { kind: 'LEDGER' as const, emitterRif, emitterName, rows: dRes.rows, period: resolvedPeriod };
+      });
+
+      const exportPeriod = resolvedData.period;
+      if (resolvedData.kind === 'ART177') {
+        if (format === 'art177_xlsx' || format === 'inventory_art177_xlsx') {
+          const xlsxBuf = buildArt177InventoryXlsx(resolvedData.ledger);
+          return new NextResponse(new Uint8Array(xlsxBuf), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+              'Content-Disposition': `attachment; filename="Libro_Inventario_Art177_${slug}_${exportPeriod}.xlsx"`,
+              'Cache-Control': 'private, no-store',
+              'X-Content-Type-Options': 'nosniff',
+              'Content-Security-Policy': "sandbox; default-src 'none'",
+            },
+          });
+        }
+        const csvStr = generateInventoryArt177Csv(resolvedData.ledger);
+        return new NextResponse(csvStr, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="Libro_Inventario_Art177_${slug}_${exportPeriod}.csv"`,
+            'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+          },
+        });
+      }
+
+      if (resolvedData.kind === 'ACCOUNTING') {
+        if (format === 'accounting_xlsx') {
+          const xlsxBuf = buildAccountingBridgeXlsx(resolvedData.bridge);
+          return new NextResponse(new Uint8Array(xlsxBuf), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+              'Content-Disposition': `attachment; filename="Asientos_VEN_NIF_${slug}_${exportPeriod}.xlsx"`,
+              'Cache-Control': 'private, no-store',
+              'X-Content-Type-Options': 'nosniff',
+              'Content-Security-Policy': "sandbox; default-src 'none'",
+            },
+          });
+        }
+        const isFx = format === 'fx_variance_csv';
+        const csvStr = isFx
+          ? generateFxVarianceCsv(resolvedData.bridge)
+          : generateAccountingBridgeCsv(resolvedData.bridge);
+        const fname = isFx
+          ? `Diferencial_Cambiario_${slug}_${exportPeriod}.csv`
+          : `Asientos_Contables_${slug}_${exportPeriod}.csv`;
+        return new NextResponse(csvStr, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="${fname}"`,
+            'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+          },
+        });
+      }
+
+>>>>>>> theirs
       const data = resolvedData;
       let content = '';
       let contentType = 'text/csv; charset=utf-8';
@@ -165,6 +391,10 @@ export async function GET(
         },
       });
     }
+
+    const ctx = await requireTenantStaffApi(slug, 'settings', 'local_venezuela');
+    const { tenant } = ctx;
+    const schema = tenant.db_schema_name;
 
     // 2. Información bimonetaria completa en una única conexión transaccional (DB-06)
     const { settingsRow, historyRows, pluginConfigRow } = await withTenantDb(schema, null, async (client) => {
@@ -518,12 +748,10 @@ export async function POST(
     }
 
     if (payload.action === 'toggle_igtf') {
-      await pool.query(`
-        UPDATE platform.tenant_plugins
-        SET config = jsonb_set(COALESCE(config, '{}'::jsonb), '{igtf_enabled}', $1::jsonb),
-            updated_at = now()
-        WHERE tenant_id = $2 AND plugin_id = 'local_venezuela'
-      `, [JSON.stringify(payload.enabled), tenant.id]);
+      await pool.query(
+        `SELECT platform.rpc_tenant_merge_plugin_config($1, 'local_venezuela', jsonb_build_object('igtf_enabled', $2::boolean))`,
+        [schema, payload.enabled]
+      );
 
       await invalidateTenantCache(slug);
 

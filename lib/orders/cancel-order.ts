@@ -238,6 +238,63 @@ export async function cancelOrderInventoryAndDocsInTx(
     );
   }
 
+<<<<<<< ours
+=======
+  const consumedRecipes = await queryOptionalWithSavepoint<{
+    raw_material_id: string;
+    net_consumed: string | number;
+    unit_cost: string | number;
+    product_id: string;
+    order_item_id: string;
+  }>(
+    client,
+    'sp_cancel_fs_consumption_lookup',
+    `SELECT raw_material_id,
+            SUM(qty_consumed) AS net_consumed,
+            MAX(unit_cost_snapshot_primary) AS unit_cost,
+            MIN(product_id::text)::uuid AS product_id,
+            MIN(order_item_id::text)::uuid AS order_item_id
+     FROM fs_consumption_log
+     WHERE order_id = $1
+     GROUP BY raw_material_id
+     HAVING SUM(qty_consumed) > 0.0005
+     ORDER BY raw_material_id ASC`,
+    [orderId]
+  );
+
+  for (const row of consumedRecipes?.rows || []) {
+    const qtyReturn = Number(Number(row.net_consumed).toFixed(4));
+    if (qtyReturn <= 0) continue;
+    const matRes = await client.query<{ current_stock: string | number }>(
+      `SELECT current_stock FROM fs_raw_materials WHERE id = $1 FOR UPDATE`,
+      [row.raw_material_id]
+    );
+    if ((matRes.rowCount || 0) === 0) continue;
+    const prevStock = Number(matRes.rows[0].current_stock);
+    const newStock = Number((prevStock + qtyReturn).toFixed(3));
+    await client.query(
+      `UPDATE fs_raw_materials SET current_stock = $1 WHERE id = $2`,
+      [newStock, row.raw_material_id]
+    );
+    await client.query(
+      `INSERT INTO fs_consumption_log (
+         order_id, order_item_id, product_id, raw_material_id,
+         qty_consumed, unit_cost_snapshot_primary, stock_before, stock_after
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        orderId,
+        row.order_item_id,
+        row.product_id,
+        row.raw_material_id,
+        -qtyReturn,
+        Number(row.unit_cost || 0),
+        prevStock,
+        newStock,
+      ]
+    );
+  }
+
+>>>>>>> theirs
   if (reverseBatches) {
     await client.query(
       `SELECT platform.rpc_ib_reverse_order_batches($1, $2::uuid, NULL, NULL, 'AVAILABLE', $3::uuid, $4, 'CANCELLED')`,

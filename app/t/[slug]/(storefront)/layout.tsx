@@ -1,5 +1,9 @@
 import { getCachedTenantShell } from '@/lib/tenant';
 import Image from 'next/image';
+<<<<<<< ours
+=======
+import Link from 'next/link';
+>>>>>>> theirs
 import { notFound, redirect } from 'next/navigation';
 import { cookies } from 'next/headers';
 import type { Metadata } from 'next';
@@ -9,7 +13,7 @@ import { TenantThemeInjector } from '@/components/tenant-theme-injector';
 import { FavoritesProvider } from '@/lib/favorites/favorites-store';
 import { CartTenantSync } from '@/lib/cart/cart-tenant-sync';
 import { PwaSplashScreen } from '@/components/storefront/pwa-splash-screen';
-import { Store, MapPin, Phone, ShieldCheck, Clock } from 'lucide-react';
+import { Store, MapPin, Phone, ShieldCheck, Clock, Lock, LayoutDashboard } from 'lucide-react';
 
 export async function generateMetadata({
   params,
@@ -20,7 +24,7 @@ export async function generateMetadata({
   const data = await getCachedTenantShell(slug);
   const name = data?.settings?.business_name || data?.tenant?.name || 'MarketOS';
   return {
-    title: `${name} · Vitrina Digital`,
+    title: `${name} · Catálogo Digital`,
     description: `Catálogo online y compras directas en ${name}`,
     manifest: `/t/${slug}/manifest.webmanifest`,
     icons: {
@@ -51,9 +55,10 @@ export default async function StorefrontLayout({
   const data = await getCachedTenantShell(slug);
 
   if (!data) notFound();
+  const cookieStore = await cookies();
+  const hasStaffSession = cookieStore.has('marketos_staff_session');
   if (data.tenant.storefront_enabled === false) {
-    const cookieStore = await cookies();
-    if (cookieStore.has('marketos_staff_session')) {
+    if (hasStaffSession) {
       redirect(`/t/${slug}/admin`);
     }
     redirect(`/t/${slug}/login`);
@@ -213,11 +218,38 @@ export default async function StorefrontLayout({
                 <span>Retiro en mostrador sin cargos extra</span>
               </p>
               <p className="text-[11px] opacity-60 pt-2 font-mono">
-                © {new Date().getFullYear()} {settings.business_name}. Powered by <strong className="opacity-90">MarketOS v4.0</strong>
+                © {new Date().getFullYear()} {settings.business_name}. Powered by <strong className="opacity-90">Foxmart</strong>
               </p>
+              <div className="pt-1 flex md:justify-end">
+                <Link
+                  href={hasStaffSession ? `/t/${slug}/admin` : `/t/${slug}/login`}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold opacity-75 hover:opacity-100 underline underline-offset-4 transition-opacity"
+                >
+                  {hasStaffSession ? (
+                    <>
+                      <LayoutDashboard className="w-3.5 h-3.5" />
+                      <span>Ir al Panel Admin</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3 h-3" />
+                      <span>Acceso equipo</span>
+                    </>
+                  )}
+                </Link>
+              </div>
             </div>
           </div>
         </footer>
+        {hasStaffSession && (
+          <Link
+            href={`/t/${slug}/admin`}
+            className="fixed bottom-20 left-4 sm:bottom-5 sm:left-5 z-40 inline-flex items-center gap-2 min-h-11 px-3.5 rounded-full bg-stone-900/90 hover:bg-stone-950 text-white text-xs font-bold shadow-lg border border-white/15 backdrop-blur-md transition"
+          >
+            <LayoutDashboard className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Panel Admin</span>
+          </Link>
+        )}
       </div>
     </FavoritesProvider>
   );

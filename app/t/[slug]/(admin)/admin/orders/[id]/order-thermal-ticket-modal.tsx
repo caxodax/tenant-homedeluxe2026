@@ -172,7 +172,11 @@ export function OrderThermalTicketModal({
                 COMPROBANTE DE VENTA{' '}
                 {order.is_offline_sale || order.delivery_type === 'POS_DESK'
                   ? '(MOSTRADOR / POS)'
+<<<<<<< ours
                   : '(VITRINA DIGITAL)'}
+=======
+                  : '(CATÁLOGO DIGITAL)'}
+>>>>>>> theirs
               </p>
             </div>
 

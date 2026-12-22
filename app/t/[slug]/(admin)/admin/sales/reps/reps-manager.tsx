@@ -436,7 +436,7 @@ export function SalesRepsManager({
                       onChange={(e) => setCanEditOwnQuotes(e.target.checked)}
                       className="rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4"
                     />
-                    <span>Modificar sus propias cotizaciones en DRAFT/SENT</span>
+                    <span>Modificar sus propias cotizaciones en Borrador o Enviada</span>
                   </label>
 
                   <label className="flex items-center gap-2.5 text-xs text-stone-800 dark:text-zinc-200 cursor-pointer">

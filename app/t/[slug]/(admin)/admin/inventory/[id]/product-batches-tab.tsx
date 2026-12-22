@@ -116,8 +116,8 @@ export function ProductBatchesTab({
           </Button>
         </CardHeader>
         <CardContent className="space-y-3">
-          <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
-            <input type="checkbox" checked={cfg.is_batch_tracked} onChange={(e) => setCfg((c) => ({ ...c, is_batch_tracked: e.target.checked }))} />
+          <label className="min-h-11 sm:min-h-0 flex items-center gap-2.5 text-xs font-semibold cursor-pointer">
+            <input type="checkbox" checked={cfg.is_batch_tracked} onChange={(e) => setCfg((c) => ({ ...c, is_batch_tracked: e.target.checked }))} className="h-5 w-5 sm:h-4 sm:w-4 rounded accent-emerald-600 cursor-pointer shrink-0" />
             Activar control estricto por Lotes / PEPS para este producto
           </label>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -137,12 +137,12 @@ export function ProductBatchesTab({
               <Input type="number" min={0} value={cfg.alert_days_before_expiry} onChange={(e) => setCfg((c) => ({ ...c, alert_days_before_expiry: Number(e.target.value || 0) }))} className="h-9 mt-1 sm:text-xs font-mono" />
             </div>
             <div className="space-y-1.5 pt-2">
-              <label className="flex items-center gap-2 text-xs cursor-pointer">
-                <input type="checkbox" checked={cfg.require_batch_selection} onChange={(e) => setCfg((c) => ({ ...c, require_batch_selection: e.target.checked }))} />
+              <label className="min-h-11 sm:min-h-0 flex items-center gap-2.5 text-xs cursor-pointer">
+                <input type="checkbox" checked={cfg.require_batch_selection} onChange={(e) => setCfg((c) => ({ ...c, require_batch_selection: e.target.checked }))} className="h-5 w-5 sm:h-4 sm:w-4 rounded accent-emerald-600 cursor-pointer shrink-0" />
                 Selector manual en POS
               </label>
-              <label className="flex items-center gap-2 text-xs cursor-pointer">
-                <input type="checkbox" checked={cfg.block_expired_sales} onChange={(e) => setCfg((c) => ({ ...c, block_expired_sales: e.target.checked }))} />
+              <label className="min-h-11 sm:min-h-0 flex items-center gap-2.5 text-xs cursor-pointer">
+                <input type="checkbox" checked={cfg.block_expired_sales} onChange={(e) => setCfg((c) => ({ ...c, block_expired_sales: e.target.checked }))} className="h-5 w-5 sm:h-4 sm:w-4 rounded accent-emerald-600 cursor-pointer shrink-0" />
                 Bloquear venta si venció
               </label>
             </div>

@@ -1,6 +1,10 @@
 'use client';
 
+<<<<<<< ours
 import { useId, useState, useEffect, useRef } from 'react';
+=======
+import { useId, useState, useEffect, useRef, useMemo } from 'react';
+>>>>>>> theirs
 import { generateIdempotencyKey } from '@/lib/idempotency';
 import {
   AlertCircle,
@@ -50,8 +54,13 @@ export function PaymentModal({
   const [currency, setCurrency] = useState<string>(primaryCurrency);
   const [reference, setReference] = useState('');
   const [notes, setNotes] = useState('');
+<<<<<<< ours
   const [selectedTrancheId] = useState<string>('');
   const [feeAmountUsd] = useState('0');
+=======
+  const [selectedTrancheId, setSelectedTrancheId] = useState<string>('');
+  const [feeAmountUsd, setFeeAmountUsd] = useState('0');
+>>>>>>> theirs
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receiptSuccess, setReceiptSuccess] = useState<{
@@ -65,10 +74,63 @@ export function PaymentModal({
     idempotencyKeyRef.current = null;
   }, [account.id]);
 
+<<<<<<< ours
   const numAmount = parseDecimalForDb(amountUsd);
   const balanceAfter = Math.max(0, Number((maxBalance - numAmount).toFixed(2)));
   const amountBs = Number((numAmount * exchangeRate).toFixed(2));
 
+=======
+  const pendingTranches = useMemo(
+    () =>
+      (account.tranches || []).filter(
+        (t) => t.status !== 'SETTLED' && t.status !== 'CANCELLED'
+      ),
+    [account.tranches]
+  );
+
+  const selectedTranche = useMemo(
+    () => pendingTranches.find((t) => t.id === selectedTrancheId) || null,
+    [pendingTranches, selectedTrancheId]
+  );
+
+  const selectedTrancheRemaining = useMemo(() => {
+    if (!selectedTranche) return null;
+    const expected = Number(
+      selectedTranche.expected_amount_primary ?? selectedTranche.expected_amount_usd ?? 0
+    );
+    const settled = Number(
+      selectedTranche.settled_amount_primary ?? selectedTranche.settled_amount_usd ?? 0
+    );
+    return Math.max(0, Number((expected - settled).toFixed(2)));
+  }, [selectedTranche]);
+
+  const numAmount = parseDecimalForDb(amountUsd);
+  const feeNum = parseDecimalForDb(feeAmountUsd);
+  const balanceAfter = Math.max(0, Number((maxBalance - numAmount).toFixed(2)));
+  const amountBs = Number((numAmount * exchangeRate).toFixed(2));
+
+  const handleSelectTranche = (trancheId: string) => {
+    setSelectedTrancheId(trancheId);
+    setError(null);
+    if (!trancheId) {
+      setFeeAmountUsd('0');
+      setAmountUsd(String(maxBalance));
+      return;
+    }
+    const target = pendingTranches.find((t) => t.id === trancheId);
+    if (target) {
+      const expected = Number(target.expected_amount_primary ?? target.expected_amount_usd ?? 0);
+      const settled = Number(target.settled_amount_primary ?? target.settled_amount_usd ?? 0);
+      const remaining = Math.max(0, Number((expected - settled).toFixed(2)));
+      setAmountUsd(remaining.toFixed(2));
+      if (account.account_type === 'BNPL_FINANCING') {
+        setPaymentMethod('CASHEA_SETTLEMENT');
+        setCurrency(primaryCurrency);
+      }
+    }
+  };
+
+>>>>>>> theirs
   const handleMethodChange = (m: string) => {
     setPaymentMethod(m);
     if (
@@ -91,16 +153,38 @@ export function PaymentModal({
       setError(`El monto no puede exceder el saldo de ${primarySymbol}${maxBalance}`);
       return;
     }
+<<<<<<< ours
+=======
+    if (selectedTrancheRemaining !== null && numAmount > selectedTrancheRemaining + 0.009) {
+      setError(
+        `El monto excede el saldo pendiente de la cuota (${primarySymbol}${selectedTrancheRemaining.toFixed(2)})`
+      );
+      return;
+    }
+    if (feeNum < 0) {
+      setError('La comisión no puede ser negativa');
+      return;
+    }
+>>>>>>> theirs
 
     setIsSubmitting(true);
     setError(null);
 
     try {
+<<<<<<< ours
+=======
+      const isTrancheDirectSettlement =
+        Boolean(selectedTrancheId) && paymentMethod === 'CASHEA_SETTLEMENT';
+      if (isTrancheDirectSettlement && reference.trim().length < 2) {
+        throw new Error('Ingresa la referencia de liquidación (mínimo 2 caracteres)');
+      }
+>>>>>>> theirs
       if (paymentMethod === 'WITHHOLDING_CERT' && !reference.trim()) {
         throw new Error('Ingresa el número de comprobante de retención en Referencia');
       }
       const idempotencyKey =
         idempotencyKeyRef.current ?? (idempotencyKeyRef.current = generateIdempotencyKey());
+<<<<<<< ours
       const res = await fetch(`/api/admin/${slug}/cxc/payments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -121,6 +205,40 @@ export function PaymentModal({
               : undefined,
         }),
       });
+=======
+      const res = isTrancheDirectSettlement
+        ? await fetch(`/api/admin/${slug}/cxc/tranches/${selectedTrancheId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              settled_amount_primary: numAmount,
+              fee_amount_primary: feeNum,
+              settlement_reference: reference.trim(),
+              notes: notes.trim() || undefined,
+              idempotency_key: idempotencyKey,
+            }),
+          })
+        : await fetch(`/api/admin/${slug}/cxc/payments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              account_id: account.id,
+              amount_usd: numAmount,
+              currency,
+              exchange_rate_applied: exchangeRate,
+              payment_method: paymentMethod,
+              reference: reference.trim() || undefined,
+              tranche_id: selectedTrancheId || undefined,
+              fee_amount_usd: feeNum,
+              notes: notes.trim() || undefined,
+              idempotency_key: idempotencyKey,
+              withholding:
+                paymentMethod === 'WITHHOLDING_CERT'
+                  ? { certificate_number: reference.trim() }
+                  : undefined,
+            }),
+          });
+>>>>>>> theirs
 
       if (res.ok || res.status < 500) {
         idempotencyKeyRef.current = null;
@@ -131,8 +249,14 @@ export function PaymentModal({
       }
 
       setReceiptSuccess({
+<<<<<<< ours
         receiptNumber: data.receipt_number,
         balanceAfter: data.balance_after_usd,
+=======
+        receiptNumber: data.receipt_number || 'LIQ-CUOTA',
+        balanceAfter:
+          data.balance_after_usd !== undefined ? Number(data.balance_after_usd) : balanceAfter,
+>>>>>>> theirs
         amountPaid: numAmount,
       });
     } catch (err) {
@@ -152,6 +276,11 @@ export function PaymentModal({
     !receiptSuccess &&
       (reference.trim() ||
         notes.trim() ||
+<<<<<<< ours
+=======
+        selectedTrancheId ||
+        feeAmountUsd !== '0' ||
+>>>>>>> theirs
         paymentMethod !== 'DIVISAS' ||
         amountUsd !== String(maxBalance))
   );
@@ -277,6 +406,36 @@ export function PaymentModal({
               </div>
             </div>
 
+<<<<<<< ours
+=======
+            {pendingTranches.length > 0 && (
+              <div>
+                <Label htmlFor={`${uid}-tranche`} className="text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1 block">
+                  Cuota / Tramo {bnplLabel} (Opcional)
+                </Label>
+                <select
+                  id={`${uid}-tranche`}
+                  value={selectedTrancheId}
+                  onChange={(e) => handleSelectTranche(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-base sm:text-xs font-semibold text-slate-800 dark:text-zinc-200"
+                >
+                  <option value="">Abono general a la cuenta (sin cuota específica)</option>
+                  {pendingTranches.map((t) => {
+                    const exp = Number(t.expected_amount_primary ?? t.expected_amount_usd ?? 0);
+                    const setAmt = Number(t.settled_amount_primary ?? t.settled_amount_usd ?? 0);
+                    const rem = Math.max(0, Number((exp - setAmt).toFixed(2)));
+                    return (
+                      <option key={t.id} value={t.id}>
+                        {t.tranche_name} — Pendiente {primarySymbol}{rem.toFixed(2)} (vence{' '}
+                        {new Date(t.expected_date).toLocaleDateString('es-ES')})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            )}
+
+>>>>>>> theirs
             <div>
               <div className="flex items-center justify-between mb-1">
                 <Label htmlFor={`${uid}-amount`} className="text-xs font-bold text-slate-700 dark:text-zinc-300">
@@ -338,16 +497,52 @@ export function PaymentModal({
               </select>
             </div>
 
+<<<<<<< ours
             <div>
               <Label htmlFor={`${uid}-reference`} className="text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1 block">
                 Referencia Bancaria / Comprobante (Opcional)
+=======
+            {(selectedTrancheId || paymentMethod === 'CASHEA_SETTLEMENT') && (
+              <div>
+                <Label htmlFor={`${uid}-fee`} className="text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1 block">
+                  Comisión / Fee Retenido ({primarySymbol} {primaryCurrency})
+                </Label>
+                <div className="relative">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 font-mono font-bold text-slate-400">
+                    {primarySymbol}
+                  </span>
+                  <Input
+                    id={`${uid}-fee`}
+                    type="text"
+                    inputMode="decimal"
+                    value={feeAmountUsd}
+                    onChange={(e) => setFeeAmountUsd(sanitizeDecimalInput(e.target.value, 2))}
+                    placeholder="0.00"
+                    className="pl-8 min-h-11 sm:min-h-0 sm:h-10 font-mono font-bold sm:text-xs bg-white dark:bg-zinc-950"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div>
+              <Label htmlFor={`${uid}-reference`} className="text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1 block">
+                {selectedTrancheId && paymentMethod === 'CASHEA_SETTLEMENT'
+                  ? 'Referencia de Liquidación (Requerida)'
+                  : 'Referencia Bancaria / Comprobante (Opcional)'}
+>>>>>>> theirs
               </Label>
               <Input
                 id={`${uid}-reference`}
                 value={reference}
                 onChange={(e) => setReference(e.target.value)}
+<<<<<<< ours
                 placeholder="Ej. Zelle #482910 o Pago Móvil #1982"
                 className="min-h-11 sm:min-h-0 sm:h-10 sm:text-xs"
+=======
+                placeholder="Ej. Zelle #482910 o Liquidación #1982"
+                className="min-h-11 sm:min-h-0 sm:h-10 sm:text-xs"
+                required={Boolean(selectedTrancheId && paymentMethod === 'CASHEA_SETTLEMENT')}
+>>>>>>> theirs
               />
             </div>
 

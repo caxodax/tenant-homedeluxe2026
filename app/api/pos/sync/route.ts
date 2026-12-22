@@ -225,6 +225,10 @@ export async function POST(request: NextRequest) {
       reconciled_count: 0,
       details: [],
     };
+<<<<<<< ours
+=======
+    let preFailedStatus: number | null = null;
+>>>>>>> theirs
     let metaInfo: PosSyncMeta;
 
     if (sales_batch.length > 0) {
@@ -354,6 +358,7 @@ export async function POST(request: NextRequest) {
             shiftMap.set(String(row.id), row);
           }
         }
+<<<<<<< ours
 
         const isSalesTeamActive = ctx.activePlugins.includes('sales_team');
         const batchQuoteIds = isSalesTeamActive
@@ -427,6 +432,81 @@ export async function POST(request: NextRequest) {
 
         const preloadedCatalogByStore = new Map<string, PreloadedCatalogMaps>();
         if (!canOverridePrices) {
+=======
+
+        const isSalesTeamActive = ctx.activePlugins.includes('sales_team');
+        const batchQuoteIds = isSalesTeamActive
+          ? Array.from(
+              new Set(normalizedBatchTemplate.map((s) => s.quote_id).filter((id): id is string => Boolean(id)))
+            )
+          : [];
+        type PreloadedQuoteRow = {
+          id: string;
+          status: string;
+          expires_at: string | null;
+          sales_rep_id: string | null;
+          converted_order_id: string | null;
+          discount_primary: string | number;
+          additional_services_primary: string | number;
+          additional_services_note: string | null;
+        };
+        type PreloadedQuoteItemRow = {
+          quote_id: string;
+          product_id: string;
+          product_name: string;
+          quantity: string | number;
+          unit_price_primary: string | number;
+          is_tax_exempt: boolean;
+        };
+        const quoteMap = new Map<string, PreloadedQuoteRow>();
+        const quoteItemsMap = new Map<string, PreloadedQuoteItemRow[]>();
+        let extraSvcProduct: { id: string; is_tax_exempt: boolean } | null = null;
+        if (batchQuoteIds.length > 0) {
+          const quotesRes = await client.query<PreloadedQuoteRow>(
+            `SELECT id, status, expires_at, sales_rep_id, converted_order_id,
+                    COALESCE(discount_primary, 0) AS discount_primary,
+                    COALESCE(additional_services_primary, 0) AS additional_services_primary,
+                    additional_services_note
+             FROM sales_quotes
+             WHERE id = ANY($1::uuid[])
+             ORDER BY id ASC
+             FOR UPDATE`,
+            [batchQuoteIds]
+          );
+          let needsExtraSvc = false;
+          for (const row of quotesRes.rows) {
+            quoteMap.set(String(row.id), row);
+            if (Number(row.additional_services_primary || 0) > 0) needsExtraSvc = true;
+          }
+          const qItemsAllRes = await client.query<PreloadedQuoteItemRow>(
+            `SELECT qi.quote_id, qi.product_id, qi.product_name, qi.quantity, qi.unit_price_primary,
+                    COALESCE(p.is_tax_exempt, false) AS is_tax_exempt
+             FROM sales_quote_items qi
+             LEFT JOIN products p ON p.id = qi.product_id
+             WHERE qi.quote_id = ANY($1::uuid[])
+             ORDER BY qi.quote_id ASC, qi.sort_order ASC`,
+            [batchQuoteIds]
+          );
+          for (const row of qItemsAllRes.rows) {
+            const qid = String(row.quote_id);
+            const list = quoteItemsMap.get(qid) || [];
+            list.push(row);
+            quoteItemsMap.set(qid, list);
+          }
+          if (needsExtraSvc) {
+            const extraRes = await client.query<{ id: string; is_tax_exempt: boolean }>(
+              `SELECT id, COALESCE(is_tax_exempt, false) AS is_tax_exempt
+               FROM products
+               WHERE slug = 'servicios-adicionales-st' AND deleted_at IS NULL
+               LIMIT 1`
+            );
+            extraSvcProduct = extraRes.rows[0] ?? null;
+          }
+        }
+
+        const preloadedCatalogByStore = new Map<string, PreloadedCatalogMaps>();
+        {
+>>>>>>> theirs
           const itemsByStore = new Map<string, typeof normalizedBatchTemplate[number]['items']>();
           for (const sale of normalizedBatchTemplate) {
             if (sale.quote_id || !sale.store_id) continue;
@@ -442,11 +522,19 @@ export async function POST(request: NextRequest) {
             preloadedCatalogByStore.set(sid, await preloadCatalogForItems(client, sid, storeItems));
           }
         }
+<<<<<<< ours
 
         const normalizedBatch: typeof normalizedBatchTemplate = [];
         const preFailedDetails: Array<{ offline_ref?: string; status: 'FAILED'; error: string }> = [];
         let firstSaleError: unknown = null;
 
+=======
+
+        const normalizedBatch: typeof normalizedBatchTemplate = [];
+        const preFailedDetails: Array<{ offline_ref?: string; status: 'FAILED'; error: string }> = [];
+        let firstSaleError: unknown = null;
+
+>>>>>>> theirs
         for (let saleIdx = 0; saleIdx < normalizedBatchTemplate.length; saleIdx++) {
           const sale = normalizedBatchTemplate[saleIdx];
           const rawSale = rawSaleMap.get(sale.offline_ticket_ref);
@@ -736,7 +824,70 @@ export async function POST(request: NextRequest) {
               })),
             });
           } else {
+<<<<<<< ours
             normalizedBatch.push(preparedSale);
+=======
+            const storeCatalog = sale.store_id ? preloadedCatalogByStore.get(sale.store_id) : undefined;
+            const overrideLines = sale.items.map((it) => {
+              const catalogProd = UUID_REGEX.test(it.product_id) ? storeCatalog?.prodMap.get(it.product_id) : undefined;
+              const unitPrice = Number(Number(it.unit_price_primary || 0).toFixed(2));
+              return {
+                product_id: it.product_id,
+                product_name: it.product_name || catalogProd?.name || 'Producto',
+                quantity: it.quantity,
+                unit_price_primary: unitPrice,
+                total_price_primary: Number((unitPrice * it.quantity).toFixed(2)),
+                is_tax_exempt: Boolean(catalogProd?.is_tax_exempt),
+                metadata: it.metadata,
+              };
+            });
+            const hasPresetDiscounts = Array.isArray(sale.discounts_applied) && sale.discounts_applied.length > 0;
+            const totals = computeAuthoritativePosSaleTotals({
+              lines: overrideLines,
+              settingsValue,
+              billingPolicy,
+              defaultRate,
+              primaryCurrency,
+              secondaryCurrency,
+              rateVesUsd: crossRates?.rateVesUsd,
+              rateEurUsd: crossRates?.rateEurUsd,
+              paymentMethod: sale.payment.method,
+              paymentCurrency: sale.payment.currency,
+              shippingPrimary: sale.shipping_primary,
+              fiscalDocumentType: rawSale?.fiscal_document_type,
+              cxcData: sale.cxc_data,
+              discountsApplied: sale.discounts_applied,
+              quoteDiscountPrimary:
+                !hasPresetDiscounts && Number(sale.discount_primary || 0) > 0
+                  ? Number(sale.discount_primary)
+                  : null,
+              isLocalVenezuela,
+              igtfEnabled,
+            });
+            normalizedBatch.push({
+              ...preparedSale,
+              subtotal_primary: totals.subtotalPrimary,
+              discount_primary: totals.discountPrimary,
+              discounts_applied: totals.sanitizedDiscountsApplied,
+              tax_primary: totals.taxPrimary,
+              shipping_primary: totals.shippingPrimary,
+              total_primary: totals.totalPrimary,
+              total_secondary: totals.totalSecondary,
+              exchange_rate_applied: totals.exchangeRateApplied,
+              payment: {
+                ...sale.payment,
+                amount: totals.paymentAmount,
+              },
+              items: overrideLines.map((line) => ({
+                product_id: line.product_id,
+                product_name: line.product_name,
+                quantity: line.quantity,
+                unit_price_primary: line.unit_price_primary,
+                total_price_primary: line.total_price_primary,
+                metadata: line.metadata,
+              })),
+            });
+>>>>>>> theirs
           }
           await client.query(`RELEASE SAVEPOINT ${preSp}`);
           } catch (saleErr) {
@@ -753,12 +904,29 @@ export async function POST(request: NextRequest) {
 
         if (normalizedBatch.length === 0) {
           if (firstSaleError) {
+<<<<<<< ours
             throw firstSaleError;
           }
           return {
             metaInfo: loadedMeta,
             syncResult: {
               success: preFailedDetails.length === 0,
+=======
+            if (
+              !(firstSaleError instanceof TenantAuthError) ||
+              firstSaleError.statusCode === 401 ||
+              firstSaleError.statusCode === 403
+            ) {
+              throw firstSaleError;
+            }
+          }
+          return {
+            metaInfo: loadedMeta,
+            preFailedStatus: firstSaleError instanceof TenantAuthError ? firstSaleError.statusCode : 400,
+            syncResult: {
+              success: preFailedDetails.length === 0,
+              ...(firstSaleError instanceof TenantAuthError ? { error: firstSaleError.message } : {}),
+>>>>>>> theirs
               reconciled_count: 0,
               failed_count: preFailedDetails.length,
               details: preFailedDetails,
@@ -1097,6 +1265,10 @@ export async function POST(request: NextRequest) {
 
         return {
           metaInfo: loadedMeta,
+<<<<<<< ours
+=======
+          preFailedStatus: null as number | null,
+>>>>>>> theirs
           syncResult: mergedSyncResult,
           reconciledCount,
           firstReconciled,
@@ -1110,6 +1282,10 @@ export async function POST(request: NextRequest) {
 
       metaInfo = txOutcome.metaInfo;
       syncResult = txOutcome.syncResult;
+<<<<<<< ours
+=======
+      preFailedStatus = txOutcome.preFailedStatus;
+>>>>>>> theirs
       if (txOutcome.reconciledCount > 0) {
         invalidateTenantCache(tenant_slug, 'overlay', 'swr', txOutcome.syncedStoreIds);
         scheduleTenantOrderBroadcast(tenant_slug, {
@@ -1240,10 +1416,15 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    return NextResponse.json({
-      ...syncResult,
-      shift_movements_results: shiftMovementsResults,
-    });
+    return NextResponse.json(
+      {
+        ...syncResult,
+        shift_movements_results: shiftMovementsResults,
+      },
+      {
+        status: preFailedStatus && shift_movements_batch.length === 0 ? preFailedStatus : 200,
+      }
+    );
   } catch (error) {
     if (error instanceof TenantAuthError) {
       return NextResponse.json({ error: error.message }, { status: error.statusCode });

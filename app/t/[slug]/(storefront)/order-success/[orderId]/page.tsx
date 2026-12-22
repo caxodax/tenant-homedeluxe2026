@@ -222,7 +222,7 @@ export default async function OrderSuccessPage({
     : `¿Me confirman cuando esté listo para retirar en mostrador? ¡Muchas gracias!`;
 
   const waMessage = encodeURIComponent(
-    `¡Hola ${settings.business_name}! Acabo de generar el pedido *${order.order_number}* en su vitrina digital por un monto de *${primarySymbol}${totalPrimary.toFixed(2)} ${primaryCurrency}*.\n\nCliente: *${order.customer_name}*\nTeléfono: *${order.customer_phone}*\n${modalityLine}.${paymentSummaryLine}\n\n${waClosingLine}`
+    `¡Hola ${settings.business_name}! Acabo de generar el pedido *${order.order_number}* en su catálogo digital por un monto de *${primarySymbol}${totalPrimary.toFixed(2)} ${primaryCurrency}*.\n\nCliente: *${order.customer_name}*\nTeléfono: *${order.customer_phone}*\n${modalityLine}.${paymentSummaryLine}\n\n${waClosingLine}`
   );
   const waUrl = cleanPhone ? `https://wa.me/${cleanPhone}?text=${waMessage}` : null;
 
@@ -549,7 +549,7 @@ export default async function OrderSuccessPage({
           className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-300 font-bold text-xs transition"
         >
           <ArrowLeft className="w-4 h-4" />
-          <span>Volver a la Vitrina Digital</span>
+          <span>Volver al Catálogo Digital</span>
         </Link>
       </div>
     </div>

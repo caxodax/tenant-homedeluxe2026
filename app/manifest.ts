@@ -70,7 +70,7 @@ export default async function manifest(): Promise<MetadataRoute.Manifest> {
           id: `/t/${slug}`,
           name: businessName,
           short_name: shortName,
-          description: `Vitrina digital, pedidos y terminal POS de ${businessName}`,
+          description: `Catálogo digital, pedidos y terminal POS de ${businessName}`,
           start_url: startUrl,
           scope: `/t/${slug}`,
           display: 'standalone',
@@ -97,7 +97,7 @@ export default async function manifest(): Promise<MetadataRoute.Manifest> {
     name: 'MarketOS · Plataforma Multi-Tenant',
     short_name: 'MarketOS',
     description:
-      'Plataforma Multi-Tenant de comercio minorista, vitrina digital y terminal POS con soporte offline.',
+      'Plataforma Multi-Tenant de comercio minorista, catálogo digital y terminal POS con soporte offline.',
     start_url: '/',
     scope: '/',
     display: 'standalone',
